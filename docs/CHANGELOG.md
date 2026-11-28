@@ -2,6 +2,42 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.5.1] — 2026-11-29
+
+### 修复
+
+- **从 Windows 穿到平板时，落点偶发上下颠倒**：入口以前只把**法线轴**顶到平板边上，
+  **沿边轴**完全依赖 `CursorEstimator` 的历史累计位置。估计器在旋转复位、指针校准、
+  evdev 丢包或真实 px/count 与模型不一致时会漂移，warp 便按错误起点发出沿边距离——
+  表现为「从屏幕上方穿过去，平板指针却出现在下方」，且是否出现取决于漂移方向，所以偶发。
+  现在入口在 warp 前先用 `resync_along_reports` 把沿边轴压到最近的已知边（2 倍屏宽的
+  burst，到边由 PointerController 夹住），把估计器 reset 到该边，再 warp 到入口；
+  法线轴仍由入口 pin 顶满。手动接管（Ctrl+Ctrl / 托盘）保持原报文序列，不重同步。
+- 这不是「初速度」问题：PadLend 没有初速度补偿，穿越瞬间的 PC 相对增量不转发；
+  用户感到的「初速度」是入口 warp 的 127 counts/包、4 包/帧 burst，它放大 Android
+  指针加速/比例偏差，但直接原因是沿边轴没有已知起点。
+
+### 排查（未改代码）
+
+- **最小化到任务栏后无法穿越**在代码层未复现：`ShowWindow(SW_MINIMIZE)` 且
+  `IsIconic=True` 时，底边注入相对位移仍能触发 `raw.seen` / `arm.start`，连续推动后
+  `cap.start edge=bottom manual=false`，遮罩 `visible=true`、`clip=(0,1599,2560,1600)`、
+  `topmost=[true]`。现场同时存在平板会话每 ~7 s 一次的 E106（控制通道 EOF），
+  且另一台电脑正通过 UU Remote 连着平板；这更可能让用户「看不到平板指针动」。
+  请断开另一台电脑后复测；若仍复现，提供 service.log 中 `arm.skip` / `arm.fail` /
+  `cap.start` 行即可继续定位。
+
+### 验证
+
+- `cargo test --lib`：575 passed、10 ignored；新增
+  `entry_resyncs_along_axis_to_nearest_edge`、`along_resync_recovers_a_bottom_stuck_pointer`。
+- `fixture_scenarios_replay_identically` 的 5 个 manual 场景逐条报文不变。
+- 本次只改 Rust 引擎，前端无改动；真机验证建议用左右边布局（问题在沿边轴，底边布局只看 x）。
+- 真机（2.5.1，最小化 `IsIconic=True`）：底边注入仍触发 `cap.start reports=33 resync=26`，
+  报文先沿 x 推到右边缘再回入口，未崩溃；平板上指针的实际落点因 UU Remote 抢占屏幕未能目视确认。
+- 本地构建：`dist/PadLend-2.5.1-setup.exe`（5.68 MB）、`PadLend-2.5.1-win64.zip`（7.58 MB），
+  `SHA256SUMS.txt` 已生成；安装器文件版本 2.5.1。
+
 ## [2.5.0] — 2026-11-29
 
 ### 变更

@@ -2333,7 +2333,12 @@ impl Router {
         inner.arm_accum = 0.0;
         inner.manual = false;
         if self.change_state(inner, events, State::Arming, "arm") {
-            rdebug!("arm.start edge={}", chosen.edge.as_str());
+            rdebug!(
+                "arm.start edge={} pc=({x},{y}) d=({},{})",
+                chosen.edge.as_str(),
+                ev.dx,
+                ev.dy
+            );
         }
         Ok(())
     }
@@ -2823,7 +2828,38 @@ impl Router {
             estimator.width(),
             estimator.height(),
         );
-        let mut reports = Self::warp_to_entry(&mut estimator, entry_x, entry_y);
+        // 2.5.1：入口先把“沿边轴”顶到最近的已知边，再 warp。
+        // 法线轴由 warp 后的 pin 顶满；沿边轴此前从不重同步，估计器一旦漂移
+        // （旋转复位、校准、丢包、真实 px/count 偏差）就会把入口点送错，
+        // 表现为“从屏幕上方穿过去，平板指针却出现在下方”。这里用一个
+        // 2 倍屏宽的 burst 把沿边轴压到边上，把模型坐标也设到该边，
+        // 之后的 warp 只走已知的短距离，误差不再累积。
+        let entry_edge = segment.edge.opposite();
+        let mut reports;
+        let resync_count;
+        if reason == "manual" {
+            // 手动接管（Ctrl+Ctrl/托盘）不重同步：入口固定在平板边中点，
+            // 估计器刚 reset 到中点，沿边无需长距离搬运；保持 2.5.0 的
+            // 报文序列，也避免每次手动接管都让平板指针扫一遍屏幕。
+            reports = Self::warp_to_entry(&mut estimator, entry_x, entry_y);
+            resync_count = 0;
+        } else {
+            let along_target = if entry_edge.is_vertical() {
+                entry_y
+            } else {
+                entry_x
+            };
+            let (mut resync, along_corner) =
+                Self::resync_along_reports(&estimator, entry_edge, along_target);
+            resync_count = resync.len();
+            if entry_edge.is_vertical() {
+                estimator.reset(Some(entry_x), Some(along_corner));
+            } else {
+                estimator.reset(Some(along_corner), Some(entry_y));
+            }
+            resync.extend(Self::warp_to_entry(&mut estimator, entry_x, entry_y));
+            reports = resync;
+        }
         let clip = self.clip_rect(&*inner, &segment, &monitor, &tablet);
         inner.estimator = Some(estimator);
         let shown = std::panic::catch_unwind(AssertUnwindSafe(|| self.mask.show(clip)));
@@ -2840,7 +2876,6 @@ impl Router {
             self.release_mask("capture_transition_failed");
             return Ok(());
         }
-        let entry_edge = segment.edge.opposite();
         inner.entry_edge = Some(entry_edge);
         inner.overflow = 0.0;
         inner.last_heartbeat = None;
@@ -2856,10 +2891,11 @@ impl Router {
         self.enqueue_burst(&reports);
         rdebug!("cap.burst queued={} pin={}", self.lock_queue().len(), pin_count);
         eprintln!(
-            "[router] cap.start edge={} manual={} reports={} pin={} point=({:.0},{:.0}) buttons=0x{:02x}",
+            "[router] cap.start edge={} manual={} reports={} resync={} pin={} point=({:.0},{:.0}) buttons=0x{:02x}",
             segment.edge.as_str(),
             reason == "manual",
             report_count,
+            resync_count,
             pin_count,
             entry_x,
             entry_y,
@@ -2867,6 +2903,47 @@ impl Router {
         );
         rdebug!("cap.mask {}", self.mask.diagnose());
         Ok(())
+    }
+
+    /// 入口前把沿边轴顶到最近的已知边，返回 (报告, 该边坐标)。
+    ///
+    /// 只推沿边轴：法线轴由 warp 后的 pin 顶满。2 倍屏宽保证真实
+    /// px/count 只有模型一半时也能压到边界；模型坐标随后由调用方 reset，
+    /// 于是 warp 的沿边距离是已知的短距离，不再依赖历史累计位置。
+    fn resync_along_reports(
+        estimator: &CursorEstimator,
+        edge: Edge,
+        target_along: f64,
+    ) -> (Vec<(i32, i32)>, f64) {
+        let raw_along = if edge.is_vertical() {
+            estimator.raw_height()
+        } else {
+            estimator.raw_width()
+        };
+        if raw_along <= 1.0 {
+            return (Vec::new(), target_along);
+        }
+        let last = raw_along - 1.0;
+        let to_max = target_along > last / 2.0;
+        let corner = if to_max { last } else { 0.0 };
+        let sign = if to_max { 1 } else { -1 };
+        let scale = if estimator.xscale() <= 0.0 {
+            1.0
+        } else {
+            estimator.xscale()
+        };
+        let mut remaining = trunc_i32(raw_along * 2.0 / scale) + 1;
+        let mut out: Vec<(i32, i32)> = Vec::new();
+        while remaining > 0 {
+            let step = C::HID_CLAMP.min(remaining);
+            remaining -= step;
+            out.push(if edge.is_vertical() {
+                (0, step * sign)
+            } else {
+                (step * sign, 0)
+            });
+        }
+        (out, corner)
     }
 
     /// warp 到入口点并补一步"贴边"残差（对应 Python _warp_to_entry）。
@@ -5428,6 +5505,88 @@ mod tests {
         let transitions = rig.transitions();
         assert!(transitions.contains(&(State::Idle, State::Arming, "manual".to_string())));
         assert!(transitions.contains(&(State::Arming, State::Captured, "manual".to_string())));
+    }
+
+    /// 2.5.1：入口先沿边轴重同步到最近的边，再 warp 到入口点。
+    ///
+    /// 回归“从屏幕上方穿过去，平板指针却出现在下方”：旧实现只 pin 法线轴，
+    /// 沿边轴完全依赖估计器的历史位置；估计器一旦漂移（旋转复位、校准、
+    /// 真实 px/count 偏差），warp 就会把一个过大的距离发下去。这里要求
+    /// 入口 burst 的第一段沿边位移总是指向最近的边，之后才反向走回入口。
+    #[test]
+    fn entry_resyncs_along_axis_to_nearest_edge() {
+        for (cursor_y, entry_y, first_positive) in
+            [(500, 1240, false), (1000, 1740, true)]
+        {
+            let rig = make_rig(test_config());
+            rig.desktop.set_cursor(Some((1919, cursor_y)));
+            rig.raw(5, 0);
+            assert_eq!(rig.router.state(), State::Arming, "应先进入 ARMING");
+            rig.raw(200, 0);
+            assert_eq!(
+                rig.router.state(),
+                State::Captured,
+                "cursor_y={cursor_y} 应进入 CAPTURED"
+            );
+            rig.settle();
+            let reports = rig.reports();
+            let first_dy = reports
+                .iter()
+                .map(|report| report.2)
+                .find(|dy| *dy != 0)
+                .unwrap_or(0);
+            assert_eq!(
+                first_dy > 0,
+                first_positive,
+                "cursor_y={cursor_y} 的第一段沿边位移方向不对: {first_dy}"
+            );
+            let later_dy = reports.iter().map(|report| report.2).skip(1);
+            assert!(
+                later_dy.clone().any(|dy| dy.signum() == -first_dy.signum()),
+                "cursor_y={cursor_y} warp 应反向走回入口: {:?}",
+                reports.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>()
+            );
+            let estimator = rig.router.estimator().expect("应有估计器");
+            assert!(
+                (estimator.y - f64::from(entry_y)).abs() < 1e-9,
+                "cursor_y={cursor_y} 入口 y 应为 {entry_y}，实得 {}",
+                estimator.y
+            );
+        }
+    }
+
+    /// 沿边重同步必须能把“模型在上、真实指针在下”的错位压回已知边。
+    ///
+    /// 用 2.86 px/count 的真实比例模拟 Android 端（模型按 2.0 校准），
+    /// 旧逻辑只发 +250 counts 会让真实指针从底部继续往下、停在底部；
+    /// 新逻辑先发 -2560 counts 压到顶边，再走 +250 counts，落点回到入口附近。
+    #[test]
+    fn along_resync_recovers_a_bottom_stuck_pointer() {
+        let estimator = CursorEstimator::new(1600, 2560, 2.0).expect("合法尺寸");
+        let (reports, corner) = Router::resync_along_reports(&estimator, Edge::Left, 500.0);
+        assert_eq!(corner, 0.0);
+        let mut real = 2559.0_f64;
+        for (_, dy) in &reports {
+            real = (real + f64::from(*dy) * 2.86).clamp(0.0, 2559.0);
+        }
+        assert_eq!(real, 0.0, "重同步必须把真实指针压到顶边");
+
+        let mut model = CursorEstimator::new(1600, 2560, 2.0).expect("合法尺寸");
+        model.reset(Some(0.0), Some(corner));
+        let warp = model.warp_to(0.0, 500.0);
+        for (_, dy) in &warp {
+            real = (real + f64::from(*dy) * 2.86).clamp(0.0, 2559.0);
+        }
+        assert!(
+            real > 0.0 && real < 1500.0,
+            "重同步后落点应回到入口附近，实得 {real}"
+        );
+
+        // 旧逻辑：模型以为在顶部，只发 +250 counts；真实指针在底部，
+        // 继续往下只会被夹在底部。
+        let old_dy = (500.0_f64 / 2.0).round() as i32;
+        let old_real = (2559.0_f64 + f64::from(old_dy) * 2.86).clamp(0.0, 2559.0);
+        assert_eq!(old_real, 2559.0, "旧逻辑确实会留在底部");
     }
 
     /// 心跳必须携带当前按键位图，且不能把按住状态冲掉（PITFALLS 2.2）。

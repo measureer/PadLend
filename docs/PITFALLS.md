@@ -1536,3 +1536,47 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 - **版本**：2.3.2
 - **再犯的代价**：代码侧完全察觉不到——日志全绿、引擎正常转发、峰值表有数，只有音量
   合成器里一个图标；用户会认定「PadLend 坏了」，而重装 / 重连都不会恢复。
+\n
+
+## 35. 2.5.1 补录：入口落点上下颠倒（沿边轴从未重同步）（2026-11-29）
+
+| 项 | 内容 |
+| --- | --- |
+| 症状 | 从 Windows 屏幕上方一点穿过底边进入平板，平板光标有时出现在上方（正常），有时出现在下方；同一布局、同一平板都会偶发。用户怀疑「鼠标到平板时的初速度太快」。 |
+| 相关文件 | `padlend-core/src/logic/router.rs`（`enter_captured` / `warp_to_entry` / `pin_to_edge_reports` / `CursorEstimator`） |
+| 根因 | 入口只对**法线轴**做 pin（`entry_edge.outward_normal`），**沿边轴**完全依赖估计器的历史累计位置；估计器一旦漂移（旋转复位到中心、指针校准、evdev 丢包、真实 px/count 2.0 vs 2.86），warp 就会按错误起点发出过大/方向错误的沿边距离。 |
+| 与「初速度」的关系 | PadLend 没有初速度补偿；穿越瞬间的 PC 相对增量不转发。用户感到的「初速度」是入口 warp 本身的 127 counts/包、4 包/帧 burst；burst 越快，Android 指针加速/比例偏差放得越大，但直接原因是沿边轴没有已知起点。 |
+
+### 35.1 为什么只 pin 法线轴不够
+
+入口的绝对位置是两个轴的问题：
+
+- 法线轴：warp 后 `pin_to_edge_reports` 把整轴顶满，真实指针一定在边上，位置可信；
+- 沿边轴：warp 的距离是 `(entry_along − model_along) / scale`。模型在 `ensure_estimator` / 旋转 / 校准时会被 reset 到**屏幕中心**，而真实指针可能停在任意位置；此时模型以为的「中心」和真实位置差几百像素，warp 发出后自然落在错误的一侧。从上方穿过去却出现在下方，就是沿边模型比真实指针偏了一个屏幕。
+
+2.5.0 的缩放只改变「平板在桌面上占多大」和映射比 `s = footprint / device`，没有改这条路径；缩放后同样的平板像素误差在画布上占比更大，所以看起来更明显，但不是根因。
+
+### 35.2 修法：入口先沿边重同步，再 warp
+
+`enter_captured` 在 `warp_to_entry` 之前调用 `resync_along_reports`：
+
+1. 取沿边轴的真实长度（竖边是平板高，横边是宽），目标入口点在中点哪一侧就选最近边（0 或 last）；
+2. 发 `2 × 屏宽 / scale` counts 的 burst（每包 `HID_CLAMP=127`），把真实指针压到该边；到边会被 PointerController 夹住，多余计数不累积；
+3. 把估计器 `reset` 到该边 + 入口法线坐标，再 `warp_to_entry` 走已知的短距离；
+4. 法线轴仍由 warp 后的 pin 顶满。
+
+手动接管（Ctrl+Ctrl / 托盘）不重同步：入口固定在边中点、估计器刚 reset 到中点，保持 2.5.0 的报文序列，避免每次手动接管都让平板指针扫一遍屏幕。夹具 `router_scenarios.json` 的 5 个场景都是 manual，因此逐条回放不受影响。
+
+### 35.3 验证与教训
+
+- 回归：`entry_resyncs_along_axis_to_nearest_edge`（cursor_y=500 → 第一段 dy<0，cursor_y=1000 → 第一段 dy>0，最终估计器落在入口）、`along_resync_recovers_a_bottom_stuck_pointer`（模型在顶、真实指针在底、真实比例 2.86；重同步后到顶，再 warp 到 500 落在 0–1500，旧逻辑留在 2559）。
+- 全量：cargo test --lib 575 passed、10 ignored；fixture 5 场景通过。
+- **教训**：绝对定位有两个轴，就必须两个轴都有已知锚点。只 pin 一个轴，另一个轴的误差会完整保留；「偶发」往往不是时序，而是模型与真实指针的相对偏差刚好落在不同侧。
+- **没有初速度逻辑**：`CursorEstimator` 是纯相对航位推算，入口是一次性 warp；如果以后要做「初速度补偿」，必须先有真实指针位置反馈，否则只是给模型再加一层猜测。
+
+### 35.4 附：最小化到任务栏不是代码层原因
+
+2.5.0 实测：`ShowWindow(SW_MINIMIZE)` + `IsIconic=True` 后，在底边 y=1599 注入相对位移，router 仍收到 `raw.seen` / `arm.start`，连续推动后 `cap.start edge=bottom manual=false`，`mask visible=true clip=(0,1599,2560,1600) topmost=[true] active=true`。最小化本身不阻断 Raw Input、ARM、CAPTURED、遮罩。现场若「最小化后不能穿」，优先查：
+
+- 平板会话是否在 E106 循环（控制通道 EOF）——本次现场每 ~7 s 一次，与窗口状态无关，另一台电脑/UU Remote 连接平板时更明显；
+- 用户是否推得太轻：`arm_px=200`、`arm_window_ms=80`，快速推 12×8px 只有 96px，靠 `arm_slow`（≥40px）兜底；停在 `arm.fail timeout accum=0.0` 说明 80ms 内没有收到增量，不是状态机拒绝。
