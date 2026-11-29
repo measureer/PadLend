@@ -400,7 +400,7 @@ DTO（padlend-core/src/service/serializers.rs）：
 
 ### 8.2 画布交互
 
-11. **缩放不重算视野**：fitView 在 sizeNonce 变化时会跑（src/features/layout/DesktopCanvas.tsx:109）。若 scale 也触发它，点一次预设画面就跳一次。只在「显示全部」和**设备尺寸**变化时 fit。
+11. **缩放不重算视野**：fitView 在 sizeNonce 变化时会跑（src/features/layout/DesktopCanvas.tsx 里订阅 sizeNonce 的 effect）。若 scale 也触发它，点一次预设画面就跳一次。只在「显示全部」、**设备尺寸**变化、显示器拓扑变化、平板有无变化时 fit。视野框统一走 `fitBox()`（src/lib/geometry.ts）：与画布同宽高比，内容在受限方向只占 `FIT_COVERAGE = 0.5`（四周各留约 25%）；别退回 6% 的固定留白——单显示器在超宽画布上会占到高度 80%，一块白色面板压满画面，看着像画布被屏幕占满。显示器与平板的名称/分辨率都居中排版（`text-anchor: middle`）。窗口缩放后，如果用户还没自己滚轮/平移过，ResizeObserver 会重新铺一次；`viewDirtyRef` 就是为这个——他动过视野就别抢。
 12. **小足迹下的标签与命中区**：canvas-tablet-label / -meta 按 size.width/2 定位，footprint 掉到两三百像素时文字压出边框；足迹更小时右键都点不中。按足迹宽高隐藏 meta 行、字号随足迹收缩（下限 24 场景单位），并给平板本体一个最小命中矩形。
 13. **右键菜单的坐标夹紧**：现在是硬编码 Math.min(ctx.x, 520) / Math.min(ctx.y, 300)（src/features/layout/DesktopCanvas.tsx:349），加一行「缩放 ▸」和它的子菜单后容易顶出窗口。改成按容器实际宽高夹紧，子菜单朝有空间的一侧展开。
 14. **自定义输入的非法值**：空串、负号、0、9、abc、9999 都要处理——夹紧到 10%–400%，非法则回退原值且不置脏；回车与失焦都提交，但失焦时不要把输了一半的「37.」当成 37 提交。
@@ -446,7 +446,7 @@ DTO（padlend-core/src/service/serializers.rs）：
 
 ### 前端（npm test）
 
-- geometry.test.ts：与 Rust 同一组数值表（同一输入 → 同一矩形/落点）。
+- geometry.test.ts：与 Rust 同一组数值表（同一输入 → 同一矩形/落点）；`fitBox` 让内容只占 `FIT_COVERAGE`、视野框与画布同宽高比、居中，拿不到画布尺寸时退回等比留白。
 - store/actions：改 scale → dirty；保存后清零。
 - 画布：右键预设与自定义输入改 scale → 置脏；非法输入回退且不置脏。
 

@@ -4,7 +4,8 @@
  * - 拖动/平移/缩放只改 DOM transform，不触发 React 重渲染（旧版每次移动都重建 QGraphicsScene）；
  * - pointermove 用 rAF 合帧；主题色走 CSS 变量，不逐帧解析调色板；
  * - 只在 pointerup 提交一次 Placement，父组件才重渲染；
- * - 视野只在显示器变化 / 用户点「显示全部」时重算，拖动不会重置缩放。
+ * - 视野只在显示器变化 / 用户点「显示全部」/ 画布尺寸变化（且用户还没动过视野）时重算，
+ *   拖动不会重置缩放。
  */
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -12,10 +13,10 @@ import type { Desktop, DeviceFacts, Edge, Placement } from '../../api/types';
 import { removeLayout } from '../../lib/actions';
 import {
   clampScale,
+  fitBox,
   isVertical,
   monitorForSegment,
   nearbySegments,
-  padded,
   resolveCorner,
   segmentLine,
   segmentOffset,
@@ -58,6 +59,8 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
   const viewportRef = useRef<SVGGElement | null>(null);
   const tabletRef = useRef<SVGGElement | null>(null);
   const viewRef = useRef<View>({ k: 1, tx: 0, ty: 0 });
+  /** 用户自己滚轮/平移过视野：此时改窗口大小不要重新铺画面，免得把他看的位置冲掉。 */
+  const viewDirtyRef = useRef(false);
   const dragRef = useRef<{ originX: number; originY: number; placement: Placement; corner: Edge | null; shiftHandled: boolean } | null>(null);
   const panRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
   const rafRef = useRef(0);
@@ -90,15 +93,39 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
   const fitView = useCallback(() => {
     const monitorRects = desktop.monitors.map((m) => m.rect);
     const base = unionRect(monitorRects.length ? monitorRects : [{ left: 0, top: 0, right: 1920, bottom: 1080, width: 1920, height: 1080 }]);
-    const box = padded(unionRect(tablet ? [base, tablet] : [base]));
+    const content = unionRect(tablet ? [base, tablet] : [base]);
+    // 内容在受限方向只占画布一半：旧版 6% 固定留白会让单显示器压满画面。
+    const frame = frameRef.current;
+    const box = fitBox(content, { width: frame?.clientWidth ?? 0, height: frame?.clientHeight ?? 0 });
     setFit({ x: box.left, y: box.top, w: box.width, h: box.height });
     viewRef.current = { k: 1, tx: 0, ty: 0 };
+    viewDirtyRef.current = false;
     applyView();
   }, [desktop.monitors, tablet, applyView]);
 
   const fitRef = useRef(fitView);
   fitRef.current = fitView;
-  useEffect(() => { fitRef.current(); }, [fitNonce, desktop.monitors]);
+  // 只跟「平板有没有」走：tablet 本身每次落位都会变，放进依赖就会一松手就把视野重置。
+  const hasTablet = tablet !== null;
+  useEffect(() => { fitRef.current(); }, [fitNonce, desktop.monitors, hasTablet]);
+
+  // 窗口缩放 / 最大化后画布宽高比变了，重新铺一次画面；用户已经自己缩放过就保持原样。
+  useEffect(() => {
+    const el = frameRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    let raf = 0;
+    const observer = new ResizeObserver(() => {
+      // 拖动中改窗口大小会很别扭，等下一次 fit 再说。
+      if (viewDirtyRef.current || dragRef.current) return;
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => { raf = 0; fitRef.current(); });
+    });
+    observer.observe(el);
+    return () => {
+      cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
+  }, []);
 
   // 桌面拓扑变化时边段线随重挂载回到初始 class，缓存随之失效；清掉让下一次 highlight 重新着色。
   useEffect(() => { highlightKeyRef.current = null; }, [desktop]);
@@ -144,6 +171,7 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
       const sceneY = (point.y - view.ty) / view.k;
       const k = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, view.k * Math.pow(1.0015, -e.deltaY)));
       viewRef.current = { k, tx: point.x - k * sceneX, ty: point.y - k * sceneY };
+      viewDirtyRef.current = true;
       applyView();
     };
     window.addEventListener('keydown', onKeyDown);
@@ -220,6 +248,7 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
       if (panRef.current) {
         const p = panRef.current;
         viewRef.current = { ...viewRef.current, tx: p.tx + (point.x - p.x), ty: p.ty + (point.y - p.y) };
+        viewDirtyRef.current = true;
         applyView();
         return;
       }
@@ -328,13 +357,16 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
         <g ref={viewportRef}>
           {desktop.monitors.map((monitor) => {
             const r = monitor.rect;
+            // 文字居中放在屏幕里，跟平板一致；顶左对齐时缩小后挤在角上，看着不像同一套东西。
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
             return (
               <g key={monitor.handle}>
                 <rect className="canvas-monitor" x={r.left} y={r.top} width={r.width} height={r.height} rx={28} />
-                <text className="canvas-monitor-label" x={r.left + 110} y={r.top + 190}>
+                <text className="canvas-monitor-label" x={cx} y={cy - 26} textAnchor="middle">
                   {monitor.name}{monitor.primary ? ' · 主屏' : ''}
                 </text>
-                <text className="canvas-monitor-meta" x={r.left + 110} y={r.top + 300}>
+                <text className="canvas-monitor-meta" x={cx} y={cy + 120} textAnchor="middle">
                   {r.width}×{r.height} · 缩放 {Math.round(monitor.scale * 100)}% · DPI {monitor.dpi}
                 </text>
               </g>

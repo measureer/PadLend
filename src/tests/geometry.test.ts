@@ -3,10 +3,11 @@ import type { Monitor, Placement, Segment } from '../api/types';
 import {
   clamp01,
   clampScale,
+  FIT_COVERAGE,
+  fitBox,
   footprintSize,
   monitorForSegment,
   nearbySegments,
-  padded,
   pointSegmentDistance,
   resolveCorner,
   segmentLine,
@@ -107,10 +108,44 @@ describe('画布几何（与 padlend-core/src/logic/geometry.rs 保持一致）'
     expect(resolveCorner(right, top, [-10, 9], 'top').edge).toBe('top');
   });
 
-  it('包围盒与留白覆盖所有显示器和平板', () => {
-    const box = padded(unionRect([monitor.rect, tabletRect(placement, monitor, 3200, 2136)]));
-    expect(box.left).toBeLessThan(monitor.rect.left);
-    expect(box.right).toBeGreaterThan(3200);
+  it('包围盒覆盖所有显示器和平板', () => {
+    const tablet = tabletRect(placement, monitor, 3200, 2136);
+    const box = unionRect([monitor.rect, tablet]);
+    expect(box.left).toBe(monitor.rect.left);
+    expect(box.right).toBe(tablet.right);
+    expect(box.height).toBe(Math.max(monitor.rect.height, tablet.height));
+  });
+
+  it('初始视野让内容只占画布的一半，居中且受限方向留白均分', () => {
+    const content = { left: 0, top: 0, right: 2560, bottom: 1600, width: 2560, height: 1600 };
+    const box = fitBox(content, { width: 1527, height: 707 });
+    // 画布比内容宽：高度受限，内容占 FIT_COVERAGE，视野框与画布同宽高比。
+    expect(FIT_COVERAGE).toBeCloseTo(0.5, 6);
+    expect(box.height).toBeCloseTo(1600 / FIT_COVERAGE, 6);
+    expect(box.width / box.height).toBeCloseTo(1527 / 707, 6);
+    // 居中：中心仍是内容中心，上下留白相等。
+    expect(box.left + box.width / 2).toBeCloseTo(1280, 6);
+    expect(box.top + box.height / 2).toBeCloseTo(800, 6);
+    expect(1600 / box.height).toBeCloseTo(FIT_COVERAGE, 6);
+  });
+
+  it('内容比画布更宽时改成宽度受限，同样只占 FIT_COVERAGE', () => {
+    // 双屏 4480×1600（宽高比 2.8）比画布（2.5）更宽：宽度受限。
+    const content = { left: 0, top: 0, right: 4480, bottom: 1600, width: 4480, height: 1600 };
+    const box = fitBox(content, { width: 1500, height: 600 });
+    expect(box.width / box.height).toBeCloseTo(1500 / 600, 6);
+    expect(4480 / box.width).toBeCloseTo(FIT_COVERAGE, 6);
+    expect(box.left + box.width / 2).toBeCloseTo(2240, 6);
+  });
+
+  it('拿不到画布尺寸时退回等比留白，不抛异常', () => {
+    const content = { left: -100, top: -50, right: 100, bottom: 50, width: 200, height: 100 };
+    const box = fitBox(content, { width: 0, height: 0 });
+    expect(box.width).toBeCloseTo(200 / FIT_COVERAGE, 6);
+    expect(box.height).toBeCloseTo(100 / FIT_COVERAGE, 6);
+    // 内容中心 (0,0) 落在视野框中心。
+    expect(box.left + box.width / 2).toBeCloseTo(0, 6);
+    expect(box.top + box.height / 2).toBeCloseTo(0, 6);
   });
 
   it('找不到显示器时返回 undefined 而不是抛异常', () => {

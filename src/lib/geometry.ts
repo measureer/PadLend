@@ -186,14 +186,39 @@ export function unionRect(rects: Rect[]): Rect {
   return { left, top, right, bottom, width: right - left, height: bottom - top };
 }
 
-export function padded(rect: Rect, ratio = 0.06, min = 24): Rect {
-  const margin = Math.max(min, ratio * Math.max(rect.width, rect.height));
+/** 「显示全部」时内容在画布上占的比例（按受限方向算，四周留白）。
+ * 旧版只加 6% 的固定留白，单显示器会占到画布高度的 80%，白色面板压满画面；
+ * 现在整组内容（显示器 + 平板）只占画布一半，四周各留 25%。 */
+export const FIT_COVERAGE = 0.5;
+
+/**
+ * 初始视野框：跟画布同宽高比（preserveAspectRatio=meet 时正好铺满，不会出现单边空隙），
+ * 内容在受限方向占 coverage 并居中；拿不到画布尺寸（首帧 / 无头环境）时退回等比留白，
+ * 由 SVG 自己居中。
+ */
+export function fitBox(
+  content: Rect,
+  frame: { width: number; height: number },
+  coverage = FIT_COVERAGE,
+): Rect {
+  const width = Math.max(content.width, 1);
+  const height = Math.max(content.height, 1);
+  const safe = Math.min(0.98, Math.max(0.3, coverage));
+  const ratio = frame.width > 0 && frame.height > 0 ? frame.width / frame.height : 0;
+  let viewWidth = width / safe;
+  let viewHeight = height / safe;
+  if (ratio > 0) {
+    if (width / height >= ratio) viewHeight = viewWidth / ratio;
+    else viewWidth = viewHeight * ratio;
+  }
+  const cx = content.left + width / 2;
+  const cy = content.top + height / 2;
   return {
-    left: rect.left - margin,
-    top: rect.top - margin,
-    right: rect.right + margin,
-    bottom: rect.bottom + margin,
-    width: rect.width + margin * 2,
-    height: rect.height + margin * 2,
+    left: cx - viewWidth / 2,
+    top: cy - viewHeight / 2,
+    right: cx + viewWidth / 2,
+    bottom: cy + viewHeight / 2,
+    width: viewWidth,
+    height: viewHeight,
   };
 }
