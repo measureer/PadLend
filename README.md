@@ -4,11 +4,7 @@
 
 一般不需要 root，不需要在平板上安装 App，也不用装驱动。PC 端通过 adb 启动 scrcpy-server，平板通过 UHID 接收虚拟鼠标和键盘输入。
 
-当前源码版本 **2.2.0**，Apache-2.0。2.2.0 是一次性能与延迟修复版，默认摆位对齐同时改为 1:1：输入热路径去掉每事件的锁内 Win32 调用与显示器克隆，空闲心跳降频，发送线程改条件变量等待、一帧一次写，接收缓冲改游标解析，adb 命令改阻塞等待；2.1.0 是审计修复版：补齐崩溃/强杀后的清理链、Raw Input 退出挂死与钩子 UAF、布局移除落盘、配置校验、日志目录与诊断脱敏；2.0.x 修掉一批真机问题：转屏识别时灵时不灵（adb 把 `sh -c` 拆开，查询每轮超时）、接管期间转屏界面不跟随、平板越用越卡（window dump 拖死 adbd）、无线调试换端口后只能重启应用、平板掉线后界面仍显示「已连接」、指针周期性卡顿；完整记录见 [CHANGELOG](docs/CHANGELOG.md)。1.7.0 起引擎（`padlend-core`）与 Tauri 2 外壳都是 Rust，Python 实现已整体移除；1.1.0 起界面为 **Tauri 2 + React 19 + TypeScript**，不再依赖 Qt/PySide6。界面外壳的迁移记录见 [docs/TAURI_MIGRATION.md](docs/TAURI_MIGRATION.md)（历史文档，其中「业务层继续用 Python」的结论已被 1.7.0 推翻），引擎协议与 Win32 设计见 [docs/DESIGN.md](docs/DESIGN.md)（1.0.x 时期设计稿），遇到问题先看 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)，开发期踩坑见 [docs/PITFALLS.md](docs/PITFALLS.md)。
-
-![桌面布局页](docs/screenshots/tauri-layout.png)
-
-*界面截图使用演示设备数据；布局页可把平板拖到任意显示器边缘，点「保存布局」后生效。*
+当前源码版本 **2.5.2**，Apache-2.0。2.5.x 聚焦布局与入口精度：2.5.0 允许按 10%–400% 缩放平板，并删除从未生效的「对齐方式」；2.5.1/2.5.2 修复自动入口偶发上下颠倒与 Android 指针加速导致的过冲，2.5.2 还修掉退出后自带 adb server 驻留、升级安装时文件被占用。2.4.0 起首次向导只接受 USB 添加设备，「从列表移除」会先断开在线设备；2.3.0 用物理键状态看门狗修复丢抬起造成的卡键与「点两下才算一下」。2.2.0 是一次性能与延迟修复版：输入热路径去掉每事件的锁内 Win32 调用与显示器克隆，空闲心跳降频，发送线程改条件变量等待、一帧一次写，接收缓冲改游标解析，adb 命令改阻塞等待；2.1.0 是审计修复版：补齐崩溃/强杀后的清理链、Raw Input 退出挂死与钩子 UAF、布局移除落盘、配置校验、日志目录与诊断脱敏；2.0.x 修掉一批真机问题：转屏识别时灵时不灵（adb 把 `sh -c` 拆开，查询每轮超时）、接管期间转屏界面不跟随、平板越用越卡（window dump 拖死 adbd）、无线调试换端口后只能重启应用、平板掉线后界面仍显示「已连接」、指针周期性卡顿；完整记录见 [CHANGELOG](docs/CHANGELOG.md)。1.7.0 起引擎（`padlend-core`）与 Tauri 2 外壳都是 Rust，Python 实现已整体移除；1.1.0 起界面为 **Tauri 2 + React 19 + TypeScript**，不再依赖 Qt/PySide6。引擎协议与 Win32 设计见 [docs/DESIGN.md](docs/DESIGN.md)（1.0.x 时期设计稿，协议与输入链路部分仍有参考价值），遇到问题先看 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)，开发期踩坑见 [docs/PITFALLS.md](docs/PITFALLS.md)。
 
 ## 功能
 
@@ -50,10 +46,10 @@ adb shell 'exec 3<>/dev/uhid && echo OPEN_OK'
 - `PadLend-<版本>-win64.zip`：免安装包，解压即用。
 - `SHA256SUMS.txt`：下载后建议核对。
 
-以 2.2.0 为例：
+以 2.5.2 为例：
 
 ```powershell
-Get-FileHash .\PadLend-2.2.0-win64.zip -Algorithm SHA256
+Get-FileHash .\PadLend-2.5.2-win64.zip -Algorithm SHA256
 ```
 
 安装器默认装到 `%LOCALAPPDATA%\Programs\PadLend`。配置写在 `%APPDATA%\PadLend\`（`config.yaml`、`devices.json`），升级覆盖程序目录不会丢配置；日志写在 `%LOCALAPPDATA%\PadLend\`（见「日志与诊断」）。免安装包请保持 `PadLend.exe`、`padlend-core.exe` 与 `vendor\` 在同一目录。
@@ -110,10 +106,10 @@ placement:
   span_start: 0
   span_end: 1600
   offset: 0.5             # 0–1，该边段内的相对落点
-  align: one_to_one      # proportional / center / one_to_one（默认 1:1）
+  scale: 1.0              # 0.1–4.0，平板在桌面上的显示比例（2.5.0 起取代 align）
   corner_priority: right  # 角落争夺时优先的边
 layouts:
-  devices: {}             # 每台设备 × 横/竖屏的布局，保存布局时自动维护
+  devices: {}             # 每台设备 × 横/竖屏的布局，保存布局时自动维护（含 scale）
 motion:
   gain: 1.0               # 0.25–3.0
   report_hz: 125          # 125 / 250 / 500 / 1000
@@ -205,7 +201,7 @@ PadLend/
 
 1.7.0 起 Python 实现（`core/`、`win/`、`tablet/`、`service/`、`padlend-service.exe`）已整体移除，仓库里只剩 Rust 引擎与 Tauri 外壳两套代码。
 
-> `docs/DESIGN.md` 是 1.0.x 时期的设计稿：协议与 Win32 输入链路章节仍有参考价值，Python/PySide6 模块布局与 Qt 章节已被 1.7.0 的 Rust 实现和 Tauri 2 外壳取代。迁移期的 B2/可行性/验收报告已归档到 [docs/archive/](docs/archive/)。
+> `docs/DESIGN.md` 是 1.0.x 时期的设计稿：协议与 Win32 输入链路章节仍有参考价值，Python/PySide6 模块布局与 Qt 章节已被 1.7.0 的 Rust 实现和 Tauri 2 外壳取代。当前布局比例的设计说明见 [docs/DESIGN_LAYOUT_SCALE.md](docs/DESIGN_LAYOUT_SCALE.md)。
 
 ## 从源码构建
 
@@ -238,9 +234,9 @@ powershell -ExecutionPolicy Bypass -File tools\release.ps1
 ## 开发与验收
 
 ```powershell
-cargo test --manifest-path padlend-core\Cargo.toml   # 引擎单测 + fixture 回放（559 例）
-cargo test --manifest-path src-tauri\Cargo.toml      # 外壳单测
-npx vitest run                                      # 前端单元与交互测试
+cargo test --manifest-path padlend-core\Cargo.toml   # 引擎单测 + fixture 回放（576 例，10 ignored）
+cargo test --manifest-path src-tauri\Cargo.toml      # 外壳单测（9 例，2 ignored）
+npx vitest run                                      # 前端单元与交互测试（92 例 / 16 文件）
 npm run build                                       # tsc --noEmit + vite build
 ```
 
@@ -253,7 +249,7 @@ npm run build                                       # tsc --noEmit + vite build
 - UHID 是硬条件：`/dev/uhid` 不可写时无法创建虚拟鼠标/键盘，不能接管输入。
 - 多显示器组合（负坐标、跨屏同侧、角落裁决）有 fixture 单测覆盖，但仍需要双屏实机复验。
 - 无线性能：adbd 抖动时降低 `report_hz` 或改用 USB；部分路由器开了 AP 隔离时无线调试不可用。
-- 无自动更新：升级时下载新 Release，覆盖程序目录即可，配置会保留。
+- 不自动安装更新：应用内「检查更新」只提示新版本并打开 Release 页；升级仍需下载安装包覆盖安装，配置会保留。
 - 当前只有中文界面。
 
 ## 许可

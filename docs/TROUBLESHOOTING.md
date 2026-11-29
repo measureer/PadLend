@@ -1,7 +1,7 @@
 # 故障排查
 
-> **版本提示**：本文已按 2.2.0（Rust 引擎 + Tauri 2 外壳）核对；
-> 配置/日志路径、adb 与 UHID 排障步骤仍然有效。
+> **版本提示**：本文基于 2.2.0（Rust 引擎 + Tauri 2 外壳）核对；2.3–2.5 未改变
+> 配置/日志路径、adb 与 UHID 排障步骤，仍然适用。
 >
 > 本文只保留**用户可执行**的排障步骤；开发期的根因、代码位置与回归测试见
 > [PITFALLS.md](PITFALLS.md)。
@@ -311,4 +311,4 @@ adb shell settings put system pointer_location 0
 
 ## 9. 真机验收
 
-1.4.0 之前的验收项与环境记录见 [archive/VERIFICATION.md](archive/VERIFICATION.md)（历史，门禁仍是 pytest/ruff）。提交问题时请附：PadLend 版本（关于对话框）、Windows 版本、平板型号/Android 版本、诊断包，以及复现步骤。
+1.4.0 之前的验收项与环境记录已清理（历史内容见 git 历史）。提交问题时请附：PadLend 版本（关于对话框）、Windows 版本、平板型号/Android 版本、诊断包，以及复现步骤。

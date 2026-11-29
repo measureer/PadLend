@@ -4,7 +4,7 @@
 > 其中 **Python 模块布局与 PySide6/Qt 界面章节已被取代**：1.7.0 起引擎是 Rust（`padlend-core`），
 > 1.1.0 起界面是 Tauri 2 + React。仍可参考的是协议（scrcpy/UHID）、Win32 输入链路与状态机设计；
 > 实现细节以 [../padlend-core](../padlend-core) 与 [../src-tauri](../src-tauri) 为准。
-> 界面外壳的演进见 [TAURI_MIGRATION.md](TAURI_MIGRATION.md)，迁移期报告见 [archive/](archive/)。
+> 界面外壳已演进为 Tauri 2 + React 19；当前摆位比例设计见 [DESIGN_LAYOUT_SCALE.md](DESIGN_LAYOUT_SCALE.md)。
 
 | 项目 | 内容 |
 |---|---|
