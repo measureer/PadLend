@@ -1580,3 +1580,27 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 
 - 平板会话是否在 E106 循环（控制通道 EOF）——本次现场每 ~7 s 一次，与窗口状态无关，另一台电脑/UU Remote 连接平板时更明显；
 - 用户是否推得太轻：`arm_px=200`、`arm_window_ms=80`，快速推 12×8px 只有 96px，靠 `arm_slow`（≥40px）兜底；停在 `arm.fail timeout accum=0.0` 说明 80ms 内没有收到增量，不是状态机拒绝。
+
+## 36. 2.5.2 补录：adb server 泄漏与设备标签不随缩放（2026-11-29）
+
+| 项 | 内容 |
+| --- | --- |
+| 症状 | ① 退出 PadLend 后 `adb.exe` 仍驻留并监听 5037，升级安装时替换 `vendor/adb/platform-tools` 被占用；② 手机竖屏 50% 缩放下，画布设备框里的 `1176 × 2400` 与 `竖屏 · 50% · 拖动吸附` 伸出设备框。 |
+| 相关文件 | `padlend-core/src/tablet/adb.rs`（`kill_server` / `note_server_ownership`）、`padlend-core/src/service/engine.rs`（`shutdown`）、`src/features/layout/DesktopCanvas.tsx`、`src/lib/geometry.ts`、`src-tauri/windows/installer-hooks.nsh`。 |
+| 根因 ① | `Adb::kill_server` 只有单测在调用，`Engine::shutdown` 只 `release_adb_connections()` 就退出；而 `kill_server` 又只在 `server_ownership()==Some(true)` 时执行。正常退出时 server 永远不会被关。 |
+| 根因 ② | SVG 标签字号是固定的 `140px` / `104px`，不随 `placement.scale` 变化；设备框缩到 50% 后文字仍按 100% 画。 |
+| 修法 | ① `Engine::shutdown` 在释放连接后调用 `kill_server()`，超时 2s；`kill_server` 仍只杀自己拉起的 server。安装器加 `NSIS_HOOK_PREINSTALL`，用 PowerShell 只杀 `$INSTDIR` 路径下的 adb 进程，覆盖旧版本已泄漏的 server/adb shell。② 新增 `tabletUiScale()`，用 `footprint/device` 同时缩放字号、行距、圆点半径、圆角与描边。 |
+| 教训 | 「有清理函数」不等于「清理会发生」：生产路径没有调用点，单测再绿也没用；升级场景还要考虑上一版留下的孤儿进程，安装器必须有兜底。UI 里所有以设备像素为量级的固定尺寸（字号、圆点、圆角、描边）都必须跟着 `scale` 走，否则缩放只改了框、没改内容。 |
+| 验证 | `geometry.test.ts` 新增 50% 手机 / 100% 设备用例；构建后真机检查标签不越框、退出后 5037 无 PadLend adb。 |
+
+## 37. 2.5.2 补录：入口 warp 被 Android 指针加速放大（2026-11-29）
+
+| 项 | 内容 |
+| --- | --- |
+| 症状 | 自动穿屏后平板指针落点偏移，幅度随穿越位置/速度变化；从屏幕上方穿过去，平板指针有时出现在下方，偶尔又正常。 |
+| 相关文件 | `padlend-core/src/logic/router.rs`（`CursorEstimator::warp_to`、`warp_to_calibrated`、`warp_to_entry`、`enter_captured`）。 |
+| 根因 | 入口 warp 用相对 HID counts 模拟绝对定位；Android `PointerVelocityControl` 对连续小位移做加速。LIO-AN00（xscale=2，4 包/帧）实测 1 count/包只有 0.71 倍、2 count 约 1.12 倍、3 count 以上饱和到 1.5 倍。旧实现 127 counts/包，模型按 2px/count 累计，真实设备却按 3px/count 走，短距离入口会被放大数倍；沿边轴另受估计器历史漂移影响（2.5.1 已加重同步）。 |
+| 修法 | 自动入口改用 `warp_to_calibrated`：固定 7 counts/包（饱和区），总 counts 按 `scale × 1.5` 折算，发完把估计器 x/y 直接设为目标；手动接管仍用旧 `warp_to`，避免改动 `router_scenarios.json` 的 manual 报文序列。 |
+| 教训 | 「按 2px/count 建模」对普通相对移动成立，不代表对入口 warp 也成立；任何用相对报文模拟绝对定位的路径，都必须按设备真实加速曲线标定，且必须在目标设备上量落点，不能只看模型。 |
+| 验证 | 手机 left/right edge 5 个入口点误差 ≤13px（最上点受夹紧影响约 30px）；普通输入 +100px 实际 +75px；手动 5 个 fixture 场景逐报文一致；`cargo test` 576 passed。 |
+

@@ -12,6 +12,7 @@ import {
   segmentLine,
   segmentOffset,
   tabletRect,
+  tabletUiScale,
   unionRect,
 } from '../lib/geometry';
 
@@ -64,6 +65,14 @@ describe('画布几何（与 padlend-core/src/logic/geometry.rs 保持一致）'
     expect(half.top).toBe(540 - 1068 / 2);
     // 映射比必须取整后的足迹（与引擎同一规则）。
     expect(footprintSize(3200, 2136, 0.375)).toEqual({ width: 1200, height: 801 });
+  });
+
+  it('画布标签比例跟随平板足迹（50% 的手机字号减半，不越出设备框）', () => {
+    const phone = { width: 1176, height: 2400 };
+    const half = footprintSize(phone.width, phone.height, 0.5);
+    expect(tabletUiScale(half, phone)).toBe(0.5);
+    expect(tabletUiScale(phone, phone)).toBe(1);
+    expect(tabletUiScale({ width: 3200, height: 2136 }, { width: 3200, height: 2136 })).toBe(1);
   });
 
   it('scale 越界时夹到 0.1..4.0，NaN 回 1.0', () => {

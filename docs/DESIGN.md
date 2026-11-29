@@ -705,6 +705,12 @@ class CursorEstimator:
         return out    # 批量一次 flush，26 个报文 ≈ 3ms
 ```
 
+2.5.2 的 Rust 实现把入口 warp 单独拆成 `warp_to_calibrated`：固定 7 counts/包
+（高于 Android PointerVelocityControl 的加速饱和阈值），总 counts 按
+`scale × 1.5` 折算，发完直接把估计器 x/y 落到目标；手动接管仍走旧的
+`warp_to`（127 counts/包），以保持 `router_scenarios.json` 的 manual 报文序列。
+标定数据与理由见 PITFALLS §37。
+
 ### 6.4.3 脱同步来源与自愈
 
 | 来源 | 症状 | 对策 |
@@ -713,6 +719,7 @@ class CursorEstimator:
 | ±127 截断 | 快甩少位移 | `resid` 残差下帧补齐 |
 | 发送背压丢包 | 指针比估计器慢 | 每帧至少发 1 个、最多 8 个，**不丢老数据** |
 | 平板旋转/重启 | 位置归中 | 监听旋转 → `reset(center)` |
+| Android 指针加速 | 入口 warp 实际走 1.5× 模型 | 7 counts/包 + `warp_to_calibrated`；不要用 127 大包 |
 | `pointer_speed` 被改 | 比例失衡 | 每 10s 复查，非 0 重新归零 |
 | 用户按了平板触摸屏 | 真实指针被手指移动 | 检测触摸后 `reset(center)` + 可选提示 |
 

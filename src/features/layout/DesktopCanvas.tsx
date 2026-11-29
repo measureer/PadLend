@@ -20,6 +20,7 @@ import {
   segmentLine,
   segmentOffset,
   tabletRect,
+  tabletUiScale,
   unionRect,
   type ScoredSegment,
 } from '../../lib/geometry';
@@ -293,6 +294,8 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
   const tabletLabel = facts ? `${size.width} × ${size.height}` : '未连接设备';
   // 缩放百分比：0.375 → 37.5%，整数时不带小数点。
   const scalePercent = Math.round((placement?.scale ?? 1) * 1000) / 10;
+  // 标签/圆点/描边跟平板足迹一起缩放：50% 的手机上 140px 的字会伸出设备框。
+  const uiScale = tablet ? tabletUiScale(tablet, size) : 1;
   const tabletMeta = facts
     ? `${portrait ? '竖屏' : '横屏'} · ${scalePercent}% · 拖动吸附`
     : '连接后显示实际尺寸';
@@ -357,20 +360,31 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
             <g ref={tabletRef} transform={`translate(${tablet.left} ${tablet.top})`}>
               <rect
                 className="canvas-tablet"
-                x={0} y={0} width={tablet.width} height={tablet.height} rx={44}
+                x={0} y={0} width={tablet.width} height={tablet.height} rx={44 * uiScale}
+                strokeWidth={14 * uiScale}
                 onDoubleClick={(e) => {
                   e.stopPropagation();
                   tabletSizeRef.current = { width: size.height, height: size.width };
                   setSizeNonce((n) => n + 1);
                 }}
               />
-              <text className="canvas-tablet-label" x={tablet.width / 2} y={tablet.height / 2 - 30}>{tabletLabel}</text>
-              <text className="canvas-tablet-meta" x={tablet.width / 2} y={tablet.height / 2 + 140}>{tabletMeta}</text>
+              <text
+                className="canvas-tablet-label"
+                x={tablet.width / 2}
+                y={tablet.height / 2 - 30 * uiScale}
+                style={{ fontSize: 140 * uiScale }}
+              >{tabletLabel}</text>
+              <text
+                className="canvas-tablet-meta"
+                x={tablet.width / 2}
+                y={tablet.height / 2 + 140 * uiScale}
+                style={{ fontSize: 104 * uiScale }}
+              >{tabletMeta}</text>
               <circle
                 className="canvas-attachment"
                 cx={isVertical(placement.edge) ? (placement.edge === 'left' ? tablet.width : 0) : tablet.width / 2}
                 cy={isVertical(placement.edge) ? tablet.height / 2 : (placement.edge === 'top' ? tablet.height : 0)}
-                r={60}
+                r={60 * uiScale}
               />
             </g>
           )}

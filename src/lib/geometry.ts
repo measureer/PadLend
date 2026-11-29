@@ -100,6 +100,18 @@ export function tabletRect(
   return { left, top, right: left + width, bottom: top + height, width, height };
 }
 
+/** 画布上随平板足迹缩放的 UI 比例（标签字号/圆点/描边都用它）。
+ * 足迹 = 设备像素 × placement.scale，所以这个比例就是缩放本身；
+ * 取宽高两个方向里较小的一个，避免非等比取整导致文字越界。 */
+export function tabletUiScale(
+  footprint: { width: number; height: number },
+  device: { width: number; height: number },
+): number {
+  const sx = footprint.width / Math.max(1, device.width);
+  const sy = footprint.height / Math.max(1, device.height);
+  return Math.min(4, Math.max(0.05, Math.min(sx, sy)));
+}
+
 export function monitorForSegment(monitors: Monitor[], handle: number): Monitor | undefined {
   return monitors.find((m) => m.handle === handle);
 }

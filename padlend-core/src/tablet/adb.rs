@@ -31,6 +31,8 @@ pub const STATE_NO_PERMISSIONS: &str = "no permissions";
 
 /// adb 默认的 server 端口。
 const ADB_SERVER_DEFAULT_PORT: u16 = 5037;
+/// 退出时 kill-server 必须快：外壳只等引擎 8s，不能给它 8s 的默认上限。
+const ADB_KILL_SERVER_TIMEOUT_S: f64 = 2.0;
 /// 参数里需要打码的子命令（配对码不能进日志）。
 const SENSITIVE_SUBCOMMANDS: [&str; 1] = ["pair"];
 /// adb devices 可能出现的状态串。
@@ -1463,7 +1465,7 @@ impl Adb {
         }
         let _ = self.run(
             &["kill-server"],
-            C::ADB_SERVER_TIMEOUT,
+            ADB_KILL_SERVER_TIMEOUT_S,
             AdbErrorCode::AdbNotFound,
             false,
         );

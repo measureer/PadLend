@@ -2,6 +2,48 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.5.2] — 2026-11-29
+
+### 修复
+
+- **退出后自带 adb server 一直驻留，升级安装时文件被占用**：`Adb::kill_server` 早就存在，
+  但生产代码从没调用过；现在 `Engine::shutdown` 在释放 adb 连接后调用它，只杀
+  `server_ownership() == Some(true)`（即本次由 PadLend 拉起的）server，并把超时从
+  8 s 收到 2 s，避免外壳 8 s 退出预算被吃掉。旧版本已经泄漏的 server 由安装器兜底：
+  NSIS `NSIS_HOOK_PREINSTALL` 只杀 `$INSTDIR` 下的 adb 进程，不动 Android SDK / 其他工具的
+  adb server。
+- **设备缩小后标签文字伸出设备框**：标签字号原来固定 `140px` / `104px`，50% 的手机
+  （1176×2400 → 画布 588×1200）放不下。新增 `tabletUiScale(footprint, device)`，按
+  「画布足迹 / 设备像素」缩放标签字号、行距、挂接圆点半径、圆角与描边；字号随设备一起
+  变小/变大，不再溢出。
+- **入口 warp 在 Android 指针加速下过冲/回弹（2.5.2 补）**：自动穿屏的入口以前用
+  127 counts/包、4 包/帧的相对报文模拟绝对定位；LIO-AN00（1176×2400，xscale=2）实测
+  Android PointerVelocityControl 会把连续位移加速：1 count/包只有 0.71 倍、2 count 约
+  1.12 倍、3 count 及以上饱和到 1.5 倍，旧的 127 大包会把 68px 的入口打成 452px。
+  新增 `CursorEstimator::warp_to_calibrated`：固定 7 counts/包（高于饱和阈值），
+  按 `scale × 1.5` 折算总 counts，发完直接把估计器落到目标点；只在自动入口使用，
+  手动接管保持旧报文序列以不改变 fixture。真机入口 5 个落点误差从 −317~+321px 收到
+  ≤13px；普通相对移动和反向退出不变。这不是「初速度补偿」：没有初速度变量，
+  问题是 Android 的加速曲线与模型 2px/count 不一致。
+
+### 验证
+
+- `cargo test`（padlend-core）：576 passed、10 ignored（新增
+  `calibrated_entry_warp_matches_android_saturated_ratio`）；rawinput 1、tablet 5；`src-tauri`
+  9 passed、2 ignored。
+- `npm test -- --run`：92 passed / 16 files（新增 `tabletUiScale` 用例）。
+- 本地构建：`dist/PadLend-2.5.2-setup.exe`（5,957,382 B）、
+  `PadLend-2.5.2-win64.zip`（7,953,574 B）、`SHA256SUMS.txt`；安装器文件版本 2.5.2。
+- 真机穿越（USB LIO-AN00，left/right edge，scale 0.5）：自动入口 target
+  91/691/1291/1891/2291，实际 89.5/689.5/1298/1891/2297.5（left）与 61.5/689.5/1301/1891.5/2290.5
+  （right，最上点受顶边夹紧影响）；普通输入入口 target 1091 → 1088.5，PC +100px → 平板 +75px，
+  反向回 1088.5，推到 2371–2399 到底。手动接管报文序列未变，5 个 fixture 场景逐报文一致。
+- 最小化复测（2.5.2 core + 真实 desktop 外壳，`IsIconic=True`）：从右边缘注入仍触发
+  `cap.start edge=right manual=false point=(0,1091)`，遮罩 `visible=true topmost=[true]`；
+  代码层未找到最小化会阻断采集的路径，结合 2.5.1 的沿边重同步与本次入口标定，之前的
+  “最小化后不能穿越”更像入口落点错误导致的误判。若仍复现，按 PITFALLS §37 抓
+  `arm.skip`/`cap.start` 行。
+
 ## [2.5.1] — 2026-11-29
 
 ### 修复

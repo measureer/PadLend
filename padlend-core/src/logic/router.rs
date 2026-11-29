@@ -823,6 +823,7 @@ impl CursorEstimator {
     /// 相对设备做"绝对定位"：穿屏时把平板指针搬到入口点（DESIGN 6.4.2）。
     ///
     /// 返回需要一次性 flush 的 HID 报告列表（warp 的 26 个报文 ≈ 3ms）。
+    /// 旧版 warp：只给手动接管（入口固定）和非入口场景使用，保持既有报文序列。
     pub fn warp_to(&mut self, target_x: f64, target_y: f64) -> Vec<(i32, i32)> {
         let mut out: Vec<(i32, i32)> = Vec::new();
         let tx = target_x.clamp(0.0, self.width - 1.0);
@@ -843,6 +844,46 @@ impl CursorEstimator {
             self.y += f64::from(cy) * self.scale;
             out.push((cx, cy));
         }
+        self.clamp();
+        if let Some(last) = out.last().copied() {
+            self.last_report = last;
+        }
+        out
+    }
+
+    /// 自动穿屏的入口 warp：绝对定位，但按安卓 PointerVelocityControl 的饱和
+    /// 放大比例折算报文，最后把模型位置直接落到目标。
+    ///
+    /// 实测（LIO-AN00 1176×2400，xscale=2，4 包/帧）：1 count/包实际只走
+    /// 0.71 倍、2 count 约 1.12 倍、3 count 及以上稳定在 1.5 倍；旧的
+    /// 127 count 大包会把 68px 的入口打成 452px。这里用 7 count/包保证饱和，
+    /// 再按 1.5 倍换算，避免“实际走 1.5 倍、模型只记 1 倍”的累计偏差。
+    pub fn warp_to_calibrated(&mut self, target_x: f64, target_y: f64) -> Vec<(i32, i32)> {
+        let mut out: Vec<(i32, i32)> = Vec::new();
+        let tx = target_x.clamp(0.0, self.width - 1.0);
+        let ty = target_y.clamp(0.0, self.height - 1.0);
+        // 标定参数固定写死：入口 warp 是产品行为，不能由外部环境变量改变。
+        // 7 count/包已高于加速饱和阈值；1.5 是 LIO-AN00 与 CGA 1560 上的共同放大比例。
+        const WARP_STEP_LIMIT: i32 = 7;
+        const WARP_GAIN: f64 = 1.5;
+        let step_limit = WARP_STEP_LIMIT;
+        let warp_gain = WARP_GAIN;
+        let effective_scale = self.scale * warp_gain;
+        let mut remaining_cx = trunc_i32((tx - self.x) / effective_scale);
+        let mut remaining_cy = trunc_i32((ty - self.y) / effective_scale);
+        for _ in 0..4096 {
+            if remaining_cx == 0 && remaining_cy == 0 {
+                break;
+            }
+            let cx = remaining_cx.clamp(-step_limit, step_limit);
+            let cy = remaining_cy.clamp(-step_limit, step_limit);
+            remaining_cx -= cx;
+            remaining_cy -= cy;
+            out.push((cx, cy));
+        }
+        self.x = tx;
+        self.y = ty;
+        self.residual = [0.0, 0.0];
         self.clamp();
         if let Some(last) = out.last().copied() {
             self.last_report = last;
@@ -2841,7 +2882,7 @@ impl Router {
             // 手动接管（Ctrl+Ctrl/托盘）不重同步：入口固定在平板边中点，
             // 估计器刚 reset 到中点，沿边无需长距离搬运；保持 2.5.0 的
             // 报文序列，也避免每次手动接管都让平板指针扫一遍屏幕。
-            reports = Self::warp_to_entry(&mut estimator, entry_x, entry_y);
+            reports = Self::warp_to_entry(&mut estimator, entry_x, entry_y, false);
             resync_count = 0;
         } else {
             let along_target = if entry_edge.is_vertical() {
@@ -2857,7 +2898,7 @@ impl Router {
             } else {
                 estimator.reset(Some(along_corner), Some(entry_y));
             }
-            resync.extend(Self::warp_to_entry(&mut estimator, entry_x, entry_y));
+            resync.extend(Self::warp_to_entry(&mut estimator, entry_x, entry_y, true));
             reports = resync;
         }
         let clip = self.clip_rect(&*inner, &segment, &monitor, &tablet);
@@ -2951,8 +2992,13 @@ impl Router {
         estimator: &mut CursorEstimator,
         target_x: f64,
         target_y: f64,
+        calibrated: bool,
     ) -> Vec<(i32, i32)> {
-        let mut reports = estimator.warp_to(target_x, target_y);
+        let mut reports = if calibrated {
+            estimator.warp_to_calibrated(target_x, target_y)
+        } else {
+            estimator.warp_to(target_x, target_y)
+        };
         let dx = Self::edge_settle_delta(estimator.x, target_x, estimator.raw_width());
         let dy = Self::edge_settle_delta(estimator.y, target_y, estimator.raw_height());
         if dx != 0 || dy != 0 {
@@ -5587,6 +5633,37 @@ mod tests {
         let old_dy = (500.0_f64 / 2.0).round() as i32;
         let old_real = (2559.0_f64 + f64::from(old_dy) * 2.86).clamp(0.0, 2559.0);
         assert_eq!(old_real, 2559.0, "旧逻辑确实会留在底部");
+    }
+
+    /// 自动入口 warp 必须按 Android 加速饱和后的真实比例落点，而不是按 2px/count。
+    ///
+    /// 模拟 LIO-AN00：xscale=2，饱和后真实位移是模型换算的 1.5 倍。旧版 127
+    /// count/包会把短距离放大得面目全非；这里 7 count/包时真实落点应与目标
+    /// 相差不超过一个 chunk（3px * 7）。
+    #[test]
+    fn calibrated_entry_warp_matches_android_saturated_ratio() {
+        let mut estimator = CursorEstimator::new(1176, 2400, 2.0).expect("合法尺寸");
+        estimator.reset(Some(600.0), Some(700.0));
+        let reports = estimator.warp_to_calibrated(0.0, 1091.0);
+
+        assert!(
+            reports.iter().all(|(dx, dy)| dx.abs() <= 7 && dy.abs() <= 7),
+            "warp 报文必须限制在饱和 chunk 内: {reports:?}"
+        );
+        assert_eq!(estimator.x, 0.0, "模型 x 必须直接落到入口");
+        assert_eq!(estimator.y, 1091.0, "模型 y 必须直接落到入口");
+
+        // 真实设备按 1.5 倍模型比例移动；clamp 到屏幕边界。
+        let mut real_x = 600.0_f64;
+        let mut real_y = 700.0_f64;
+        for (dx, dy) in &reports {
+            real_x = (real_x + f64::from(*dx) * 3.0).clamp(0.0, 1175.0);
+            real_y = (real_y + f64::from(*dy) * 3.0).clamp(0.0, 2399.0);
+        }
+        assert!(
+            (real_x - 0.0).abs() <= 21.0 && (real_y - 1091.0).abs() <= 21.0,
+            "真实落点应贴近入口，实得 ({real_x}, {real_y})"
+        );
     }
 
     /// 心跳必须携带当前按键位图，且不能把按住状态冲掉（PITFALLS 2.2）。

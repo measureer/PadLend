@@ -2056,6 +2056,13 @@ impl Engine {
         };
         // 最后再关 adb 链路：会话 teardown 已经 pkill 掉服务端、移掉 forward。
         self.release_adb_connections();
+        // 关掉 PadLend 自己拉起的 adb server。不关的话 adb.exe 会一直驻留，
+        // 下次升级安装替换 vendor/adb/platform-tools 时文件被占用（2.5.2）。
+        if let Some(adb) = self.system_adb.as_ref() {
+            if adb.kill_server() {
+                eprintln!("[engine] adb server 已关闭");
+            }
+        }
         self.mask_release();
         if !self.simulate {
             // 兜底：即使 release 走完，也确保不残留 ClipCursor。
