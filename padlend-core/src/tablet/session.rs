@@ -156,8 +156,11 @@ const LINK_PROBE_TIMEOUT_S: f64 = 2.5;
 /// `dumpsys input` 只要 65–150ms。2s 一轮根本追不上 dump 本身，本地 5s 超时
 /// 只杀掉 adb 客户端、平板上的 dump 还在跑，下一轮又发一条 —— 几轮就堆成
 /// 好几份 window dump 抢 WindowManager 锁，system_server 越拖越慢。
-/// 旋转是低频事件，15s 一次足够，连续失败还会翻倍退避。
-const ORIENTATION_POLL_S: f64 = 15.0;
+/// 2.5.x：15.0 → 5.0。15s 的间隔意味着「转屏后马上把鼠标推到边缘」必然按旧宽高
+/// 算入口 —— 实测两次入口都落在错误的边上（横屏时按竖屏的 (x, y) 取边）。
+/// 空闲 5s 一次，加上 Router 在光标逼近贴边时的补查（SessionPort::refresh_orientation），
+/// 转屏之后的第一次进入基本都能拿到新朝向。连续失败仍然翻倍退避。
+const ORIENTATION_POLL_S: f64 = 5.0;
 /// 2.0.6：接管期间也要偶尔看一眼，否则用户拿着鼠标在平板上转屏时永远发现不了。
 const ORIENTATION_CAPTURE_POLL_S: f64 = 60.0;
 /// 朝向轮询周期：接管期间放宽到 ORIENTATION_CAPTURE_POLL_S。
@@ -168,6 +171,20 @@ fn orientation_interval(capturing: bool) -> f64 {
         ORIENTATION_POLL_S
     }
 }
+
+/// 朝向补查的最小间隔（秒）。
+///
+/// refresh_orientation 从鼠标路径触发：光标朝贴边方向移动、又落在边线附近时，
+/// 每一帧都可能来问一次。不节流的话每帧一条 dumpsys input 会把 system_server
+/// 主线程占满（它同步跑在主线程上）。这个间隔同时也是「事实有多新」的下限：
+/// 刚查过就不必再排队。
+const ORIENTATION_REFRESH_MIN_GAP_S: f64 = 2.5;
+/// 朝向查询失败后的退避上限（秒）。
+///
+/// 2.0.5 的写法是 orientation_interval(capturing) * 4（空闲 60s / 接管 240s）：
+/// 一次 8s 超时之后要等好几分钟才重试，这期间转屏的事实一直是旧的。
+/// 统一压到 30s —— 失败也要在用户下一次压线之前重新问一次。
+const ORIENTATION_BACKOFF_MAX_S: f64 = 30.0;
 
 /// 朝向监听重启等待（秒）。
 const ORIENTATION_RESTART_S: f64 = 2.0;
@@ -814,8 +831,10 @@ impl SessionBuilder {
             audio_active: AtomicBool::new(false),
             capturing: AtomicBool::new(false),
             orientation_wake: AtomicBool::new(false),
+            orientation_queried_at: Mutex::new(None),
             auto_flush: AtomicBool::new(auto_flush),
             facts: Mutex::new(None),
+            facts_at: Mutex::new(None),
             last_error: Mutex::new(String::new()),
             started_at: Mutex::new(None),
             failures: AtomicU32::new(0),
@@ -1196,6 +1215,14 @@ impl SessionPort for TabletSession {
     fn set_capturing(&self, capturing: bool) {
         self.core.set_capturing(capturing);
     }
+
+    fn refresh_orientation(&self) -> bool {
+        self.core.request_orientation_refresh()
+    }
+
+    fn fresh_facts(&self, max_age_s: f64, timeout_s: f64) -> Option<DeviceFacts> {
+        self.core.fresh_facts(max_age_s, timeout_s)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1237,9 +1264,13 @@ struct SessionCore {
     capturing: AtomicBool,
     /// 2.0.6：交还控制权时叫醒朝向线程立刻补一次查询，不用等满一个轮询周期。
     orientation_wake: AtomicBool,
+    /// 2.5.x：上一次朝向查询开始（单调钟），给 refresh_orientation 节流。
+    orientation_queried_at: Mutex<Option<Instant>>,
     auto_flush: AtomicBool,
     // 事实与统计
     facts: Mutex<Option<DeviceFacts>>,
+    /// 2.5.6：facts 写入时刻（单调钟），给入口前的同步补查判断新鲜度。
+    facts_at: Mutex<Option<Instant>>,
     last_error: Mutex<String>,
     started_at: Mutex<Option<Instant>>,
     failures: AtomicU32,
@@ -1363,8 +1394,14 @@ impl SessionCore {
     }
 
     fn set_facts(&self, facts: Option<DeviceFacts>) {
+        let present = facts.is_some();
         if let Ok(mut guard) = self.facts.lock() {
             *guard = facts;
+        }
+        // 先写事实再戳时刻：读方看到新事实时时间戳一定也是新的（反过来最多
+        // 让它多补查一次，不会把旧事实当成新的）。
+        if let Ok(mut guard) = self.facts_at.lock() {
+            *guard = present.then(Instant::now);
         }
     }
 
@@ -1455,6 +1492,61 @@ impl SessionCore {
         if !capturing {
             self.orientation_wake.store(true, Ordering::SeqCst);
         }
+    }
+
+    /// 请求朝向线程尽快补查一次（2.5.x：给 Router 的贴边预热用）。
+    ///
+    /// 返回 false 表示被节流跳过：ORIENTATION_REFRESH_MIN_GAP_S 内已经查过
+    /// （或至少已经开始查了），现有事实足够新，不必再排一条 dumpsys。
+    ///
+    /// 只抬旗标、不等结果 —— 调用方在 1kHz 的鼠标路径上，不能被 adb 阻塞。
+    fn request_orientation_refresh(&self) -> bool {
+        if let Ok(guard) = self.orientation_queried_at.lock() {
+            if let Some(last) = *guard {
+                if last.elapsed().as_secs_f64() < ORIENTATION_REFRESH_MIN_GAP_S {
+                    return false;
+                }
+            }
+        }
+        self.orientation_wake.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// 设备事实距今多少秒（没有事实时 None）。
+    fn facts_age_s(&self) -> Option<f64> {
+        let guard = self.facts_at.lock().ok()?;
+        (*guard).map(|at| at.elapsed().as_secs_f64())
+    }
+
+    /// 同步补查一次朝向，最多等 timeout_s 秒（2.5.6：压线进 CAPTURED 之前用）。
+    ///
+    /// 和 request_orientation_refresh 的分工：那个只是抬旗标、由朝向线程去查，
+    /// 结果要等下一帧才生效；入口几何必须在算之前就是对的，所以这里直接查。
+    /// 只在入口那一下调一次，不是常态轮询（PITFALLS 26 的教训）。
+    ///
+    /// 拿不到新结果（没有 adb、超时、输出里没有 Viewport 行）就返回现有事实：
+    /// 调用方按旧事实继续，行为不比修复前更差。
+    fn refresh_orientation_blocking(&self, timeout_s: f64) -> Option<DeviceFacts> {
+        let device = self.dev_adb_clone()?;
+        // 先记账再查：朝向线程在这期间醒来也不会再排一条 dumpsys。
+        if let Ok(mut guard) = self.orientation_queried_at.lock() {
+            *guard = Some(Instant::now());
+        }
+        if let Ok(text) = device.shell(&["dumpsys", "input"], timeout_s) {
+            if text.contains("orientation=") {
+                self.apply_orientation_quiet(&text);
+            }
+        }
+        self.facts_clone()
+    }
+
+    /// 取一份足够新的设备事实：比 max_age_s 旧就同步补查一次。
+    fn fresh_facts(&self, max_age_s: f64, timeout_s: f64) -> Option<DeviceFacts> {
+        let facts = self.facts_clone()?;
+        if self.facts_age_s().is_some_and(|age| age <= max_age_s) {
+            return Some(facts);
+        }
+        self.refresh_orientation_blocking(timeout_s)
     }
 
     /// 可中断睡眠一个朝向轮询周期；返回 true 表示要退出。
@@ -2982,6 +3074,9 @@ impl SessionCore {
     /// 15s，拿不到结果时翻倍退避（15 → 30 → 60s），避免平板忙的时候把查询堆成一串。
     /// 2.0.6：查询改成直接跑 `dumpsys input`（不再经过 `sh -c`，见 ORIENTATION_QUERY_TIMEOUT_S），
     /// 并且接管期间也查（60s 一次）；交还时由 orientation_wake 立刻叫醒补一次。
+    /// 2.5.x：空闲周期 15s → 5s，失败退避上限改成 ORIENTATION_BACKOFF_MAX_S（30s）；
+    /// 另外 Router 在光标逼近贴边时会调 request_orientation_refresh 叫醒这里。
+    /// 每轮都在查之前记下时刻（orientation_queried_at），给补查做节流。
     fn orientation_loop(&self, device: Arc<dyn AdbApi>, stop: Arc<AtomicBool>) {
         let mut interval = ORIENTATION_POLL_S;
         let mut was_capturing = false;
@@ -2998,6 +3093,11 @@ impl SessionCore {
                 was_capturing = capturing;
                 interval = orientation_interval(capturing);
             }
+            // 记在查询之前：补查是否被节流看的是「上一次开始查的时刻」，
+            // 一条 dump 还没回来时也不该再排一条。
+            if let Ok(mut guard) = self.orientation_queried_at.lock() {
+                *guard = Some(Instant::now());
+            }
             match device.shell(&["dumpsys", "input"], ORIENTATION_QUERY_TIMEOUT_S) {
                 Ok(text) if text.contains("orientation=") => {
                     self.apply_orientation(&text);
@@ -3005,15 +3105,13 @@ impl SessionCore {
                 }
                 Ok(_) => {
                     eprintln!("[tablet.session] 朝向查询里没有 Viewport 行");
-                    interval = (interval * 2.0)
-                        .min(orientation_interval(self.capturing.load(Ordering::SeqCst)) * 4.0);
+                    interval = (interval * 2.0).min(ORIENTATION_BACKOFF_MAX_S);
                 }
                 Err(error) => {
                     if !stop.load(Ordering::SeqCst) {
                         eprintln!("[tablet.session] 朝向查询失败: {}", error.detail);
                     }
-                    interval = (interval * 2.0)
-                        .min(orientation_interval(self.capturing.load(Ordering::SeqCst)) * 4.0);
+                    interval = (interval * 2.0).min(ORIENTATION_BACKOFF_MAX_S);
                 }
             }
         }
@@ -3026,8 +3124,22 @@ impl SessionCore {
         self.apply_orientation_value(parse_orientation(text));
     }
 
+    /// 应用一段 dumpsys input 输出里的朝向，但不回调 Router（2.5.6：入口补查用）。
+    ///
+    /// 补查发生在 `enter_captured` 里，此时 Router 正持有 Inner 锁；事实回调最终会
+    /// 走 `on_session_facts` 再锁一次 Inner —— 同一个线程重入 std::sync::Mutex 会
+    /// 直接死锁。那条路径由 Router 自己用返回的事实更新估计器并广播事件。
+    fn apply_orientation_quiet(&self, text: &str) {
+        self.apply_orientation_value_with(parse_orientation(text), false);
+    }
+
     /// 应用一个朝向值（0..3）：宽高按朝向重算后广播。
     fn apply_orientation_value(&self, orientation: i32) {
+        self.apply_orientation_value_with(orientation, true);
+    }
+
+    /// 应用一个朝向值；`notify` 为 false 时只更新本地事实、不回调。
+    fn apply_orientation_value_with(&self, orientation: i32, notify: bool) {
         let Some(old) = self.facts_clone() else {
             return;
         };
@@ -3054,6 +3166,9 @@ impl SessionCore {
             "[tablet.session] 设备朝向变化: {}x{} orientation={}",
             new_facts.width, new_facts.height, new_facts.orientation
         );
+        if !notify {
+            return;
+        }
         let callback = self
             .facts_callback
             .lock()
@@ -3923,6 +4038,86 @@ mod tests {
         assert!(!core.orientation_wake.load(Ordering::SeqCst), "接管时不该叫醒");
         core.set_capturing(false);
         assert!(core.orientation_wake.load(Ordering::SeqCst), "交还时要叫醒");
+    }
+
+    #[test]
+    fn refresh_orientation_raises_the_wake_and_throttles() {
+        let harness = harness();
+        let core = harness.session.core.as_ref();
+        core.orientation_wake.store(false, Ordering::SeqCst);
+        *core.orientation_queried_at.lock().expect("锁") = None;
+
+        assert!(core.request_orientation_refresh(), "第一次应当排队");
+        assert!(core.orientation_wake.load(Ordering::SeqCst), "补查要抬旗标");
+
+        // 朝向线程消费了旗标、并立刻开始查询。
+        core.orientation_wake.store(false, Ordering::SeqCst);
+        *core.orientation_queried_at.lock().expect("锁") = Some(Instant::now());
+        assert!(!core.request_orientation_refresh(), "刚查过要被节流");
+        assert!(
+            !core.orientation_wake.load(Ordering::SeqCst),
+            "被节流时不该抬旗标（否则下一轮白查一次）"
+        );
+
+        // 过了最小间隔又能重新排队。
+        *core.orientation_queried_at.lock().expect("锁") = Some(
+            Instant::now() - Duration::from_secs_f64(ORIENTATION_REFRESH_MIN_GAP_S + 0.1),
+        );
+        assert!(core.request_orientation_refresh(), "过了间隔应当重新排队");
+        assert!(core.orientation_wake.load(Ordering::SeqCst));
+    }
+
+    /// 2.5.6：进入 CAPTURED 前的同步补查 —— 事实够新用缓存，旧了才跑 adb。
+    #[test]
+    fn fresh_facts_resyncs_orientation_when_the_cache_is_old() {
+        let harness = harness();
+        let core = harness.session.core.as_ref();
+        core.started.store(true, Ordering::SeqCst);
+        core.set_dev_adb(Some(Arc::new(harness.adb.clone())));
+        let old = DeviceFacts::new("S1", "Pad 7", 1600, 2560, 0, 2.0, 0);
+        core.set_facts(Some(old.clone()));
+
+        // 事实够新：直接返回缓存，不跑 adb（FakeAdb 的 dumpsys 回的是 orientation=1）。
+        let cached = core.fresh_facts(60.0, 1.0).expect("有事实");
+        assert_eq!(cached, old, "够新时不该改宽高");
+        assert_eq!(cached.orientation, 0);
+
+        // 事实过期：同步补查一次，新朝向立刻生效。
+        let refreshed = core.fresh_facts(0.0, 1.0).expect("补查后仍应有事实");
+        assert_eq!(refreshed.orientation, 1, "应当读到 dumpsys 里的朝向");
+        assert_eq!((refreshed.width, refreshed.height), (2560, 1600));
+    }
+
+    /// 2.5.6：入口前的同步补查不能回调 —— 它跑在 Router 持有 Inner 锁的路径上，
+    /// 回调会走 on_session_facts 再锁一次 Inner，同一线程重入 std::sync::Mutex 直接死锁。
+    #[test]
+    fn fresh_facts_does_not_invoke_the_facts_callback() {
+        let harness = harness();
+        let core = harness.session.core.as_ref();
+        core.started.store(true, Ordering::SeqCst);
+        core.set_dev_adb(Some(Arc::new(harness.adb.clone())));
+        core.set_facts(Some(DeviceFacts::new("S1", "Pad 7", 1600, 2560, 0, 2.0, 0)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        *core.facts_callback.lock().expect("锁") = Some(Arc::new(move |_facts| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let refreshed = core.fresh_facts(0.0, 1.0).expect("补查后仍应有事实");
+        assert_eq!(refreshed.orientation, 1, "补查应当读到新朝向");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "补查路径不能回调（会重入 Inner 锁死锁）"
+        );
+
+        // 朝向线程那条路照旧要广播，否则 UI 永远看不到转屏。
+        core.apply_orientation("  Viewport INTERNAL: displayId=0, orientation=2\n");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "朝向真的变了要回调一次"
+        );
     }
 
     #[test]

@@ -424,6 +424,23 @@ pub trait SessionPort: Send + Sync + fmt::Debug {
     /// 上排队输入派发，表现就是接管时指针一顿一顿。
     fn set_capturing(&self, _capturing: bool) {}
 
+    /// 叫醒朝向线程补查一次设备朝向（2.5.x：贴边预热用）；返回是否真的排了队。
+    ///
+    /// 默认什么都不做：模拟会话 / 测试替身没有朝向线程。实现方必须非阻塞 ——
+    /// Router 在 1kHz 的鼠标路径上调它。
+    fn refresh_orientation(&self) -> bool {
+        false
+    }
+
+    /// 取一份足够新的设备事实，必要时同步补查一次（2.5.6：入口几何用）。
+    ///
+    /// 与 refresh_orientation 的区别：那个是异步预热（不阻塞输入路径），这个是
+    /// **有界阻塞** —— 只在进入 CAPTURED 之前调一次，拿不到新结果就按旧事实继续。
+    /// 默认返回 None：模拟会话与测试替身没有 adb，Router 沿用自己的 facts。
+    fn fresh_facts(&self, _max_age_s: f64, _timeout_s: f64) -> Option<DeviceFacts> {
+        None
+    }
+
     /// 把最新的应用配置推给会话（可选扩展）。
     ///
     /// Python 里会话持有的是同一个 Config 对象，配置一保存就可见；Rust 的会话用的是
@@ -622,6 +639,24 @@ const THREAD_PANIC_BACKOFF: Duration = Duration::from_millis(150);
 
 /// 同一后台线程记录 panic 日志的最小间隔（1kHz 线程反复 panic 时不得刷屏）。
 const THREAD_PANIC_LOG_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// 贴边预热带（像素）：光标离平板所在的外沿这么近、又正朝它推，就先补查一次朝向。
+///
+/// 2.5.x：朝向轮询是低频的（空闲 5s、接管 60s），用户转屏后立刻把鼠标推向边缘时，
+/// 上一次查询很可能还是转屏之前的结果，入口会按旧宽高算、落到错误的那条边上。
+/// 在真正压线（edge_band_px = 1）之前 320px 就提前叫醒朝向线程，等 ARMING 累计到
+/// arm_px 时结果通常已经回来了。会话侧按 ORIENTATION_REFRESH_MIN_GAP_S 节流。
+const ORIENTATION_PREWARM_PX: i32 = 320;
+
+/// 入口前允许沿用的设备事实最大年龄（秒）。
+///
+/// 2.5.6：贴边预热只给 100–200ms 的提前量，用户转屏后 1–2s 内压线时结果还没回来。
+/// 进入 CAPTURED 前再按这个阈值判断一次：比它旧就同步补查（最多 0.4s），
+/// 够新就直接用缓存 —— 常见路径（刚查过）不付任何 adb 代价。
+const ORIENTATION_ENTRY_MAX_AGE_S: f64 = 1.5;
+
+/// 入口前同步补查的超时（秒）。拿不到就按旧事实继续，绝不长时间卡住输入线程。
+const ORIENTATION_ENTRY_SYNC_S: f64 = 0.4;
 
 /// 后台线程单轮体的 panic 护栅（P0-4）。
 ///
@@ -2222,6 +2257,10 @@ impl Router {
             }
         }
         self.track_pc_cursor(inner, ev, cursor);
+        // 2.5.x：贴边前预热朝向事实（转屏后立刻压线的入口边错位，见 ORIENTATION_POLL_S）。
+        if inner.state == State::Idle {
+            self.prewarm_orientation(inner, ev);
+        }
         match inner.state {
             State::Fault => Ok(()),
             State::Returning => {
@@ -2294,6 +2333,35 @@ impl Router {
     }
 
     // -- 边缘 / ARMING -----------------------------------------------------
+
+    /// 贴边前预热朝向事实（2.5.x）。
+    ///
+    /// 三个条件同时满足才叫醒朝向线程：有摆位、这次移动是朝贴边那一侧推的
+    /// （外法线点积 > 0，沿边滑动不算）、光标已经落在该边线
+    /// ORIENTATION_PREWARM_PX 以内。调用方在 1kHz 的鼠标路径上，这里只做几次
+    /// 整数比较 + 一次桌面段查询；真正会不会排 dumpsys 由会话按
+    /// ORIENTATION_REFRESH_MIN_GAP_S 决定。
+    fn prewarm_orientation(&self, inner: &Inner, ev: &RawDelta) {
+        let Some(placement) = inner.placement.as_ref() else {
+            return;
+        };
+        let (nx, ny) = placement.segment.edge.outward_normal();
+        if ev.dx * nx + ev.dy * ny <= 0 {
+            return;
+        }
+        let Some((x, y)) = inner.pc_cursor else {
+            return;
+        };
+        let near = self.desktop.segments_at(x, y, ORIENTATION_PREWARM_PX);
+        let approaching = near.iter().any(|segment| {
+            segment.monitor_handle == placement.segment.monitor_handle
+                && segment.edge == placement.segment.edge
+        });
+        if approaching {
+            rdebug!("arm.prewarm pc=({x},{y}) d=({},{})", ev.dx, ev.dy);
+            let _ = self.session.refresh_orientation();
+        }
+    }
 
     /// IDLE 边缘监测（对应 Python _maybe_arm_locked）。
     fn maybe_arm(
@@ -2839,6 +2907,22 @@ impl Router {
                 ))
             }
         };
+        // 2.5.6：入口几何按 facts 的宽高算，而 facts 只由低频轮询更新（空闲 5s、
+        // 接管 60s）。转屏后 1–2s 内就压线时，贴边预热的结果还没回来（它只给
+        // 100–200ms 提前量），这里就会按旧宽高算入口、落到错误的那条边上。
+        // 所以进入前再按新鲜度判断一次，旧了就同步补查（有界 0.4s，一次性，
+        // 不是 PITFALLS 26 那种常态轮询）；够新则直接用缓存，不跑 adb。
+        if let Some(facts) = self
+            .session
+            .fresh_facts(ORIENTATION_ENTRY_MAX_AGE_S, ORIENTATION_ENTRY_SYNC_S)
+        {
+            // 会话侧补查时故意不回调（这里持着 Inner 锁，回调会重入死锁），
+            // 所以朝向事件由这边补发，与 on_session_facts 的处理保持一致。
+            if self.apply_facts(inner, events, facts.clone()) {
+                events.push(RouterEvent::Orientation(facts));
+                rdebug!("cap.entry facts_refreshed");
+            }
+        }
         self.ensure_estimator(inner)?;
         let mut estimator = match inner.estimator {
             Some(estimator) => estimator,
@@ -4632,6 +4716,12 @@ mod tests {
         panic_sends: AtomicI32,
         /// 接下来多少次 health 直接 panic（P0-4 线程护栅注入用）。
         health_panics: AtomicI32,
+        /// refresh_orientation 被调用次数（2.5.x 贴边预热）。
+        refresh_orientation_calls: AtomicI32,
+        /// fresh_facts 被调用次数（2.5.6 入口前补查）。
+        fresh_facts_calls: AtomicI32,
+        /// fresh_facts 的返回值；None 表示“没有更新的事实”（默认，等价于旧行为）。
+        fresh_facts_result: Mutex<Option<DeviceFacts>>,
     }
 
     impl FakeSession {
@@ -4819,6 +4909,16 @@ mod tests {
         fn set_cursor_pos(&self, x: i32, y: i32) -> bool {
             lock_mutex(&self.cursor_sets).push((x, y));
             true
+        }
+
+        fn refresh_orientation(&self) -> bool {
+            self.refresh_orientation_calls.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+
+        fn fresh_facts(&self, _max_age_s: f64, _timeout_s: f64) -> Option<DeviceFacts> {
+            self.fresh_facts_calls.fetch_add(1, Ordering::SeqCst);
+            lock_mutex(&self.fresh_facts_result).clone()
         }
 
         fn cancel_start(&self) -> bool {
@@ -6145,6 +6245,60 @@ mod tests {
             State::Idle,
             "arm:left_edge".to_string()
         )));
+    }
+
+    /// 2.5.x：朝贴边方向推、光标已进入预热带时，先叫醒会话补查朝向。
+    ///
+    /// 转屏后立刻压线时 facts 可能还是转屏前的（空闲 5s / 接管 60s 轮询），入口
+    /// 会按旧宽高算、指针落到错误的那条边上 —— 2.5.0 实测的入口错位就是这么来的。
+    #[test]
+    fn prewarm_orientation_fires_when_approaching_the_tablet_edge() {
+        let rig = make_rig(test_config());
+        rig.desktop.set_cursor(Some((1700, 500))); // 右边缘 x=1920，还差 220px
+        rig.raw(8, 0);
+        assert_eq!(
+            rig.session.refresh_orientation_calls.load(Ordering::SeqCst),
+            1,
+            "朝贴边推、且进入预热带时要补查朝向"
+        );
+    }
+
+    /// 远离边缘、沿边滑动、以及在屏幕中部移动都不该排 dumpsys。
+    #[test]
+    fn prewarm_orientation_ignores_sideways_awayward_and_far_moves() {
+        let rig = make_rig(test_config());
+        let calls = || rig.session.refresh_orientation_calls.load(Ordering::SeqCst);
+        rig.desktop.set_cursor(Some((1700, 500)));
+        rig.raw(-8, 0); // 远离边缘
+        rig.raw(0, 40); // 沿边滑动（法线方向位移 0）
+        rig.desktop.set_cursor(Some((900, 500)));
+        rig.raw(8, 0); // 屏幕中部，远未到预热带
+        assert_eq!(calls(), 0, "无关移动不该叫醒朝向线程");
+    }
+
+    /// 2.5.6：进入 CAPTURED 之前按新鲜度补一次事实，新宽高要立刻用于入口几何。
+    ///
+    /// 贴边预热只给 100–200ms 提前量；转屏后 1–2s 内压线时结果还没回来，入口
+    /// 仍会按旧宽高算。这里模拟“会话能同步给出转屏后的 2560x1600”。
+    #[test]
+    fn entering_capture_refreshes_stale_facts_before_the_burst() {
+        let rig = make_rig(test_config());
+        *lock_mutex(&rig.session.fresh_facts_result) = Some(DeviceFacts::new(
+            "FAKE0001", "FAKE", 2560, 1600, 1, 1.312, 0,
+        ));
+        rig.capture_manually();
+        rig.settle();
+        assert_eq!(
+            rig.session.fresh_facts_calls.load(Ordering::SeqCst),
+            1,
+            "进 CAPTURED 前要补查一次事实"
+        );
+        let estimator = rig.router.estimator().expect("应当有估计器");
+        assert_eq!(
+            (estimator.width(), estimator.height()),
+            (2560, 1600),
+            "补查到的新宽高要立刻生效"
+        );
     }
 
     /// P1-11：推到边缘后停手（不再有 raw 事件）也必须由 supervisor tick 结束 ARMING。

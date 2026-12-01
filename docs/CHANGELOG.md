@@ -2,6 +2,36 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.5.6] — 2026-12-01
+
+### 修复
+
+- **转屏后立刻穿屏，入口落在错误的那条边**：入口几何按 `facts.width/height` 算，而这份事实只由
+  朝向轮询更新（空闲 15s、接管 60s；查询失败还会 ×4 退避到 60s / 240s）。用户转屏后 1–2s 内压线时，
+  引擎仍按转屏前的宽高取边，表现为「从 Windows 右侧滑入，平板指针却出现在屏幕上方」。实测
+  16:53:02 与 16:53:43 两次 `cap.start` 的入口点分别是 `(2135, 1698)` / `(2135, 2876)` ——
+  x 恒为竖屏宽 −1，而当时 Display 0 已经是 3200×2136（ROT_270）。修法：① 空闲轮询 15s → 5s；
+  ② 查询失败的退避上限统一压到 30s；③ 新增 `SessionPort::refresh_orientation()`，Router 在光标
+  朝贴边方向移动、且进入边线 320px 以内时提前叫醒朝向线程（会话侧 2.5s 节流），等 ARMING
+  累计到 200px 真正压线时结果通常已经回来；④ 预热只给 100–200ms 提前量，转屏后 1s 内就压线仍会
+  用旧事实，所以进入 CAPTURED 之前再加一道有界补查：`SessionPort::fresh_facts(max_age, timeout)`
+  发现事实比 1.5s 旧就同步跑一次 `dumpsys input`（超时 0.4s，拿不到就按旧事实继续），够新则直接用
+  缓存、不跑 adb。补查是一次性的、只在入口那一下发生，不是 PITFALLS 26 那种常态轮询。会话侧补查
+  时**不回调** Router（`apply_orientation_quiet`）：此时 Router 正持着 Inner 锁，事实回调会走
+  `on_session_facts` 再锁一次 Inner，同一线程重入 std::sync::Mutex 就是死锁；朝向事件改由
+  `enter_captured` 自己补发 `RouterEvent::Orientation`。
+
+### 验证
+
+- `cargo test`（padlend-core）：584 passed、10 ignored。新增
+  `prewarm_orientation_fires_when_approaching_the_tablet_edge`、
+  `prewarm_orientation_ignores_sideways_awayward_and_far_moves`、
+  `entering_capture_refreshes_stale_facts_before_the_burst`、
+  `refresh_orientation_raises_the_wake_and_throttles`、
+  `fresh_facts_resyncs_orientation_when_the_cache_is_old`、
+  `fresh_facts_does_not_invoke_the_facts_callback`（补查路径不回调，见 PITFALLS 39 的死锁说明）。
+- 复现路径（转屏后 1s 内压线）仍需真机确认：转屏 → 立刻把鼠标推到贴边，入口应落在与推入高度一致的位置。
+
 ## [2.5.5] — 2026-12-01
 
 ### 修复

@@ -1620,4 +1620,16 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 教训 | 判断指针方向必须看**用户看得见**的东西（点击落点 / 光标截图），不能只看 dumpsys 里带坐标的数字：`hoveringPointers` 是面板坐标，在 180°/90° 上会让人得出完全相反的结论。模型、几何、报文三者的坐标系契约要写清「谁在逻辑坐标、谁在面板坐标」。 |
 | 再犯的代价 | 默认竖屏下永远复现不出来，只有转过 180° 的设备中招；用户描述只能是「鼠标乱飞」，很容易被当成加速曲线问题去调 `gain`，越调越偏。 |
 
+## 39. 2.5.6 补录：转屏后立刻穿屏，入口落在错误的那条边（朝向事实是陈旧的）
 
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 平板转过方向后马上把鼠标推过贴边，平板指针出现在错误的那条边上：从 Windows 右侧滑入，指针却出现在平板屏幕的**上方**；再等一会儿重新穿屏又正常了。进入后指针跟手，只是起始位置错。 |
+| 触发条件 | 平板方向改变后，在「下一次朝向轮询」之前就压线。间隙越长越容易中：2.5.5 的空闲轮询是 15s、接管中是 60s，失败一次还会 ×4 退避（60s / 240s）。 |
+| 相关文件 | `padlend-core/src/tablet/session.rs`（`ORIENTATION_POLL_S`、`orientation_loop`、`request_orientation_refresh`、`fresh_facts`）、`padlend-core/src/logic/router.rs`（`prewarm_orientation`、`SessionPort::refresh_orientation`、`maybe_arm`、`enter_captured`）、`padlend-core/src/logic/geometry.rs`（`tablet_entry_point`） |
+| 根因 | 入口几何（`tablet_entry_point` / `tablet_footprint`）全部按 `facts.width/height` 和摆位那条边算，而 `facts` 只由朝向轮询更新。轮询周期就是**事实的最大陈旧时间**：转屏后 15s（接管 60s）内的任何一次穿屏都按旧宽高取边。实测两次相隔 40s 的入口点 `(2135, 1698)` / `(2135, 2876)` 的 x 恒为竖屏宽 −1 —— 在 `ROT_270`、`logicalSize=3200x2136` 下这正是屏幕的上边缘；同一时间 `service.log` 里最后一条朝向事件还停在「2136x3200 orientation=2」。 |
+| 修法 | ① `ORIENTATION_POLL_S` 15 → 5（`dumpsys input` 实测 65–150ms，每 5s 一次可以接受）；② 失败退避上限统一 `ORIENTATION_BACKOFF_MAX_S = 30`，不再按接管状态 ×4；③ 新增 `SessionPort::refresh_orientation()`：Router 在 `Idle` 且这次移动朝贴边外法线方向、光标已进入边线 320px（`ORIENTATION_PREWARM_PX`）时调它；会话侧按 `ORIENTATION_REFRESH_MIN_GAP_S = 2.5` 节流后抬 `orientation_wake`，朝向线程 50ms 内醒来补查。ARMING 需要累计 200px / 80ms 才真正进 CAPTURED，补查结果通常赶在 burst 前面回来。④ 预热只给 100–200ms，转屏后 1s 内就压线时它还没回来，所以 `enter_captured` 在 `ensure_estimator` 之前再调一次 `SessionPort::fresh_facts(ORIENTATION_ENTRY_MAX_AGE_S = 1.5, ORIENTATION_ENTRY_SYNC_S = 0.4)`：事实够新直接拿缓存，旧了同步跑一次 `dumpsys input`（超时 0.4s，失败/没 Viewport 行就按旧事实继续），新事实经 `apply_facts` 重建估计器。**这是一次性的有界阻塞，只发生在入口那一下**，不是 §26 那种在路由线程上常态跑 adb 的写法。补查应用朝向时**不回调**会话的 facts 回调（`apply_orientation_quiet`）：那条回调最终会 `on_session_facts` → `lock_inner()`，而此刻 Router 正持有 Inner 锁，同一线程重入 `std::sync::Mutex` 直接死锁；朝向事件改由 `enter_captured` 自己补发 `RouterEvent::Orientation`。 |
+| 如何验证 / 回归 | 单测：`prewarm_orientation_fires_when_approaching_the_tablet_edge`（光标朝贴边推）、`prewarm_orientation_ignores_sideways_awayward_and_far_moves`（沿边滑动 / 离开边缘 / 屏幕中部不排 dumpsys）、`refresh_orientation_raises_the_wake_and_throttles`（抬旗标 + 节流 + 过期后重新排队）、`entering_capture_refreshes_stale_facts_before_the_burst`（入口补查 + 新宽高立刻用于估计器）、`fresh_facts_resyncs_orientation_when_the_cache_is_old`（够新用缓存、过期才跑 adb）、`fresh_facts_does_not_invoke_the_facts_callback`（补查不回调，防重入死锁；普通朝向应用仍回调一次）。真机：转屏后 1s 内压线，入口应落在与推入高度一致的位置；`service.log` 里应先出现「设备朝向变化」，再接 `cap.start`。 |
+| 版本 | 2.5.6 |
+| 教训 | **轮询周期 = 事实的最大陈旧时间**。几何只要依赖某条事实，那条事实的更新周期就是几何误差的上界；用户最容易踩的路径恰好是「事实刚变就动手」，所以除了缩短周期，还要有「操作开始前的事件驱动补查」（逼近贴边时提前问一次），而不是等到操作已经发生。但**异步提前问一次不够**：预热要 100ms 以上才回来，赶不上「转屏后立刻压线」，最终还得在真要动手的那一步之前按新鲜度同步补一次（有超时、一次性），把「多数时候对」补成「入口那一下确定对」。 |
+| 再犯的代价 | 入口边错位容易被误判成旋转矩阵 / 镜像问题（2.5.4→2.5.5 刚修过镜像），于是去改发送方向，越改越乱；真正的判据是「入口点的 x 是不是还等于旧宽高 −1」，一眼就能从 `cap.start` 日志看出来。补查若顺手做成「同步 adb + 正常回调」，表现为**一压线整个引擎卡死**（不崩、不报错、鼠标仍被遮罩扣住），比原来的错位更难查。 |
