@@ -1460,6 +1460,11 @@ impl Engine {
         lock(&self.config).device.serial = serial.to_string();
     }
 
+    /// 当前请求连接的序列号（config.device.serial）；失败回滚时要用它。
+    pub fn requested_serial(&self) -> String {
+        lock(&self.config).device.serial.trim().to_string()
+    }
+
     /// 当前连接代次。devices.connect 开始时取一次，轮询中比对。
     pub fn connect_epoch(&self) -> u64 {
         self.connect_epoch.load(Ordering::SeqCst)

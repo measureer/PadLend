@@ -13,14 +13,17 @@ export function AddDeviceDialog() {
   const [code, setCode] = useState('');
   const [error, setError] = useState('');
 
-  const submit = () => {
+  const submit = async () => {
+    if (busy) return;
     const problem = validateDeviceAddress(address, code);
     if (problem) {
       setError(problem);
       return;
     }
     setError('');
-    void addDevice(normalizeDeviceAddress(address), code.trim());
+    // 失败时把引擎给出的真实原因留在弹窗里（原来只弹一条 toast，用户回头还得重来）。
+    const result = await addDevice(normalizeDeviceAddress(address), code.trim());
+    if (!result.ok && result.message) setError(result.message);
   };
 
   return (
@@ -32,7 +35,7 @@ export function AddDeviceDialog() {
         <>
           <Button variant="ghost" onClick={close}>取消</Button>
           <Button variant="primary" icon="link" loading={Boolean(busy)} onClick={submit}>
-            {code.trim() ? '配对并连接' : '连接'}
+            {busy ? '连接中…' : code.trim() ? '配对并连接' : '连接'}
           </Button>
         </>
       }
@@ -65,6 +68,11 @@ export function AddDeviceDialog() {
             onKeyDown={(e) => { if (e.key === 'Enter') submit(); }}
           />
         </div>
+        {busy && !error && (
+          <div className="banner warn">
+            正在连接…首次连接需要十几秒（平板端要启动服务）；平板弹出「允许调试」时请点允许。
+          </div>
+        )}
         {error && <div className="banner err">{error}</div>}
       </div>
     </Modal>

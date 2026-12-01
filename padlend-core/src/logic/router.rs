@@ -1085,6 +1085,17 @@ impl StopFlag {
     }
 }
 
+/// 一次连接失败的快照（给 `devices.connect` 用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectFailure {
+    /// 失败序号（单调递增）。
+    pub seq: u64,
+    /// 错误码（E101 这类）。
+    pub code: String,
+    /// 面向用户的详情（session 给出的原文）。
+    pub detail: String,
+}
+
 /// 全部可变状态（对应 Python Router 的实例字段，除发送队列/线程/回调）。
 struct Inner {
     /// start 是否调用过。
@@ -1128,6 +1139,11 @@ struct Inner {
     /// RETURNING 去抖截止时刻。
     return_deadline: f64,
 
+    /// 最近一次连接失败（devices.connect 用它把真实原因立刻告诉用户，
+    /// 而不是干等到 30s 超时再报一句"请确认 USB 调试已授权"）。
+    last_connect_failure: Option<ConnectFailure>,
+    /// 连接失败序号（单调递增；RPC 只关心"这次请求之后"有没有新失败）。
+    connect_failure_seq: u64,
     /// 连续健康检查失败次数。
     health_failures: u32,
     /// 连续写失败次数。
@@ -1205,6 +1221,8 @@ impl Inner {
             neutral_until_release: false,
             hit_logged: false,
             return_deadline: 0.0,
+            last_connect_failure: None,
+            connect_failure_seq: 0,
             health_failures: 0,
             write_failures: 0,
             reconnect_attempt: 0,
@@ -1529,6 +1547,24 @@ impl Router {
     /// 当前设备事实；未连接时为 None。
     pub fn facts(&self) -> Option<DeviceFacts> {
         self.lock_inner().facts.clone()
+    }
+
+    /// 当前连接失败序号（`devices.connect` 开始时取一次，之后只看新失败）。
+    pub fn connect_failure_seq(&self) -> u64 {
+        self.lock_inner().connect_failure_seq
+    }
+
+    /// 序号晚于 `seq` 的连接失败；没有新失败时为 None。
+    ///
+    /// `devices.connect` 靠它把"端口不可达"之类的真实原因立刻返回给界面，
+    /// 而不是让按钮空转到 30s 超时后再报一句与本机无关的提示。
+    pub fn connect_failure_since(&self, seq: u64) -> Option<ConnectFailure> {
+        let inner = self.lock_inner();
+        inner
+            .last_connect_failure
+            .as_ref()
+            .filter(|failure| failure.seq > seq)
+            .cloned()
     }
 
     /// 是否已拿到设备事实（GUI 设备页/画布据此显示真实尺寸）。
@@ -3716,7 +3752,15 @@ impl Router {
                 let attempt = inner.reconnect_attempt;
                 let backoff = C::RECONNECT_BACKOFF_S;
                 let index = (attempt as usize).min(backoff.len()) - 1;
-                inner.next_reconnect_at = self.clock.now() + backoff[index];
+                // 用户点了「连接」之后的头几次重试要快：首连的 transient 失败
+                // （forward 没释放、平板刚授权）通常一两秒就好，走满阶梯只会让
+                // 30s 的连接窗口都耗在等待上（2.5.6 首装真机上就是这样卡住的）。
+                let delay = if attempt <= C::FAST_RETRY_ATTEMPTS {
+                    backoff[index].min(C::FAST_RETRY_INTERVAL_S)
+                } else {
+                    backoff[index]
+                };
+                inner.next_reconnect_at = self.clock.now() + delay;
                 let (code, detail) = match &error {
                     Some(err) => {
                         let detail = if err.detail().is_empty() {
@@ -3731,6 +3775,13 @@ impl Router {
                         "连接后健康检查失败".to_string(),
                     ),
                 };
+                // 记下真实原因：RPC 层据此提前收尾（否则用户只能看着按钮转 30s）。
+                inner.connect_failure_seq += 1;
+                inner.last_connect_failure = Some(ConnectFailure {
+                    seq: inner.connect_failure_seq,
+                    code: code.clone(),
+                    detail: detail.clone(),
+                });
                 eprintln!(
                     "[router] router.connect_failed attempt={attempt} code={code} detail={detail}"
                 );
@@ -3744,13 +3795,18 @@ impl Router {
     /// 连接尝试本体（持连接串行锁、不持状态锁）。
     fn connect_attempt(&self, facts: &mut Option<DeviceFacts>) -> Result<bool, RouterError> {
         *facts = self.read_facts();
-        if facts.is_none() {
+        // 会话没在跑时，残留的事实（上一轮启动失败写下的）不代表能用：
+        // 必须真的重新 start，否则后面每一轮都会"健康检查失败"却永远不重连。
+        if facts.is_none() || !self.session.started() {
             *facts = Some(self.session.start()?);
         } else {
             match self.session.reconnect() {
                 Some(result) => {
                     if let Some(candidate) = result? {
                         *facts = Some(candidate);
+                    } else if !self.session.started() {
+                        // 重连没拿到事实且会话没启动：只能老老实实重新 start。
+                        *facts = Some(self.session.start()?);
                     }
                 }
                 None => {
@@ -4038,6 +4094,8 @@ impl Router {
         inner.write_failures = 0;
         inner.reconnect_attempt = 0;
         inner.next_reconnect_at = 0.0;
+        // 连上了：之前那次失败不再代表当前状态（序号保持单调，不回退）。
+        inner.last_connect_failure = None;
         self.metrics.set_backlog(0);
         let mut failure: Option<RouterError> = None;
         if let Some(facts) = self.read_facts() {
@@ -4801,6 +4859,11 @@ mod tests {
     }
 
     impl SessionPort for FakeSession {
+        /// 与 read_facts 保持一致：有事实就算"在跑"（测试里用 facts 表达会话状态）。
+        fn started(&self) -> bool {
+            lock_mutex(&self.facts).is_some()
+        }
+
         fn send_mouse(&self, buttons: i32, dx: i32, dy: i32, wheel: i32) -> Result<(), RouterError> {
             let panics = self.panic_sends.load(Ordering::SeqCst);
             if panics > 0 {
@@ -7019,6 +7082,62 @@ mod tests {
         assert_eq!(rig.router.state(), State::Idle);
         assert!(rig.router.facts().is_some());
         assert!(rig.router.connected());
+    }
+
+    /// 连接失败必须被记录下来，连上之后清空（`devices.connect` 靠它提前收尾）。
+    #[test]
+    fn connect_failure_is_recorded_and_cleared() {
+        let rig = make_rig(test_config());
+        // 模拟"平板还没连上"：没有现成 facts，start 会直接失败。
+        rig.session.has_facts.store(false, Ordering::SeqCst);
+        *lock_mutex(&rig.session.alive) = false;
+        *lock_mutex(&rig.session.start_error) = Some(ErrorCode::DeviceOffline);
+        rig.router.connect_device(Some("serial-2"));
+        assert!(
+            rig.router.connect_failure_since(0).is_none(),
+            "还没尝试就不该有失败记录"
+        );
+        rig.tick();
+        let failure = rig
+            .router
+            .connect_failure_since(0)
+            .expect("失败要能被 RPC 看到");
+        assert_eq!(failure.code, "E101");
+        assert_eq!(rig.router.connect_failure_seq(), failure.seq);
+        assert!(
+            rig.router.connect_failure_since(failure.seq).is_none(),
+            "只关心序号之后的新失败"
+        );
+
+        *lock_mutex(&rig.session.start_error) = None;
+        *lock_mutex(&rig.session.alive) = true;
+        rig.session.has_facts.store(true, Ordering::SeqCst);
+        rig.clock.advance(60.0);
+        rig.tick();
+        assert!(rig.router.facts().is_some(), "恢复后应连上");
+        assert!(
+            rig.router.connect_failure_since(0).is_none(),
+            "连上之后旧失败不再代表当前状态"
+        );
+    }
+
+    /// 用户点「连接」后的头几次重试要走快速窗口（最长 2s），不能按 1/2/4/8 阶梯慢慢等。
+    #[test]
+    fn early_retries_after_user_connect_are_fast() {
+        let rig = make_rig(test_config());
+        rig.session.has_facts.store(false, Ordering::SeqCst);
+        *lock_mutex(&rig.session.alive) = false;
+        *lock_mutex(&rig.session.start_error) = Some(ErrorCode::DeviceOffline);
+        rig.router.connect_device(Some("serial-2"));
+        for _ in 0..5 {
+            rig.clock.advance(2.0);
+            rig.tick();
+        }
+        assert_eq!(
+            rig.session.count(&rig.session.start_calls),
+            5,
+            "每 2s 推进一次就应该发生一次尝试（阶梯退避会让第 4、5 次等到 4s/8s）"
+        );
     }
 
     /// auto_connect=false：start 视为挂起，不调 session.start。

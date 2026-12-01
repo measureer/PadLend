@@ -301,6 +301,14 @@ pub const CONSECUTIVE_WRITE_FAILURES: u32 = 3;
 pub const INITIAL_RETRY_WINDOW_S: f64 = 20.0;
 /// 首连重试间隔（秒）。
 pub const INITIAL_RETRY_INTERVAL_S: f64 = 2.0;
+/// 用户主动连接后的"快速重试"次数：期间失败的最长等待压到 FAST_RETRY_INTERVAL_S。
+///
+/// 首次连接常见的失败都是一两秒就过去的（旧的 forward 还没释放、平板刚授权、
+/// 服务端刚被杀掉），按 1/2/4/8/16s 的阶梯退避会把 30s 的连接窗口全耗在等待上，
+/// 用户看到的就是"一直转圈"。
+pub const FAST_RETRY_ATTEMPTS: u32 = 8;
+/// 快速重试的等待上限（秒）。
+pub const FAST_RETRY_INTERVAL_S: f64 = 2.0;
 
 /// 12.1 `pointer_speed` 复查间隔（秒）。
 pub const POINTER_SPEED_POLL_S: f64 = 10.0;

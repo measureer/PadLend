@@ -161,19 +161,29 @@ export async function disconnectDevice(): Promise<void> {
   }
 }
 
-export async function addDevice(address: string, code: string): Promise<void> {
+/**
+ * 添加无线设备（配对 + 连接）。
+ *
+ * 返回失败原因而不是只弹 toast：对话框要把真实原因（端口不可达、配对码过期…）
+ * 留在弹窗里，用户改地址重试时还看得见。
+ */
+export async function addDevice(address: string, code: string): Promise<{ ok: boolean; message: string }> {
   store().setBusy('add', true);
   try {
     const result = await backend.call<{ ok: boolean; message: string }>(RPC.devicesAdd, { address, code });
     if (!result.ok) {
-      store().pushToast(result.message || '添加失败', 'err');
-      return;
+      const message = result.message || '添加失败';
+      store().pushToast(message, 'err');
+      return { ok: false, message };
     }
     store().openDialog(null);
     store().pushToast('无线设备已添加');
     void refreshDevices();
+    return { ok: true, message: '' };
   } catch (error) {
-    store().pushToast((error as Error).message, 'err');
+    const message = (error as Error).message;
+    store().pushToast(message, 'err');
+    return { ok: false, message };
   } finally {
     store().setBusy('add', false);
   }

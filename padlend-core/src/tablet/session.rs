@@ -1714,6 +1714,11 @@ impl SessionCore {
                 );
                 self.teardown();
                 self.started.store(false, Ordering::SeqCst);
+                // 启动失败时 facts 可能已经被写过（选完设备就写，推 jar / forward 之前）：
+                // 留着它，Router 的 read_facts() 会以为会话还活着，之后每次重试都走
+                // reconnect（会话没启动 → Ok(None)）→ 永远不再 start，只报一句
+                // "连接后健康检查失败"。首装 18:37 那次就是这么卡到重启的。
+                self.set_facts(None);
                 Err(error)
             }
         }
@@ -4644,6 +4649,21 @@ mod tests {
         assert!(calls
             .iter()
             .any(|call| call == "shell_ok settings put system pointer_location 0"));
+    }
+
+    /// 启动失败时必须清掉已经写入的 facts。facts 在"选完设备"时就写了（推 jar /
+    /// forward 之前），留着它 Router 的 read_facts() 会以为会话还活着：之后每次
+    /// 重试都走 reconnect（会话没启动 → Ok(None)）→ 永远不再 start，只报一句
+    /// "连接后健康检查失败"，直到用户重启软件（首装 18:37 那次就是这样）。
+    #[test]
+    fn failed_start_clears_stale_facts() {
+        let harness = harness();
+        harness.adb.snapshot().forwards.push_back(false);
+        let port: &dyn SessionPort = harness.session.as_ref();
+        let error = port.start().expect_err("forward 失败必须报错");
+        assert_eq!(error.code(), ErrorCode::ForwardFailed);
+        assert!(port.facts().is_none(), "启动失败后不能留下上一次的事实");
+        assert!(!port.started(), "会话必须回到未启动");
     }
 
     #[test]

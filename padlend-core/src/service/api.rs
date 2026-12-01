@@ -27,6 +27,39 @@ const CONNECT_TIMEOUT_S: f64 = 30.0;
 const CONNECT_ADB_TIMEOUT_S: f64 = 6.0;
 /// 连接过程中每隔多久写一条"仍在连接"日志（用户能看到进度）。
 const CONNECT_PROGRESS_S: f64 = 8.0;
+/// 同一个"确定性失败"连续出现几次就不必再等（一次失败可能是设备正在唤醒）。
+const CONNECT_DEFINITIVE_REPEATS: u32 = 2;
+
+/// 再等也不会变好的失败码：地址/端口错了、adb 根本不在。
+///
+/// 这类失败以前会一直空转到 CONNECT_TIMEOUT_S（真机上是 35s 白等），
+/// 最后还给用户一句"请确认 USB 调试已授权"——与真正的原因无关。
+fn definitive_connect_code(code: &str) -> bool {
+    matches!(code, "E100" | "E101")
+}
+
+/// 失败码对应的可操作提示（拼在真实原因后面）。
+fn connect_failure_hint(code: &str) -> &'static str {
+    match code {
+        "E100" => "找不到 adb：请确认 PadLend 安装目录下的 vendor\\adb 还在（重装可恢复）",
+        "E101" => "请回到平板的「无线调试」页面确认 IP:端口（关掉再打开会分配新端口），确认平板没有休眠后重试",
+        "E102" => "平板没有开放 /dev/uhid：请确认开发者选项里的「USB 调试（安全设置）」可用",
+        "E103" => "平板端服务启动失败：确认平板没有锁屏、空间充足，然后重试",
+        "E104" => "端口转发失败：本机 1234 端口可能被占用（关掉其它 PadLend/scrcpy 实例再试）",
+        "E105" => "握手失败：平板端服务没起来，重试一次通常就好",
+        _ => "请确认平板已连接、未锁屏，且无线调试仍然开启",
+    }
+}
+
+/// 去掉只给开发者看的内部备注：界面上只留"原因本身"，别让用户读工程细节。
+fn user_facing_detail(detail: &str) -> &str {
+    let trimmed = detail.trim();
+    match trimmed.strip_suffix("（已跳过，避免等待 adb connect 超时）") {
+        Some(head) => head.trim(),
+        None => trimmed,
+    }
+}
+
 /// 从列表移除在线设备时，逐条 `adb disconnect` 的超时（与断开按钮一致）。
 const REMOVE_ADB_DISCONNECT_TIMEOUT_S: f64 = 3.0;
 
@@ -222,9 +255,33 @@ fn devices_add(engine: &Arc<Engine>, params: &Value) -> Result<Value, String> {
     };
     let code = text_param(params, "code");
     if !code.is_empty() {
-        let _ = adb.pair(&address, &code, 30.0);
+        // 配对结果不能丢：配对失败时后面必然连不上，用户只会看到一句
+        // 与本机无关的"连接超时"，而真正的原因（配对码过期/端口不对）被吞掉。
+        if let Err(err) = adb.pair(&address, &code, 30.0) {
+            // adb 的原文已经带地址和判断，这里只补"下一步怎么做"。
+            let detail = err.detail.trim().to_string();
+            engine.emit_log("DEVICE", detail.clone());
+            return Err(format!(
+                "{detail}。请趁平板「使用配对码配对设备」弹窗还开着填：弹窗关掉后配对码和配对端口都会失效"
+            ));
+        }
     }
-    let _ = adb.connect(&address, 20.0);
+    // 只有网络地址才需要先 adb connect：USB 序列号交给 devices_connect 走 USB 路径
+    // （对 USB 序列号跑 adb connect 必然报错，不能因此拦下 USB 添加）。
+    if address.contains(':') {
+        if let Err(err) = adb.connect(&address, 20.0) {
+            let detail = err.detail.trim().to_string();
+            engine.emit_log("DEVICE", detail.clone());
+            // 配对成功却连不上，最常见的原因是用户填了"配对端口"——它不能用来连调试。
+            return Err(if code.is_empty() {
+                detail
+            } else {
+                format!(
+                    "{detail}。配对本身已成功，能连接的是「无线调试」主页面上的 IP:端口，和配对弹窗里的端口不是同一个"
+                )
+            });
+        }
+    }
     devices_connect(engine, &json!({ "serial": address }))
 }
 
@@ -241,6 +298,9 @@ fn devices_connect(engine: &Arc<Engine>, params: &Value) -> Result<Value, String
     // 取代次要在触发连接之前：此刻之后任何一次 devices.cancel 都会让本轮
     // 轮询立刻收尾（否则用户只能干等 CONNECT_TIMEOUT_S）。
     let epoch = engine.connect_epoch();
+    // 失败时把 device.serial 还原：否则配置里会留下一个连不上的地址，
+    // 下次启动的 auto_connect 会照着它去连，用户以为"软件坏了"。
+    let previous_serial = engine.requested_serial();
     engine.set_requested_serial(&serial);
     engine.emit_log("DEVICE", format!("连接请求：{serial}"));
     if serial.contains(':') {
@@ -259,6 +319,12 @@ fn devices_connect(engine: &Arc<Engine>, params: &Value) -> Result<Value, String
     let deadline = Instant::now() + Duration::from_secs_f64(CONNECT_TIMEOUT_S);
     let mut found = None;
     let mut last_progress = Instant::now();
+    // 只看"本次请求之后"新产生的失败：上一次尝试的失败与本轮无关。
+    let failure_base = router.connect_failure_seq();
+    let mut last_failure: Option<crate::logic::router::ConnectFailure> = None;
+    let mut last_failure_seq = 0u64;
+    let mut repeated_code = String::new();
+    let mut repeated = 0u32;
     while Instant::now() < deadline {
         if engine.connect_cancelled(epoch) {
             // 取消可能发生在 connect_device 之后，会话已经在后台跑起来了：
@@ -270,6 +336,24 @@ fn devices_connect(engine: &Arc<Engine>, params: &Value) -> Result<Value, String
         if let Some(facts) = router.facts() {
             if !facts.serial.trim().is_empty() {
                 found = Some(facts);
+                break;
+            }
+        }
+        if let Some(failure) = router.connect_failure_since(failure_base) {
+            // 同一确定性失败连续两次（端口不可达之类）说明再等也不会好：
+            // 立刻收尾，把 router 里记录的真实原因返回给界面，而不是空转到 30s。
+            // 只数**新的**失败序号，否则同一个失败会被每 100ms 的轮询重复数到。
+            if failure.seq != last_failure_seq {
+                last_failure_seq = failure.seq;
+                if failure.code == repeated_code {
+                    repeated += 1;
+                } else {
+                    repeated_code = failure.code.clone();
+                    repeated = 1;
+                }
+            }
+            last_failure = Some(failure);
+            if repeated >= CONNECT_DEFINITIVE_REPEATS && definitive_connect_code(&repeated_code) {
                 break;
             }
         }
@@ -302,9 +386,32 @@ fn devices_connect(engine: &Arc<Engine>, params: &Value) -> Result<Value, String
             Ok(json!({ "ok": true, "message": "" }))
         }
         None => {
-            let message = format!(
-                "连接超时（{CONNECT_TIMEOUT_S:.0}s）：请确认 USB 调试已授权，且 adb 能看到设备"
-            );
+            // 没连上：还原配置里的地址，并按 router 记录的真实原因给出提示。
+            if previous_serial != serial && engine.requested_serial() == serial {
+                engine.set_requested_serial(&previous_serial);
+            }
+            let message = match &last_failure {
+                Some(failure) if definitive_connect_code(&failure.code) => {
+                    // 确定性失败：后台重试也不会成功，挂起会话免得一直空转。
+                    if let Some(router) = engine.router() {
+                        router.disconnect_device();
+                    }
+                    format!(
+                        "连接失败（{}）：{}。{}",
+                        failure.code,
+                        user_facing_detail(&failure.detail),
+                        connect_failure_hint(&failure.code)
+                    )
+                }
+                Some(failure) => format!(
+                    "连接超时（{CONNECT_TIMEOUT_S:.0}s）：{}。{}",
+                    user_facing_detail(&failure.detail),
+                    connect_failure_hint(&failure.code)
+                ),
+                None => format!(
+                    "连接超时（{CONNECT_TIMEOUT_S:.0}s）：还没收到 {serial} 的设备信息。请确认平板上的无线调试已开启、平板已解锁回到桌面，然后重试（首次连接可能需要十几秒）"
+                ),
+            };
             engine.emit_log("DEVICE", format!("操作失败：{message}"));
             Ok(json!({ "ok": false, "message": message }))
         }
@@ -998,6 +1105,21 @@ mod tests {
         match call(&engine, "config.save", &json!({ "patch": 42 })) {
             Reply::Error(message) => assert_eq!(message, "配置补丁必须是对象"),
             other => panic!("应报错：{other:?}"),
+        }
+    }
+
+    /// 只有地址/端口类错误才算"再等也不会好"，且每种失败码都要有可操作提示。
+    #[test]
+    fn definitive_failure_codes_and_hints() {
+        assert!(definitive_connect_code("E100"), "adb 缺失不该继续等");
+        assert!(definitive_connect_code("E101"), "端口不可达不该继续等");
+        assert!(!definitive_connect_code("E105"), "握手失败值得重试");
+        assert!(!definitive_connect_code(""));
+        for code in ["E100", "E101", "E102", "E103", "E104", "E105", "E106", "E900"] {
+            assert!(
+                !connect_failure_hint(code).trim().is_empty(),
+                "{code} 必须给用户一句下一步怎么做"
+            );
         }
     }
 

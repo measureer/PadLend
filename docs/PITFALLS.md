@@ -1633,3 +1633,19 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 版本 | 2.5.6 |
 | 教训 | **轮询周期 = 事实的最大陈旧时间**。几何只要依赖某条事实，那条事实的更新周期就是几何误差的上界；用户最容易踩的路径恰好是「事实刚变就动手」，所以除了缩短周期，还要有「操作开始前的事件驱动补查」（逼近贴边时提前问一次），而不是等到操作已经发生。但**异步提前问一次不够**：预热要 100ms 以上才回来，赶不上「转屏后立刻压线」，最终还得在真要动手的那一步之前按新鲜度同步补一次（有超时、一次性），把「多数时候对」补成「入口那一下确定对」。 |
 | 再犯的代价 | 入口边错位容易被误判成旋转矩阵 / 镜像问题（2.5.4→2.5.5 刚修过镜像），于是去改发送方向，越改越乱；真正的判据是「入口点的 x 是不是还等于旧宽高 −1」，一眼就能从 `cap.start` 日志看出来。补查若顺手做成「同步 adb + 正常回调」，表现为**一压线整个引擎卡死**（不崩、不报错、鼠标仍被遮罩扣住），比原来的错位更难查。 |
+
+## 40. 2.5.6 补录：首次安装后连不上无线设备，退出重开就好（启动失败留下的陈旧 facts 让 Router 永不重启）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 全新安装后第一次添加无线设备：平板那边已经显示「已连接无线调试」，界面的「连接」一直转圈，等 30s 以上最后提示「连接超时（30s）：请确认 USB 调试已授权，且 adb 能看到设备」。把软件退出再打开、或者刷新一下设备列表重连，就又能连上。 |
+| 触发条件 | 首次连接撞上任意一次**启动阶段**的瞬时失败（旧 `adb forward` 还没释放、平板刚授权、服务端刚被杀掉、端口占用……）。只要这次失败发生在「选完设备」之后、「会话真正跑起来」之前，后面就整场坏掉，直到软件重启。 |
+| 相关文件 | `padlend-core/src/tablet/session.rs`（`start_locked` 写事实、`start` 的 Err 清理分支、`stop`）、`padlend-core/src/logic/router.rs`（`connect_attempt`、`read_facts`、`session.reconnect`）、`padlend-core/src/service/api.rs`（`devices_connect` 的 30s 轮询） |
+| 根因 | `start_locked` 在**选完设备**时就把 `facts` 写成 `Some`（此时还没推 jar、没转发、没握手），而启动失败分支只做 `teardown()` + `started = false`，**不清 facts**。Router 的 `connect_attempt` 下一轮先 `*facts = read_facts()`，读到残留的 `Some` 就走 `session.reconnect()`；重连见「未启动」直接返回 `Ok(None)`（它不负责启动），facts 仍是那个残留值 → `session_healthy()` 失败 → 记 `E101 连接后健康检查失败`。**Router 从此再也不调 `start()`**，每一轮都重复同一句假原因。能恢复的唯一路径是 `stop()`（里面 `set_facts(None)`）—— 也就是用户「退出重开就好」。与此同时 `devices_connect` 完全不知道 Router 里已经有失败码，只会盲等 `CONNECT_TIMEOUT_S = 30`，最后报一句与真实原因无关的「请确认 USB 调试已授权」。 |
+| 修法 | ① 启动失败分支加 `self.set_facts(None)`（事实只能代表「正在跑的会话」）；② `connect_attempt` 改成 `if facts.is_none() \|\| !self.session.started()` 才决定 `start()`，并在 `reconnect()` 返回 `Ok(None)` 且未启动时回落到 `start()`（新增 `SessionPort::started()`，默认 `false`，测试替身按 facts 语义实现）；③ Router 记录 `ConnectFailure { seq, code, detail }` 并提供 `connect_failure_seq()` / `connect_failure_since(seq)`，`devices_connect` 用请求开始时的序号做基线，同一个确定性失败码（E100/E101）连续两次就提前收尾，把真实 detail + 提示返回界面；④ 失败时还原 `device.serial`，避免污染下次启动的 `auto_connect`；⑤ 用户点「连接」后的头 8 次重试压到最长 2s（`FAST_RETRY_ATTEMPTS` / `FAST_RETRY_INTERVAL_S`），别让 1/2/4/8/16s 的阶梯把 30s 窗口耗在等待上；⑥ `devices.add` 不再吞掉 `adb pair` / `adb connect` 的错误。 |
+| 如何验证 / 回归 | 单测：`failed_start_clears_stale_facts`（`FakeAdb` 让 `forward` 失败 → 断言 `facts().is_none()` 且 `!started()`；去掉 `set_facts(None)` 该用例立刻失败）、`connect_failure_is_recorded_and_cleared`、`early_retries_after_user_connect_are_fast`、`definitive_failure_codes_and_hints`。真实引擎探针：死端口 `devices.add` 从 34.9s 降到 2.4s 并返回真实原因；用 `net.Server` 占住 `127.0.0.1:<server_port>` 模拟「启动瞬时失败」，修复后每轮都真的重新 `start()`（stderr 出现 `[tablet.session] 启动阶段 …`），端口释放后 22.3s 自动连上。 |
+| 版本 | 2.5.6 |
+| 教训 | **「失败时留下的状态」比失败本身更危险**。清理分支只回滚了 `started` 却漏了 `facts`，而这个事实的下游判断（`reconnect` vs `start`）决定了「会不会再试」：一个漏清的字段就能把可自愈的瞬时失败变成必须重启的死局。凡是「写事实早于真正成功」的地方，失败路径必须把事实一起回滚，并且下游要能用 `started()` 这类显式状态校正残留事实，而不是靠「facts 是不是 Some」猜会话状态。 |
+| 再犯的代价 | 症状（转圈 30s 后一句「请确认 USB 调试已授权」）与根因（陈旧 facts 导致永不重启）完全不同，而且**重开就好**，极易被当成平板端问题或 adb 授权问题反复排查；安装版的 `service.log` 还是 0 字节，真机上连这条 `E101 连接后健康检查失败` 的日志都看不到，只能靠探针抓 stderr。 |
+
+

@@ -20,17 +20,41 @@
   时**不回调** Router（`apply_orientation_quiet`）：此时 Router 正持着 Inner 锁，事实回调会走
   `on_session_facts` 再锁一次 Inner，同一线程重入 std::sync::Mutex 就是死锁；朝向事件改由
   `enter_captured` 自己补发 `RouterEvent::Orientation`。
+- **首次安装后连不上无线设备，退出重开就好**：会话在「选完设备」时就把设备事实写成 `Some`，
+  而启动失败（推 jar / `adb forward` / 控制握手）的清理分支只调 `teardown()`、**不清事实**；
+  Router 的 `connect_attempt` 读到残留事实就去 `reconnect()`，重连见「未启动」直接回 `Ok(None)`，
+  于是每一轮都以「连接后健康检查失败（E101）」收尾、**再也不调 `start()`**，只能退出重开
+  （`stop()` 才清事实）。首装第一次连接恰好赶上旧 forward 未释放、平板刚授权这类瞬时失败，
+  就会整场坏掉；而 `devices.connect` 只会空等到 30s 再回一句「请确认 USB 调试已授权」，
+  与真实原因无关，界面就是一直转圈。修法：① 启动失败分支 `set_facts(None)`；② `connect_attempt`
+  在事实残留但会话未启动时重新 `start()`（新增 `SessionPort::started()`），`reconnect()` 返回
+  `Ok(None)` 且未启动时同样回落；③ Router 记录最近一次连接失败（`ConnectFailure` /
+  `connect_failure_seq` / `connect_failure_since`），`devices.connect` 只看本次请求之后的新失败，
+  同一个确定性失败码（E100/E101）连续两次就提前收尾，返回真实原因 + 可操作提示；④ 用户点「连接」
+  后的头 8 次重试走快速窗口（最长 2s，`FAST_RETRY_ATTEMPTS` / `FAST_RETRY_INTERVAL_S`），
+  不再让 1/2/4/8/16s 的阶梯把 30s 窗口耗在等待上；⑤ 失败时还原 `device.serial`，避免把连不上的
+  地址留在配置里污染下次启动的自动连接；⑥ `devices.add` 不再吞掉 `adb pair` / `adb connect` 的结果：
+  配对码过期、把「配对端口」当连接端口这类错误直接显示在弹窗里，而且只有网络地址才 pre-connect
+  （USB 序列号仍走 USB 路径）。
 
 ### 验证
 
-- `cargo test`（padlend-core）：584 passed、10 ignored。新增
+- `cargo test`（padlend-core）：588 passed、10 ignored。新增
   `prewarm_orientation_fires_when_approaching_the_tablet_edge`、
   `prewarm_orientation_ignores_sideways_awayward_and_far_moves`、
   `entering_capture_refreshes_stale_facts_before_the_burst`、
   `refresh_orientation_raises_the_wake_and_throttles`、
   `fresh_facts_resyncs_orientation_when_the_cache_is_old`、
-  `fresh_facts_does_not_invoke_the_facts_callback`（补查路径不回调，见 PITFALLS 39 的死锁说明）。
+  `fresh_facts_does_not_invoke_the_facts_callback`（补查路径不回调，见 PITFALLS 39 的死锁说明）；
+  首连修复：`failed_start_clears_stale_facts`（启动失败必须清事实，去掉修法该用例即失败）、
+  `connect_failure_is_recorded_and_cleared`、`early_retries_after_user_connect_are_fast`、
+  `definitive_failure_codes_and_hints`。
 - 复现路径（转屏后 1s 内压线）仍需真机确认：转屏 → 立刻把鼠标推到贴边，入口应落在与推入高度一致的位置。
+- 首连用探针（真实引擎 + 真平板 192.168.66.73:37825，`--serve --no-hooks`）实测：连不上的地址
+  `devices.add` 2.4s 返回真实原因（修复前 34.9s + 一句无关的「连接超时」）；`devices.connect`
+  7.5s 返回「连接失败（E101）：…端口不可达」（修复前空转 30s）。用本地占住端口的场景复现
+  「启动失败后不再重试」：修复前第 2、3 轮直接报 E101「连接后健康检查失败」且 stderr 里没有任何
+  `start()` 日志；修复后每轮都真的重启，端口释放后 22.3s 自动连上，不再需要重开软件。
 
 ## [2.5.5] — 2026-12-01
 
