@@ -963,28 +963,6 @@ impl SendMsg {
     }
 }
 
-/// 把"用户视角（逻辑坐标）的位移"换算成"面板坐标的位移"。
-///
-/// Android 的 UHID 相对鼠标报文按**物理面板**坐标系施加，再由显示旋转映射到
-/// 逻辑坐标：逻辑位移 = M⁻¹ · 面板位移（M 是 `ui::Transform(ROT_n)` 的线性部分）。
-/// 所以显示旋转 90/180/270 时必须先乘 M 再发，否则指针每动一下都往反方向跑。
-///
-/// 180°（orientation = 2）在 HONOR CGA-W00（2136×3200，dumpsys 里
-/// `Viewport ... orientation=2`、Transform `{-1,0,2136, 0,-1,3200}`）上实测：
-/// 发 +50 计数 → 逻辑指针 −99 px，发 +60 计数 → −121 px，两轴同时取反。
-/// 90/270 按 AOSP `Transform::ROT_90/ROT_270` 的线性部分实现，未做真机验证。
-fn rotate_delta(orientation: i32, dx: i32, dy: i32) -> (i32, i32) {
-    match orientation.rem_euclid(4) {
-        // ROT_90：x' = -y, y' = x
-        1 => (-dy, dx),
-        // ROT_180：x' = -x, y' = -y（真机实测）
-        2 => (-dx, -dy),
-        // ROT_270：x' = y, y' = -x
-        3 => (dy, -dx),
-        _ => (dx, dy),
-    }
-}
-
 /// 锁外派发的事件（回调缓冲）。
 #[derive(Debug)]
 enum RouterEvent {
@@ -3452,21 +3430,28 @@ impl Router {
 
     /// 写一条报文并记账（对应 Python _send_mouse_message）。
     ///
-    /// 位移在**出口**做一次显示旋转换算（PITFALLS 38）：入口 burst、实时移动、
-    /// 心跳/全松（位移为 0）都走这里，模型与几何仍然全在逻辑坐标里。
+    /// 位移**原样**发出，不做任何显示旋转换算（2.5.5，PITFALLS 38 重写）。
+    ///
+    /// 2.5.4 曾在这里按 `orientation` 乘一次 M（"面板位移 = M·逻辑位移"），
+    /// 依据是实机上 `dumpsys input` 的 `hoveringPointers` 读数。那个读数是
+    /// **面板坐标**，而用户看到的光标是 `(W-1-x, H-1-y)` 的镜像：PointerController
+    /// 对相对报文乘 M、绘制光标时又乘 M⁻¹，两者相消。于是在出口再乘一次 M 等于
+    /// 把整块指针镜像了一次——180°（CGA-W00）上表现为穿屏入口落到相反的一侧、
+    /// 鼠标往右推指针往左跑。
+    ///
+    /// 2.5.5 的实测（HONOR CGA-W00，orientation=2）：
+    /// - `getevent` 抓到的计数与点击落点：发 −1143 计数 → 面板 x 撞到 2136，
+    ///   而点击光点出现在屏幕 x≈0，即"看得出"的位置是面板的镜像；
+    /// - 驱动读数到面板 (120, 120) 后点击，光点落在屏幕 (2016, 3020) =
+    ///   `(2136-120, 3200-121)`；面板 (443, 2900) 的点击落在 (1692, 280)。
+    ///
+    /// 结论：**用户看到的位移 = 发出的计数**，模型与几何仍然全在逻辑坐标里，
+    /// 出口不需要也不允许再转一次。
     fn send_mouse_message(&self, message: &SendMsg) {
-        let (dx, dy) = if message.dx == 0 && message.dy == 0 {
-            (0, 0)
-        } else {
-            let orientation = self
-                .lock_inner()
-                .facts
-                .as_ref()
-                .map(|facts| facts.orientation)
-                .unwrap_or(0);
-            rotate_delta(orientation, message.dx, message.dy)
-        };
-        match self.session.send_mouse(message.buttons, dx, dy, message.wheel) {
+        match self
+            .session
+            .send_mouse(message.buttons, message.dx, message.dy, message.wheel)
+        {
             Ok(()) => self.note_write_success(Some(message)),
             Err(err) => self.note_write_failure(&err),
         }
@@ -5591,49 +5576,41 @@ mod tests {
         assert!(transitions.contains(&(State::Arming, State::Captured, "manual".to_string())));
     }
 
-    /// 2.5.4：显示旋转决定面板位移的方向（PITFALLS 38）。
+    /// 2.5.5：出口**不再**按显示旋转换算（PITFALLS 38 重写）。
     ///
-    /// 180° 是 HONOR CGA-W00 的实测结果（两轴同时取反）；90/270 按 AOSP
-    /// `Transform::ROT_90/ROT_270` 的线性部分，真机未验证但表要锁住。
+    /// 2.5.4 在 `send_mouse_message` 里乘了一次 M，理由是 `hoveringPointers`
+    /// 的读数在 180° 上两轴取反。但那是**面板坐标**，用户看到的光标是它的镜像
+    /// `(W-1-x, H-1-y)`：平台对相对报文乘 M、绘制光标时又乘 M⁻¹，两者相消。
+    /// 再乘一次 M 的结果是：入口 burst 打到相反的一侧、鼠标往右推指针往左跑。
+    /// 所以 orientation=0 与 orientation=2 必须发出**逐条相同**的报文。
     #[test]
-    fn rotate_delta_follows_display_rotation() {
-        assert_eq!(rotate_delta(0, 100, -50), (100, -50));
-        assert_eq!(rotate_delta(1, 100, -50), (50, 100));
-        assert_eq!(rotate_delta(2, 100, -50), (-100, 50));
-        assert_eq!(rotate_delta(3, 100, -50), (-50, -100));
-        // 越界编号按模 4 归一化（dumpsys 只会给 0..3，防御式处理）。
-        assert_eq!(rotate_delta(4, 7, 9), (7, 9));
-        assert_eq!(rotate_delta(6, 7, 9), (-7, -9));
-        assert_eq!(rotate_delta(-2, 7, 9), (-7, -9));
-    }
-
-    /// 2.5.4：180° 屏幕上每条报文的位移都必须取反（真机上发 +50 计数指针左移 99 px）。
-    #[test]
-    fn captured_reports_invert_on_rotated_display() {
-        let plain = make_rig(test_config());
-        let rotated = make_rig(test_config());
-        rotated.session.set_facts(Some(DeviceFacts::new(
-            "FAKE0001", "FAKE", 1600, 2560, 2, 1.0, 0,
+    fn captured_reports_ignore_display_rotation() {
+        let mut cfg = test_config();
+        cfg.motion.px_per_count = 2.0;
+        let upright = make_rig(cfg.clone());
+        let turned = make_rig(cfg);
+        upright.session.set_facts(Some(DeviceFacts::new(
+            "FAKE0001", "FAKE", 1600, 2560, 0, 1.312, -3,
+        )));
+        turned.session.set_facts(Some(DeviceFacts::new(
+            "FAKE0001", "FAKE", 1600, 2560, 2, 1.312, -3,
         )));
 
-        plain.capture_manually();
-        rotated.capture_manually();
-        plain.settle();
-        rotated.settle();
+        upright.capture_manually();
+        turned.capture_manually();
+        upright.settle();
+        turned.settle();
 
-        let straight = plain.reports();
-        let flipped = rotated.reports();
-        assert_eq!(straight.len(), flipped.len(), "两边的报文条数应一致");
+        let straight = upright.reports();
+        let rotated = turned.reports();
         assert!(
             straight.iter().any(|report| report.1 != 0 || report.2 != 0),
             "入口 burst 不该是空的"
         );
-        for (upright, turned) in straight.iter().zip(flipped.iter()) {
-            assert_eq!(upright.0, turned.0, "按键位不受旋转影响");
-            assert_eq!(upright.3, turned.3, "滚轮不受旋转影响");
-            assert_eq!(turned.1, -upright.1, "x 位移应取反: {upright:?} vs {turned:?}");
-            assert_eq!(turned.2, -upright.2, "y 位移应取反: {upright:?} vs {turned:?}");
-        }
+        assert_eq!(
+            straight, rotated,
+            "显示旋转不该改变任何一条报文（平台自己会对齐）"
+        );
     }
 
     /// 2.5.4：旋转重建估计器时不能丢掉 motion.px_per_count 的校准值。

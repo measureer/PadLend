@@ -2,6 +2,33 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.5.5] — 2026-12-01
+
+### 修复
+
+- **转屏后穿屏落点镜像、进入后指针反向（更正 2.5.4）**：2.5.4 把 `adb shell dumpsys input` 里的
+  `hoveringPointers` 当成逻辑坐标，据此在发送出口按 `facts.orientation` 又乘了一次显示变换。
+  实测那串数字是**面板坐标**：用户看到的光标是它的镜像 `(W-1-x, H-1-y)` —— 平台施加相对报文时
+  乘 M、绘制光标时又乘 M 的逆，两者相消。多转一次的后果就是整块指针被镜像：从 Windows 左下穿屏、
+  平板指针出现在右上，进入后鼠标往右推、指针往左跑。2.5.5 删掉 `rotate_delta()`，
+  `send_mouse_message` 原样发出 dx/dy，模型、几何、报文全部留在逻辑坐标。
+- **转屏丢标定值**：`apply_facts` 重建估计器改用 `model_scale()`（2.5.4 已修，本次补回归测试
+  `rotation_keeps_calibrated_px_per_count`）。
+
+### 保留（2.5.4 已合入，本次未改）
+
+- 布局页按在画布空白处平移视野，只有按在平板本体上才拖动设备。
+- 卸载勾选「删除应用数据」时清掉 `%APPDATA%\PadLend` 与 `%LOCALAPPDATA%\PadLend`。
+- 首装默认 `device.auto_connect = false`、`ui.close_to_tray = true`。
+
+### 验证
+
+- `cargo test`（padlend-core）：578 passed、10 ignored（`captured_reports_ignore_display_rotation`
+  取代 2.5.4 的两个旋转移位用例）；`npm test -- --run`：95 passed / 16 files。
+- 真机（CGA-W00，2136×3200，`orientation=2`）：`getevent -lt /dev/input/event12` 抓到的计数与
+  模型一致；驱动读数到面板 (120,120) 后左键点击，光点落在屏幕 (2016,3020)；面板 (443,2900) 的
+  点击落在 (1692,280) —— 两者恒为镜像，证明出口不能再转。
+
 ## [2.5.4] — 2026-12-01
 
 ### 修复
