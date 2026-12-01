@@ -29,6 +29,7 @@
 | 安装版缺 jar/adb、sidecar 找不到 | [7.2](#72-sidecar-解析失败回退到开发期-python) [7.3](#73-资源清单双轨安装版与-zip-版不一致) |
 | 开启「保持平板亮屏」后开发者选项被改 | [1.5](#15-保持平板亮屏改坏了开发者选项的保持唤醒状态) |
 | 设置页开关没反应、疑似空开关 | [6.5](#65-只有开关没有实现的显示指针幽灵) |
+| 转屏后穿屏落点镜像/上下颠倒，进入后指针突然跳 | [38](#38-254-补录转屏后穿屏落点镜像进入后指针跳变相对鼠标按面板坐标施加) [35](#35-251-补录入口落点上下颠倒沿边轴从未重同步2026-11-29) |
 | CI 红了但不知道是不是环境问题 | [8.1](#81-无设备环境测试必须-skip-而不是-fail) [8.2](#82-真实窗口测试藏在-padlend_ui_tests-后面) |
 
 ---
@@ -1603,4 +1604,21 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 修法 | 自动入口改用 `warp_to_calibrated`：固定 7 counts/包（饱和区），总 counts 按 `scale × 1.5` 折算，发完把估计器 x/y 直接设为目标；手动接管仍用旧 `warp_to`，避免改动 `router_scenarios.json` 的 manual 报文序列。 |
 | 教训 | 「按 2px/count 建模」对普通相对移动成立，不代表对入口 warp 也成立；任何用相对报文模拟绝对定位的路径，都必须按设备真实加速曲线标定，且必须在目标设备上量落点，不能只看模型。 |
 | 验证 | 手机 left/right edge 5 个入口点误差 ≤13px（最上点受夹紧影响约 30px）；普通输入 +100px 实际 +75px；手动 5 个 fixture 场景逐报文一致；`cargo test` 576 passed。 |
+
+## 38. 2.5.4 补录：转屏后穿屏落点镜像、进入后指针跳变（相对鼠标按面板坐标施加）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 平板转 180° 后穿屏：从 Windows **左下**滑入，指针出现在平板**右上**；从**左上**滑入出现在**左下**附近。从左侧边缘进入的那一刻先落在该侧，随即整段跳到相反一端。 |
+| 触发条件 | 平板连上并转过 180°（CGA-W00 日志 `orientation=2`）之后的任意边缘穿越；竖屏（orientation=0）完全正常，所以很容易判断成「偶发」。 |
+| 相关文件 | `padlend-core/src/logic/router.rs`（`rotate_delta`、`send_mouse_message`、`apply_facts`、`enter_captured`） |
+| 根因 ① | UHID 鼠标是**相对设备**：引擎按「Windows 屏幕方向 = 平板逻辑方向」下发 dx/dy，而 Android `PointerController` 会先按 Viewport 的 `Transform::ROT_n` 把面板坐标**逆映射**成逻辑坐标再施加。180° 时两轴都要取反，不取反就是关于屏幕中心的点反射 —— 左下进、右上出正是 (dx,dy) → (−dx,−dy) 缺失的结果；「先落在该侧再跳到相反一端」是入口 resync 的 burst 先按面板坐标走对、随后的 warp 又按逻辑坐标走反。 |
+| 根因 ② | 同一次转屏还会把标定值弄丢：`apply_facts` 重建 `CursorEstimator` 时用 `facts.xscale_or_one()` 而不是 `model_scale()`，把用户标定的 `motion.px_per_count`（实测 2.0）换回设备 xscale（1.312）。入口 resync / pin 的 counts 由 `trunc(轴长 / scale)` 算，scale 一变小 burst 就变长：实机同一布局 resync 26→39、pin 9→13（`cap.start` 日志），落点被推过头。 |
+| 修法 | 新增 `rotate_delta(orientation, dx, dy)`：0→(dx,dy)、1→(−dy,dx)、2→(−dx,−dy)、3→(dy,−dx)（`rem_euclid(4)` 归一化），在发送队列唯一出口 `send_mouse_message` 里按当前 `facts.orientation` 施加；位移为 0 的心跳与松键报文不参与。`apply_facts` 改用 `model_scale()`，与 `ensure_estimator` 一致。 |
+| 如何验证 / 回归 | 单测：`rotate_delta_follows_display_rotation`（四方向 + 越界/负数归一）、`captured_reports_invert_on_rotated_display`（orientation=2 的会话上逐条报文 dx/dy 取反而 buttons/wheel 不变）、`rotation_keeps_calibrated_px_per_count`（`px_per_count=2.0` 转屏后仍是 2.0）；`cargo test --lib logic::router` 66 passed。真机回归：转 180° 后分别从左下/左上/上/下穿屏，落点应与 PC 侧同侧；`adb shell dumpsys input | findstr hovering` 可直接看指针位置。 |
+| 版本 | 2.5.4 |
+| 再犯的代价 | 默认竖屏下永远复现不出来，只有转过 180° 的设备中招，而且一重连/一转屏就回到镜像状态；用户描述只能是「鼠标乱飞」，很容易被当成加速曲线问题去调 `gain`，越调越偏。 |
+
+> 90° / 270°（`orientation=1/3`）的位移矩阵取自 `Transform::ROT_90/270` 的线性部分，目前**没有真机数据**；若横屏设备落点呈 ±90° 偏转，先复核这两个方向，不要先怀疑加速曲线。
+
 

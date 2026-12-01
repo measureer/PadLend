@@ -927,7 +927,7 @@ version: 1
 device:
   serial: ""                    # 空 = 自动选择
   prefer_usb: true
-  auto_connect: true
+  auto_connect: false           # 2.5.4 起默认关闭
   server_port: 1234
 
 placement:                      # 由 GUI 写入

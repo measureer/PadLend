@@ -220,7 +220,9 @@ impl Default for DeviceCfg {
         Self {
             serial: String::new(),
             prefer_usb: true,
-            auto_connect: true,
+            // 2.5.4：首次安装默认不自动连接。老设备列表还在，用户在设备页点一下就连；
+            // 默认自动连会在装好后立刻抢占鼠标/键盘，看起来像装了个"远程控制后门"。
+            auto_connect: false,
             server_port: i64::from(C::DEFAULT_SERVER_PORT),
             known: Vec::new(),
             macs: OrderedMap::new(),
@@ -524,7 +526,9 @@ impl Default for UiCfg {
             language: "zh_CN".to_string(),
             theme: "dark".to_string(),
             tray_notifications: true,
-            close_to_tray: false,
+            // 2.5.4：首次安装默认"关闭窗口 = 收进托盘"。用户点 X 时进程还在跑，
+            // 托盘图标能唤回来；真退出走托盘菜单的"退出 PadLend"。
+            close_to_tray: true,
         }
     }
 }
@@ -2137,7 +2141,9 @@ mod tests {
         assert_eq!(cfg.device.serial, "");
         assert_eq!(cfg.placement.scale, 1.0);
         assert!(cfg.device.prefer_usb);
-        assert!(cfg.device.auto_connect);
+        // 2.5.4：首装默认不自动连接，但默认收进托盘。
+        assert!(!cfg.device.auto_connect);
+        assert!(cfg.ui.close_to_tray);
     }
 
     #[test]

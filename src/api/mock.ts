@@ -28,7 +28,8 @@ export function defaultConfig(): Config {
     device: {
       serial: '',
       prefer_usb: true,
-      auto_connect: true,
+      // 与 padlend-core 的 DeviceCfg::default() 一致：2.5.4 起首装不自动连接。
+      auto_connect: false,
       server_port: 1234,
       known: ['192.168.1.23:5555'],
       macs: { '192.168.1.23:5555': 'a4:ef:39:1c:22:08' },
@@ -79,7 +80,8 @@ export function defaultConfig(): Config {
       language: 'zh_CN',
       theme: 'dark',
       tray_notifications: true,
-      close_to_tray: false,
+      // 与 padlend-core 的 UiCfg::default() 一致：2.5.4 起首装默认收进托盘。
+      close_to_tray: true,
     },
     misc: {
       clipboard_sync: true,

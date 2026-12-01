@@ -72,13 +72,14 @@ describe('声明式设置 schema', () => {
     const config = defaultConfig();
     config.device.serial = '192.168.68.129:35071';
     const field = SETTING_GROUPS.find((g) => g.id === 'misc')!.fields[0];
-    expect(readField(config, field)).toBe(true);
-    const next = writeField(config, field, false);
-    expect(next.device.auto_connect).toBe(false);
+    // 2.5.4：首装默认关闭自动连接。
+    expect(readField(config, field)).toBe(false);
+    const next = writeField(config, field, true);
+    expect(next.device.auto_connect).toBe(true);
     expect(next.device.serial).toBe('192.168.68.129:35071');
     expect(next.device.known).toEqual(config.device.known);
-    expect(config.device.auto_connect).toBe(true);
-    expect(settingsPatch(next).device?.auto_connect).toBe(false);
+    expect(config.device.auto_connect).toBe(false);
+    expect(settingsPatch(next).device?.auto_connect).toBe(true);
   });
 
   it('速度滑条以 1/100 倍率显示并写回', () => {

@@ -62,11 +62,13 @@ describe('核心功能与交互（mock 后端）', () => {
     nav('设置');
     await waitFor(() => expect(screen.getByText('鼠标')).toBeTruthy());
     const toggle = screen.getByRole('switch', { name: '关闭窗口时最小化到托盘' });
-    fireEvent.click(toggle);
+    // 2.5.4：首装默认开启，这里改成关闭来验证"草稿未提交"。
     expect(toggle.getAttribute('aria-checked')).toBe('true');
-    expect(useAppStore.getState().config.ui.close_to_tray).toBe(false); // 草稿未提交
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
+    expect(useAppStore.getState().config.ui.close_to_tray).toBe(true); // 草稿未提交
     fireEvent.click(screen.getAllByRole('button', { name: '保存设置' })[0]);
-    await waitFor(() => expect(useAppStore.getState().config.ui.close_to_tray).toBe(true));
+    await waitFor(() => expect(useAppStore.getState().config.ui.close_to_tray).toBe(false));
     expect(screen.getAllByText(/已保存/).length).toBeGreaterThan(0);
   });
 

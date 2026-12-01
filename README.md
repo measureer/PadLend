@@ -52,7 +52,7 @@ adb shell 'exec 3<>/dev/uhid && echo OPEN_OK'
 Get-FileHash .\PadLend-2.5.2-win64.zip -Algorithm SHA256
 ```
 
-安装器默认装到 `%LOCALAPPDATA%\Programs\PadLend`。配置写在 `%APPDATA%\PadLend\`（`config.yaml`、`devices.json`），升级覆盖程序目录不会丢配置；日志写在 `%LOCALAPPDATA%\PadLend\`（见「日志与诊断」）。免安装包请保持 `PadLend.exe`、`padlend-core.exe` 与 `vendor\` 在同一目录。
+安装器默认装到 `%LOCALAPPDATA%\PadLend`（currentUser 模式）。配置写在 `%APPDATA%\PadLend\`（`config.yaml`、`devices.json`），升级覆盖程序目录不会丢配置；日志写在 `%LOCALAPPDATA%\PadLend\`（见「日志与诊断」）。卸载时勾选「删除应用数据」会连同这两处一起清掉（2.5.4 起），不勾选则保留，重装后仍能读到原来的配置和设备记录。免安装包请保持 `PadLend.exe`、`padlend-core.exe` 与 `vendor\` 在同一目录。
 
 > 当前构建没有代码签名，Windows 可能提示「未知发布者」；点「更多信息 → 仍要运行」，或按 SHA-256 核对。
 
@@ -96,7 +96,7 @@ version: 1
 device:
   serial: ""              # 空 = 自动选择第一台
   prefer_usb: true
-  auto_connect: true      # false = 启动后不自动连接，在设备页手动连接
+  auto_connect: false     # 2.5.4 起默认关闭；true = 启动后自动连接上次的设备
   server_port: 1234       # 1024–65535
   known: []               # 已停用：仅作迁移源；非空时每次启动幂等并入 devices.json
   macs: {}                # 已停用：仅作迁移源；非空时每次启动幂等并入 devices.json
@@ -140,7 +140,7 @@ ui:
   language: zh_CN         # 预留字段，目前仅中文界面
   theme: dark             # dark / light
   tray_notifications: true
-  close_to_tray: false    # 关闭主窗时收进托盘继续运行
+  close_to_tray: true     # 2.5.4 起默认开启；关闭主窗时收进托盘继续运行
 misc:
   clipboard_sync: true
   keep_screen_on: false

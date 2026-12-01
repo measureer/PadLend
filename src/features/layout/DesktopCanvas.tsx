@@ -3,6 +3,7 @@
  * 性能要点：
  * - 拖动/平移/缩放只改 DOM transform，不触发 React 重渲染（旧版每次移动都重建 QGraphicsScene）；
  * - pointermove 用 rAF 合帧；主题色走 CSS 变量，不逐帧解析调色板；
+ * - 按在平板本体才拖动设备，按空白处 = 平移画布（2.5.4）；
  * - 只在 pointerup 提交一次 Placement，父组件才重渲染；
  * - 视野只在显示器变化 / 用户点「显示全部」/ 画布尺寸变化（且用户还没动过视野）时重算，
  *   拖动不会重置缩放。
@@ -274,12 +275,18 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
     if (event.button !== 0) return;
     setCtx(null);
     const { sceneX, sceneY } = toScene(event.clientX, event.clientY);
-    if (spaceRef.current) {
+    // 2.5.4：按在**平板本身**（含它的文字/圆点）才拖动设备；按在画布空白处
+    // 一律平移画布。旧版把整块 SVG 都当成拖设备，用户只想挪视野点一下空白，
+    // 设备就会被吸附到最近的边段上，看起来像「点一下就把安卓设备弄过来了」。
+    const target = event.target as Node | null;
+    const onTablet = !!target && !!tabletRef.current?.contains(target);
+    if (spaceRef.current || !onTablet || !placement) {
       panRef.current = { x: event.clientX, y: event.clientY, tx: viewRef.current.tx, ty: viewRef.current.ty };
       event.currentTarget.setPointerCapture(event.pointerId);
+      // 复用 dragging 的 grabbing 光标；平移本身只改 transform，不提交摆位。
+      setDragging(true);
       return;
     }
-    if (!placement) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     dragRef.current = { originX: sceneX, originY: sceneY, placement, corner: placement.cornerPriority, shiftHandled: false };
     setDragging(true);

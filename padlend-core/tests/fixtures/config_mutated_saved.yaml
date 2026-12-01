@@ -2,7 +2,7 @@ version: 1
 device:
   serial: ABC123
   prefer_usb: true
-  auto_connect: true
+  auto_connect: false
   server_port: 1234
   known:
   - 192.168.1.9:5555
@@ -61,7 +61,7 @@ ui:
   language: zh_CN
   theme: light
   tray_notifications: true
-  close_to_tray: false
+  close_to_tray: true
 misc:
   clipboard_sync: true
   keep_screen_on: true

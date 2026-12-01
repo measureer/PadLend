@@ -963,6 +963,28 @@ impl SendMsg {
     }
 }
 
+/// 把"用户视角（逻辑坐标）的位移"换算成"面板坐标的位移"。
+///
+/// Android 的 UHID 相对鼠标报文按**物理面板**坐标系施加，再由显示旋转映射到
+/// 逻辑坐标：逻辑位移 = M⁻¹ · 面板位移（M 是 `ui::Transform(ROT_n)` 的线性部分）。
+/// 所以显示旋转 90/180/270 时必须先乘 M 再发，否则指针每动一下都往反方向跑。
+///
+/// 180°（orientation = 2）在 HONOR CGA-W00（2136×3200，dumpsys 里
+/// `Viewport ... orientation=2`、Transform `{-1,0,2136, 0,-1,3200}`）上实测：
+/// 发 +50 计数 → 逻辑指针 −99 px，发 +60 计数 → −121 px，两轴同时取反。
+/// 90/270 按 AOSP `Transform::ROT_90/ROT_270` 的线性部分实现，未做真机验证。
+fn rotate_delta(orientation: i32, dx: i32, dy: i32) -> (i32, i32) {
+    match orientation.rem_euclid(4) {
+        // ROT_90：x' = -y, y' = x
+        1 => (-dy, dx),
+        // ROT_180：x' = -x, y' = -y（真机实测）
+        2 => (-dx, -dy),
+        // ROT_270：x' = y, y' = -x
+        3 => (dy, -dx),
+        _ => (dx, dy),
+    }
+}
+
 /// 锁外派发的事件（回调缓冲）。
 #[derive(Debug)]
 enum RouterEvent {
@@ -3429,11 +3451,22 @@ impl Router {
     }
 
     /// 写一条报文并记账（对应 Python _send_mouse_message）。
+    ///
+    /// 位移在**出口**做一次显示旋转换算（PITFALLS 38）：入口 burst、实时移动、
+    /// 心跳/全松（位移为 0）都走这里，模型与几何仍然全在逻辑坐标里。
     fn send_mouse_message(&self, message: &SendMsg) {
-        match self
-            .session
-            .send_mouse(message.buttons, message.dx, message.dy, message.wheel)
-        {
+        let (dx, dy) = if message.dx == 0 && message.dy == 0 {
+            (0, 0)
+        } else {
+            let orientation = self
+                .lock_inner()
+                .facts
+                .as_ref()
+                .map(|facts| facts.orientation)
+                .unwrap_or(0);
+            rotate_delta(orientation, message.dx, message.dy)
+        };
+        match self.session.send_mouse(message.buttons, dx, dy, message.wheel) {
             Ok(()) => self.note_write_success(Some(message)),
             Err(err) => self.note_write_failure(&err),
         }
@@ -3726,19 +3759,24 @@ impl Router {
         if !changed {
             return false;
         }
-        let mut estimator =
-            match CursorEstimator::new(facts.width, facts.height, facts.xscale_or_one()) {
-                Ok(estimator) => estimator,
-                Err(err) => {
-                    self.fault(
-                        inner,
-                        events,
-                        err.code(),
-                        &format!("旋转重建失败: {}", err.detail()),
-                    );
-                    return false;
-                }
-            };
+        // 校准值优先（与 ensure_estimator 一致）：旋转只换宽高，不能把
+        // motion.px_per_count 标定出的比例丢掉，否则入口 burst 的距离会整体算错。
+        let mut estimator = match CursorEstimator::new(
+            facts.width,
+            facts.height,
+            self.model_scale(facts.xscale_or_one()),
+        ) {
+            Ok(estimator) => estimator,
+            Err(err) => {
+                self.fault(
+                    inner,
+                    events,
+                    err.code(),
+                    &format!("旋转重建失败: {}", err.detail()),
+                );
+                return false;
+            }
+        };
         estimator.reset(None, None);
         inner.estimator = Some(estimator);
         inner.facts = Some(facts.clone());
@@ -5551,6 +5589,75 @@ mod tests {
         let transitions = rig.transitions();
         assert!(transitions.contains(&(State::Idle, State::Arming, "manual".to_string())));
         assert!(transitions.contains(&(State::Arming, State::Captured, "manual".to_string())));
+    }
+
+    /// 2.5.4：显示旋转决定面板位移的方向（PITFALLS 38）。
+    ///
+    /// 180° 是 HONOR CGA-W00 的实测结果（两轴同时取反）；90/270 按 AOSP
+    /// `Transform::ROT_90/ROT_270` 的线性部分，真机未验证但表要锁住。
+    #[test]
+    fn rotate_delta_follows_display_rotation() {
+        assert_eq!(rotate_delta(0, 100, -50), (100, -50));
+        assert_eq!(rotate_delta(1, 100, -50), (50, 100));
+        assert_eq!(rotate_delta(2, 100, -50), (-100, 50));
+        assert_eq!(rotate_delta(3, 100, -50), (-50, -100));
+        // 越界编号按模 4 归一化（dumpsys 只会给 0..3，防御式处理）。
+        assert_eq!(rotate_delta(4, 7, 9), (7, 9));
+        assert_eq!(rotate_delta(6, 7, 9), (-7, -9));
+        assert_eq!(rotate_delta(-2, 7, 9), (-7, -9));
+    }
+
+    /// 2.5.4：180° 屏幕上每条报文的位移都必须取反（真机上发 +50 计数指针左移 99 px）。
+    #[test]
+    fn captured_reports_invert_on_rotated_display() {
+        let plain = make_rig(test_config());
+        let rotated = make_rig(test_config());
+        rotated.session.set_facts(Some(DeviceFacts::new(
+            "FAKE0001", "FAKE", 1600, 2560, 2, 1.0, 0,
+        )));
+
+        plain.capture_manually();
+        rotated.capture_manually();
+        plain.settle();
+        rotated.settle();
+
+        let straight = plain.reports();
+        let flipped = rotated.reports();
+        assert_eq!(straight.len(), flipped.len(), "两边的报文条数应一致");
+        assert!(
+            straight.iter().any(|report| report.1 != 0 || report.2 != 0),
+            "入口 burst 不该是空的"
+        );
+        for (upright, turned) in straight.iter().zip(flipped.iter()) {
+            assert_eq!(upright.0, turned.0, "按键位不受旋转影响");
+            assert_eq!(upright.3, turned.3, "滚轮不受旋转影响");
+            assert_eq!(turned.1, -upright.1, "x 位移应取反: {upright:?} vs {turned:?}");
+            assert_eq!(turned.2, -upright.2, "y 位移应取反: {upright:?} vs {turned:?}");
+        }
+    }
+
+    /// 2.5.4：旋转重建估计器时不能丢掉 motion.px_per_count 的校准值。
+    ///
+    /// 旧实现用 facts.xscale（Android 的 XScale=1.312）直接覆盖，模型比例从
+    /// 2.0 掉到 1.312，入口 burst 的距离与落点全偏（实机 resync 26→39、pin 9→13）。
+    #[test]
+    fn rotation_keeps_calibrated_px_per_count() {
+        let mut cfg = test_config();
+        cfg.motion.px_per_count = 2.0;
+        let rig = make_rig(cfg);
+        rig.router.toggle_manual();
+        assert_eq!(
+            rig.router.estimator().map(|est| est.xscale()),
+            Some(2.0),
+            "首次建估计器应按校准值"
+        );
+
+        rig.router.on_session_facts(DeviceFacts::new(
+            "FAKE0001", "FAKE", 2560, 1600, 1, 1.312, 0,
+        ));
+        let estimator = rig.router.estimator().expect("旋转后应有估计器");
+        assert_eq!((estimator.width(), estimator.height()), (2560, 1600));
+        assert_eq!(estimator.xscale(), 2.0, "旋转不能覆盖校准比例");
     }
 
     /// 2.5.1：入口先沿边轴重同步到最近的边，再 warp 到入口点。

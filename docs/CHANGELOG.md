@@ -2,6 +2,47 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.5.4] — 2026-12-01
+
+### 修复
+
+- **转屏后穿屏落点镜像、进入瞬间指针跳走**：UHID 鼠标是相对设备，Android `PointerController`
+  会先按 Viewport 的 `Transform::ROT_n` 把面板坐标逆映射成逻辑坐标再施加，而引擎一直按
+  「Windows 屏幕方向 = 平板逻辑方向」下发。转过 180° 的设备上，从 Windows 左下穿屏，平板指针
+  出现在右上（两轴都取反的点反射）。新增 `rotate_delta()`，在发送队列唯一出口
+  `send_mouse_message` 按 `facts.orientation` 旋转 dx/dy（0 / 90 / 180 / 270），位移为 0 的
+  心跳与松键报文不变。同时 `apply_facts` 重建估计器改用 `model_scale()`：转屏不再把标定的
+  `motion.px_per_count`（实测 2.0）换回设备 xscale（1.312），入口 resync / pin 的 burst 长度也
+  恢复正常（实机同一布局 resync 39→26、pin 13→9）。
+- **布局页点一下空白就把平板吸过去**：画布空白处按下现在平移视野（`grab` / `grabbing` 光标），
+  只有按在平板本体上才拖动设备；Shift 仍可把拖动限制在吸附轴上。
+- **卸载时勾选「删除应用数据」清不干净**：NSIS 模板只删 `com.padlend.desktop`（WebView2 缓存），
+  PadLend 自己的 `%APPDATA%\PadLend`（`config.yaml`、`devices.json`、标定状态与日志）和
+  `%LOCALAPPDATA%\PadLend`（安装目录、`service.log` / `shell.log` / `*.bak-*`）都会留下，
+  重装后原样读回。新增 `NSIS_HOOK_POSTUNINSTALL`：只在勾选了「删除应用数据」且不是升级时
+  `RmDir /r /REBOOTOK` 清这两处，安装目录被改到别的位置时一并清掉（先排除盘符根）。另加
+  `NSIS_HOOK_PREUNINSTALL`，卸载前先收掉安装目录里的 adb，避免 `vendor\adb` 被占用导致删不干净。
+
+### 改进
+
+- **首装默认值**：`device.auto_connect` 默认 `false`（打开软件不再自动连接上次的设备），
+  `ui.close_to_tray` 默认 `true`（关闭窗口收进托盘继续运行）。已保存配置的老用户不受影响，
+  设置页里仍可随时改。
+
+### 验证
+
+- `cargo test`（padlend-core）：579 passed、10 ignored（新增 `rotate_delta_follows_display_rotation`、
+  `captured_reports_invert_on_rotated_display`、`rotation_keeps_calibrated_px_per_count`）；
+  rawinput 1、tablet 5。
+- `npm test -- --run`：95 passed / 16 files。
+- 安装器：`makensis` 重新编译 `target/release/nsis/x64/installer.nsi` 通过（只剩既有的
+  6000（`$'` 转义）与 6040（语言串）警告）。
+- 真机：`orientation=2` 的位移取反已在 CGA-W00 上实测（发 +50 计数、指针 −99 px；+60 → −121 px），
+  入口 resync / pin 的 counts 变化是从 `service.log` 的 `cap.start` 反推的；四个方向的穿屏落点
+  整体回归待发布前复测。90° / 270° 目前没有真机数据。
+- 本地构建：`dist/PadLend-2.5.4-setup.exe`（5,962,619 B）、`PadLend-2.5.4-win64.zip`
+  （7,954,252 B）、`SHA256SUMS.txt`；安装器文件版本 2.5.4。
+
 ## [2.5.3] — 2026-11-29
 
 ### 改进
