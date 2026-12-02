@@ -385,21 +385,6 @@ pub struct MotionCfg {
     /// 手速浮动（快推测得偏小、慢推偏大），取偏小的固定值最安全 —— 估计器会比真实
     /// 指针慢一点，「到顶」判定只会偏晚，绝不会在屏幕中部就交还。见 PITFALLS 23。
     pub px_per_count: f64,
-    /// warp 报文的比例增益：模型按 px_per_count 换算距离，真实指针每计数
-    /// 走的像素还要再乘这个系数。
-    ///
-    /// 不是设备常数，而是**发送模式**的函数：同一块 CGA-W00 上，7 计数/条、
-    /// 间隔 60ms 慢发是精确 2.6795 px/计数（线性）；同一批 7 计数报文每帧 4 条
-    /// 挤着发（入口 warp 的节奏）实测 1.8~2.6 倍；127 计数/条挤在帧里可达
-    /// 5.28 px/计数。LIO-AN00 则有明确的加速曲线，≥3 计数饱和在 1.5 倍
-    /// （PITFALLS 37）。
-    ///
-    /// 所以这里只给「粗投」用的中位数：LIO 用 1.5，CGA 用 2.0（实测中位）。
-    /// 精确落点靠入口闭环（ENTRY_FIX_*）：burst 发完后读 hoveringPointers 真值、
-    /// 按误差补发小批报文，并用「补发计数 → 实际位移」反解真实倍率。
-    /// 校准流程写入 px_per_count 时应一并置 1.0：校准量到的就是真实拖拽比例，
-    /// 已经包含放大，再乘一次会重复计入。
-    pub warp_gain: f64,
 }
 
 impl Default for MotionCfg {
@@ -416,7 +401,6 @@ impl Default for MotionCfg {
             edge_band_px: i64::from(C::EDGE_BAND_PX),
             boundary_inset_px: i64::from(C::BOUNDARY_INSET_PX),
             px_per_count: 2.0,
-            warp_gain: C::WARP_GAIN_DEFAULT,
         }
     }
 }
@@ -881,9 +865,6 @@ impl Config {
         if !(self.motion.px_per_count == 0.0 || (1.0..=10.0).contains(&self.motion.px_per_count)) {
             problems.push("motion.px_per_count 必须是 0 或 1.0..10.0".to_string());
         }
-        if !(C::WARP_GAIN_MIN..=C::WARP_GAIN_MAX).contains(&self.motion.warp_gain) {
-            problems.push("motion.warp_gain 必须在 1.0..3.0".to_string());
-        }
         // repair 会把负值恢复默认，validate 也必须能报出来（P1-24：以前只有
         // repair 会改，validate 说"合法"，两份契约对不上）。
         if self.motion.entry_margin_px < 0 {
@@ -1027,10 +1008,6 @@ impl Config {
             if !(motion.px_per_count == 0.0 || (1.0..=10.0).contains(&motion.px_per_count)) {
                 found.push("motion.px_per_count 必须是 0（未校准）或 1.0..10.0，已恢复默认".to_string());
                 motion.px_per_count = motion_defaults.px_per_count;
-            }
-            if !(C::WARP_GAIN_MIN..=C::WARP_GAIN_MAX).contains(&motion.warp_gain) {
-                found.push("motion.warp_gain 必须在 1.0..3.0，已恢复默认".to_string());
-                motion.warp_gain = motion_defaults.warp_gain;
             }
             if motion.entry_margin_px < 0 {
                 found.push("motion.entry_margin_px 不能为负，已恢复默认".to_string());
@@ -1210,7 +1187,6 @@ fn section_motion(raw: Option<&Value>) -> MotionCfg {
     take_int(map, "edge_band_px", &mut out.edge_band_px);
     take_int(map, "boundary_inset_px", &mut out.boundary_inset_px);
     take_float(map, "px_per_count", &mut out.px_per_count);
-    take_float(map, "warp_gain", &mut out.warp_gain);
     out
 }
 
@@ -1531,11 +1507,6 @@ pub fn validate_tree(tree: &JsonValue) -> Vec<String> {
     if let Some(value) = tree_f64(motion.and_then(|value| value.get("px_per_count"))) {
         if !(value == 0.0 || (1.0..=10.0).contains(&value)) {
             problems.push("motion.px_per_count 必须是 0 或 1.0..10.0".to_string());
-        }
-    }
-    if let Some(value) = tree_f64(motion.and_then(|value| value.get("warp_gain"))) {
-        if !(C::WARP_GAIN_MIN..=C::WARP_GAIN_MAX).contains(&value) {
-            problems.push("motion.warp_gain 必须在 1.0..3.0".to_string());
         }
     }
     if let Some(value) = tree_i64(motion.and_then(|value| value.get("entry_margin_px"))) {
@@ -2630,12 +2601,7 @@ mod tests {
             write_case_file(&path, case);
 
             let cfg = Config::load(&path);
-            // 2.5.7 新增 motion.warp_gain；fixture 由 Python 侧生成、不含该键，
-            // 对拍前先剔掉（其余字段仍与 fixture 逐字段一致）。
-            let mut actual = cfg.to_dict().expect("to_dict");
-            if let Some(Json::Object(motion)) = actual.get_mut("motion") {
-                motion.remove("warp_gain");
-            }
+            let actual = cfg.to_dict().expect("to_dict");
             assert_json_eq(&format!("{name}.config"), &actual, &case["config"]);
             let actual_issues: Vec<String> = cfg.issues().iter().map(|item| normalize_ts(item)).collect();
             let expected_issues: Vec<String> = json_strings(&case["issues"])

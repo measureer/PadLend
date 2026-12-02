@@ -1715,3 +1715,16 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 如何验证 / 回归 | 单测：exit_learns_warp_ratio_after_quick_move（入口真值 (500,1450)，穿右边缘后按 4.96 px/计数 摆出口真值，raw(-200,0) 推出左边缘；断言 warp_ratio≈4.96 且 FakeSession 记录 save 为 (FAKE0001, ratio)）、entry_uses_persisted_warp_ratio（入口前 set_stored_warp_ratio，进入后即用该值）、prime_pointer_skips_home_pin_sweep（prime 后入口报文总数 <100，无 prime 时 278）、warp_ratio_persists_per_serial（S1 读回 4.96，S2 None；99.0/0.1 被拒）、exit_learning_subtracts_user_movement（用户沿边轴走 20 计数，真值里的用户段被减掉，比例仍≈4.96）、trusted_entry_skips_fix_on_user_move（有落盘比例时用户一动，entry_fix 立即为 None）。cargo test 617 passed / 10 ignored；npm test 95 passed。真机待回归：重启后第一次入口、快速二次穿屏、回拽是否消失；日志 cap.entry prime / cap.warp_ratio load / cap.warp_ratio exit / cap.fix ok。 |
 | 版本 | 2.6.3 |
 | 教训 | **学习点必须放在「信号一定到达」的时刻，而不是「我们希望它到达」的时刻**。入口纠偏的样本被用户的自然动作反复取消，比例就永远学不会；出口的真值在用户已经停手之后读，没有时序竞争，才是稳定的学习点。凡是「学到的参数」都要问：进程重启后它还在吗？第一次连接时它有过吗？没有的话，默认路径就必须是保守的（宁可欠发让纠偏往前补），而不是继续用全局值猜。另一个反复出现的教训：**不要把「中间状态已经到达」当成已知**（home pin 后伪造 (0,0)），扫角/顶边的落地精度不足以支撑比例反解。 |
+
+## 46. 2.6.4：删掉 motion.warp_gain —— 系统已经能测的量，不要再让用户猜（2026-12-02）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 配置页有一个「入口 warp 放大」数字（1.0..3.0，默认 1.5），用户不知道自家平板该填多少；换设备、校准、升级后行为还会变。2.5.7 加它时是必要的，2.6.3 之后它只影响「这台设备还没学到过比例」的第一次入口。 |
+| 触发条件 | 第一次安装/换设备/清掉状态文件后的第一次穿屏；或者用户手工改过这个值。 |
+| 相关文件 | padlend-core/src/config.rs（MotionCfg）、padlend-core/src/logic/router.rs（enter_captured 的 configured_gain、warp_to_calibrated）、padlend-core/src/constants.rs（WARP_GAIN_*）、src/lib/configSchema.ts、src/api/types.ts、src/api/mock.ts、src/features/settings/SettingsPage.tsx |
+| 根因 | 2.5.7 时系统没有测量入口比例的手段，只能把「每计数走多少像素」暴露给用户粗调；2.6.3 已经能从入口纠偏/出口真值实测、按设备 serial 落盘，这个旋钮就退化成「用户替系统记住一个它自己马上就能测到的值」。它还是每台设备不同的量，留在界面上只会制造配置负担和「为什么填 1.5 还是偏」的困惑。 |
+| 修法 | 删除 MotionCfg.warp_gain 字段、解析、校验、修复、配置页字段、前端类型/默认值、校准时的归 1 逻辑；第一次入口的兜底固定为 WARP_GAIN_DEFAULT(1.5)，实测比例（warp_ratio）一存在就优先。老配置里的 warp_gain 由 serde 未知字段忽略，下次保存自然消失。 |
+| 如何验证 / 回归 | cargo test 617 passed / 10 ignored；npm test 95 passed；老 config.yaml（含 warp_gain）加载不报错，保存后的 motion 段不再有该键；入口日志从 warp_gain=... configured=... 变为只打印实际用的 warp_gain 和 ratio。 |
+| 版本 | 2.6.4 |
+| 教训 | **一个可测量的量一旦有了测量路径，手工旋钮就应该退场**。留着手工值不仅多一个配置面，还会让用户误以为系统没在学；兜底只需要一个常量，不需要一个设置项。判断「这层能不能删」的标准不是它历史上有没有用，而是它今天是否还承担**别的路径无法承担**的职责：2.5.1/2.5.2/2.6.0/2.6.1 都还在为无真值设备、硬件线性区、第一次入口服务，所以保留；只有 warp_gain 的职责被实测+落盘完全接管。 |

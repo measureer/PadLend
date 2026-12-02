@@ -180,11 +180,9 @@ export function SettingsPage() {
               onChange={change}
               onMeasured={(value) => {
                 // 只改草稿，仍然走统一的「保存设置」提交（和其它字段一致）。
-                // 2.5.7：校准量到的就是真实拖拽比例（已含指针加速的放大），
-                // 所以顺手把入口 warp 的增益归 1，避免再乘一次 1.5。
                 commitDraft({
                   ...draft,
-                  motion: { ...draft.motion, px_per_count: value, warp_gain: 1 },
+                  motion: { ...draft.motion, px_per_count: value },
                 });
                 setBanner(null);
               }}

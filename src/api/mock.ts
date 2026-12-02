@@ -58,7 +58,6 @@ export function defaultConfig(): Config {
       edge_band_px: 1,
       boundary_inset_px: 0,
     px_per_count: 2.0,
-    warp_gain: 1.5,
     },
     keyboard: {
       forward: true,

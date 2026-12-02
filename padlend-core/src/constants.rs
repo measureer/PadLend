@@ -429,21 +429,20 @@ pub const CORNER_DIRECTION_RATIO: f64 = 0.15;
 /// 默认增益。
 pub const DEFAULT_GAIN: f64 = 1.0;
 
-/// 入口 warp 的比例增益默认值（motion.warp_gain）。
+/// 入口 warp 还没测到真实比例时的固定兜底增益。
+///
+/// 2.6.4 起不再作为配置项暴露：比例由入口纠偏/出口真值实测，并按设备 serial
+/// 落盘（warp_ratio_state.json）；只有「这台设备还没学到过」的第一次入口才用
+/// 这个中位数，精确落点由入口闭环（ENTRY_FIX_*）纠正。
 ///
 /// 这个系数不是设备常数，而是「发送模式」的函数：LIO-AN00 有明确的加速曲线，
-/// ≥3 计数/条饱和在 1.5 倍（PITFALLS 37），正好对上 warp 的 7 计数/条；
-/// CGA-W00 慢发（60ms 一条）是精确 2.6795 px/计数，但同一批 7 计数报文每帧
-/// 4 条挤着发（正是入口 warp 的节奏）实测放大到 1.8~2.6 倍（PITFALLS 41）。
-///
-/// 所以这里只给一个「粗投」用的中位数，精确落点由入口闭环纠正
-/// （ENTRY_FIX_*：发完 burst 读 hoveringPointers 真值，按误差补发小批报文）。
-/// 换设备/换发送模式后不要指望它一步到位。
+/// ≥3 计数/条饱和在 1.5 倍（PITFALLS 37）；CGA-W00 慢发是精确 2.6795 px/计数，
+/// 但入口 warp 每帧 4 条挤着发会放大到 1.8~2.6 倍（PITFALLS 41）。
 pub const WARP_GAIN_DEFAULT: f64 = 1.5;
-/// motion.warp_gain 允许的下限（不加速设备）。
+/// 入口增益的下限（不加速设备）。
 pub const WARP_GAIN_MIN: f64 = 1.0;
-/// motion.warp_gain 允许的上限。
-pub const WARP_GAIN_MAX: f64 = 3.0;
+/// 入口纠偏用的 burst 放大倍率上限（learn_burst_factor）。
+pub const BURST_FACTOR_MAX: f64 = 3.0;
 /// 默认上报频率（Hz）。
 ///
 /// 2.0.1 起 125：无线链路下 125 Hz 已经够跟手，报文少一半还更省电；

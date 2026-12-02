@@ -1004,8 +1004,8 @@ impl CursorEstimator {
         // 7 count/包在 LIO-AN00 上已高于加速饱和阈值（稳定 1.5 倍）；
         // CGA-W00 没有 PointerVelocityControlParameters 段，同样这串报文
         // 每帧 4 条挤着发时实测 1.8~2.6 倍，慢发才是 1.0 倍 —— 倍率随发送
-        // 模式漂，所以 2.5.7 起改由配置给「粗投」中位数（motion.warp_gain：
-        // LIO 1.5、CGA 2.0），精确落点交给入口闭环 EntryFix 纠正。
+        // 模式漂，2.6.4 起由 Router 实测并落盘（warp_ratio），这里只收一个
+        // 已经折算好的增益；还没测到时用固定中位数兜底。
         const WARP_STEP_LIMIT: i32 = 7;
         let step_limit = WARP_STEP_LIMIT;
         let warp_gain = if warp_gain.is_finite() && warp_gain >= C::WARP_GAIN_MIN {
@@ -3253,21 +3253,15 @@ impl Router {
         // 2.6.3：只统计 warp 自己的计数（不含归零扫角）。home pin 的 230 条如果
         // 算进 anchor (0,0) 的位移里，会把比例学成 1/3 左右，下一次 warp 过冲。
         let warp_counts;
-        // 2.5.7：入口 warp 的放大比例默认来自配置（默认 1.5，不加速设备设 1.0）。
-        // 2.6.2：只要之前有一次入口是从真值出发、且没被用户移动污染，warp_ratio
-        // 就是这台设备在入口发送节奏下的真实 px/计数；下一次直接按它折算，不再
-        // 用全局配置猜。配置值仍是兜底（第一次入口、或者还没学到）。
-        let configured_gain = self
-            .cfg()
-            .motion
-            .warp_gain
-            .clamp(C::WARP_GAIN_MIN, C::WARP_GAIN_MAX);
+        // 2.6.4：入口比例只来自实测（warp_ratio，按设备落盘）。还没测到之前
+        // 用固定中位数兜底即可 —— 2.5.7 的 motion.warp_gain 旋钮只是让用户
+        // 手工猜这个值，系统能自己测之后就是多余配置，已删除。
         let warp_measured = matches!(inner.warp_ratio, Some(ratio) if ratio > 0.0);
         let warp_gain = match inner.warp_ratio {
             Some(ratio) if ratio > 0.0 => {
                 (ratio / estimator.xscale()).max(C::WARP_GAIN_MIN)
             }
-            _ => configured_gain,
+            _ => C::WARP_GAIN_DEFAULT,
         };
         // 入口时的真值（None = 这次是"归零扫屏"进去的，学不了放大倍率）。
         let mut entry_truth: Option<(f64, f64)> = None;
@@ -3291,7 +3285,7 @@ impl Router {
                 estimator.sync_to(truth_x, truth_y);
                 entry_truth = Some((truth_x, truth_y));
                 rdebug!(
-                    "cap.entry truth=({truth_x:.1},{truth_y:.1}) target=({entry_x},{entry_y}) warp_gain={warp_gain:.2} configured={configured_gain:.2} ratio={:?}",
+                    "cap.entry truth=({truth_x:.1},{truth_y:.1}) target=({entry_x},{entry_y}) warp_gain={warp_gain:.2} ratio={:?}",
                     inner.warp_ratio
                 );
                 Vec::new()
@@ -4195,7 +4189,7 @@ impl Router {
                 continue;
             }
             let observed = delta / counts as f64;
-            // 除掉"模型本来就用上的增益"：burst_factor 是相对配置增益的倍率。
+            // 除掉"模型本来就用上的增益"：burst_factor 是相对入口增益的倍率。
             let factor = observed / (scale * fix.gain.max(0.01));
             if factor.is_finite() && factor > 0.2 {
                 learned = Some(match learned {
@@ -4207,7 +4201,7 @@ impl Router {
         let Some(factor) = learned else {
             return;
         };
-        let factor = factor.clamp(1.0, C::WARP_GAIN_MAX);
+        let factor = factor.clamp(1.0, C::BURST_FACTOR_MAX);
         let mut inner = self.lock_inner();
         inner.burst_factor = factor;
         rdebug!("cap.factor burst_factor={factor:.2} scale={scale:.2}");
