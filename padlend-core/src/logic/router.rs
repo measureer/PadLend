@@ -463,6 +463,30 @@ pub trait SessionPort: Send + Sync + fmt::Debug {
         self.pointer_truth(C::POINTER_FACT_MAX_AGE_S)
     }
 
+    /// 2.6.3：这台设备上次学到的入口 warp 比例（px/计数）。
+    ///
+    /// 学到的比例只存在 Router 内存里时，重启软件后的第一次入口又得用
+    /// `motion.warp_gain` 猜 —— CGA-W00 上配置 1.5×模型 2.0=3.0，实测却是
+    /// ~5 px/计数，于是每次启动后的第一次入口都过冲、再被纠偏拉回来。会话
+    /// 把它按 serial 落到配置目录，入口在 facts 第一次出现时载入。
+    /// 默认 None：测试替身与模拟会话没有持久化。
+    fn load_warp_ratio(&self, _serial: &str) -> Option<f64> {
+        None
+    }
+
+    /// 2.6.3：记住这台设备实测的入口 warp 比例。默认不写。
+    fn save_warp_ratio(&self, _serial: &str, _ratio: f64) {}
+
+    /// 2.6.3：发一条 1 计数位移，让 Android 给 UHID 鼠标建立光标 sprite。
+    ///
+    /// 第一次穿屏时我们还没发过任何带位移的报文，`dumpsys input` 里没有
+    /// hoveringPointers —— 入口只能靠 230 条归零扫屏（0.46s，指针先甩到
+    /// 左上角再回来）。先发 1 个计数，紧接着的补查就能读到真值，入口从
+    /// 真值直接 warp，不再扫屏。默认 false：测试替身没有"指针存在性"。
+    fn prime_pointer(&self) -> bool {
+        false
+    }
+
     /// 请求会话立刻补查一次平板指针真值（2.6.0：入口落点闭环纠偏用）。
     ///
     /// 与 refresh_orientation 共用唤醒旗标，但节流更小（每轮纠偏都要新样本）。
@@ -1222,6 +1246,22 @@ struct EntryFix {
     refresh_requests: u8,
 }
 
+/// 2.6.3：一次入口 warp 的存档，交给出口用**已静止**的真值反解比例。
+///
+/// 入口纠偏取样本要等 burst 排空 + 0.25s，而用户穿屏后往往 0.3s 内就动了
+/// 鼠标 —— 纠偏被取消，样本也拿不到，比例永远学不到。出口的真值是在用户
+/// 已经停止移动、且我们补查一次之后读的，没有时序竞争；出口真值减去入口
+/// 起点、再减去用户自己的模型位移，剩下的就是 warp 的实际位移。
+#[derive(Debug, Clone, Copy)]
+struct EntryWarp {
+    /// warp 出发时的真值（只有从真值出发的入口才记录）。
+    from: (f64, f64),
+    /// 这次 warp 自己发出的计数（不含扫角和 pin）。
+    counts: (i64, i64),
+    /// 沿边轴是否是 y（左右边）。
+    along_vertical: bool,
+}
+
 /// 全部可变状态（对应 Python Router 的实例字段，除发送队列/线程/回调）。
 struct Inner {
     /// start 是否调用过。
@@ -1269,6 +1309,22 @@ struct Inner {
     truth_checked_at: f64,
     /// 2.6.0：入口落点的闭环纠偏（None = 不在纠偏）。
     entry_fix: Option<EntryFix>,
+    /// 2.6.3：这次入口 warp 的起点/目标/计数，出口用它学真实比例。
+    entry_warp: Option<EntryWarp>,
+    /// 2.6.3：入口之后用户自己贡献的计数（出口学比例时排除）。
+    entry_user_counts: (i64, i64),
+    /// 2.6.3：入口之后用户移动让模型走的距离（模型坐标；出口学比例时减掉）。
+    entry_user_model: (f64, f64),
+    /// 2.6.3：入口纠偏是否已经用真值同步过模型。
+    ///
+    /// 同步之后模型位置不再是"warp 目标 + 用户位移"，出口的误差里混进了
+    /// 纠偏量，不能再拿来反解 warp 比例。
+    entry_fix_synced: bool,
+    /// 2.6.3：这次入口 warp 用的是实测比例（而不是配置猜的）。
+    ///
+    /// 实测比例下开环落点已经够准，用户一动就直接取消纠偏：不再等 0.3s
+    /// 宽限，否则用户在宽限期内移动时纠偏会把指针拉回入口点（"回拽"）。
+    entry_fix_trusted: bool,
     /// 2.6.0：入口 burst 的实测放大倍率（1.0 = 与模型一致）。
     ///
     /// 平板把"挤在一帧里的连续报文"当成一次高速甩动，实际位移是模型的 1.5–2 倍
@@ -1363,6 +1419,11 @@ impl Inner {
             return_deadline: 0.0,
             truth_checked_at: 0.0,
             entry_fix: None,
+            entry_warp: None,
+            entry_user_counts: (0, 0),
+            entry_user_model: (0.0, 0.0),
+            entry_fix_synced: false,
+            entry_fix_trusted: false,
             burst_factor: 1.0,
             warp_ratio: None,
             last_connect_failure: None,
@@ -1704,12 +1765,6 @@ impl Router {
     #[cfg(test)]
     fn warp_ratio_for_test(&self) -> Option<f64> {
         self.lock_inner().warp_ratio
-    }
-
-    /// 2.6.2：给测试直接注入入口 warp 比例。
-    #[cfg(test)]
-    fn set_warp_ratio_for_test(&self, ratio: Option<f64>) {
-        self.lock_inner().warp_ratio = ratio;
     }
 
     /// 当前设备事实；未连接时为 None。
@@ -2906,6 +2961,15 @@ impl Router {
         // 校准值优先：Android 指针速度让真实比例与 xscale 差一倍以上（PITFALLS 19/20）。
         let mut estimator = CursorEstimator::new(width, height, self.model_scale(facts.xscale_or_one()))?;
         estimator.reset(None, None);
+        // 2.6.3：首次启动时 facts 可能先由这里建立（没走 apply_facts），落盘的
+        // 入口比例也要在这里载入，否则重启后的第一次入口仍然按配置猜。
+        if inner.facts.is_none() {
+            inner.warp_ratio = None;
+            if let Some(ratio) = self.session.load_warp_ratio(&facts.serial) {
+                inner.warp_ratio = Some(ratio);
+                rdebug!("cap.warp_ratio load serial={} ratio={ratio:.2}", facts.serial);
+            }
+        }
         inner.facts = Some(facts);
         inner.estimator = Some(estimator);
         Ok(())
@@ -3126,6 +3190,16 @@ impl Router {
         // 不是 PITFALLS 26 那种常态轮询）；够新则直接用缓存，不跑 adb。
         // 2.6.2：新鲜度同时看 facts 和指针真值 —— 入口 warp 的起点是后者，真值
         // 被我们自己的位移报文作废时，facts 再新也换不来可靠的入口起点。
+        // 2.6.3：第一次穿屏时 UHID 鼠标还没有移动过，Android 侧没有光标 sprite，
+        // dumpsys 里也没有 hoveringPointers —— 入口只能靠 230 条归零扫屏。先发
+        // 1 个计数把指针建出来，紧接着的补查就能读到真值，入口从真值直接 warp。
+        if reason != "manual"
+            && self.session.pointer_truth_capable()
+            && self.session.pointer_truth(C::POINTER_FACT_MAX_AGE_S).is_none()
+            && self.session.prime_pointer()
+        {
+            rdebug!("cap.entry prime");
+        }
         if let Some(facts) = self
             .session
             .fresh_entry_facts(ORIENTATION_ENTRY_MAX_AGE_S, ORIENTATION_ENTRY_SYNC_S)
@@ -3176,6 +3250,9 @@ impl Router {
         let entry_edge = segment.edge.opposite();
         let mut reports;
         let resync_count;
+        // 2.6.3：只统计 warp 自己的计数（不含归零扫角）。home pin 的 230 条如果
+        // 算进 anchor (0,0) 的位移里，会把比例学成 1/3 左右，下一次 warp 过冲。
+        let warp_counts;
         // 2.5.7：入口 warp 的放大比例默认来自配置（默认 1.5，不加速设备设 1.0）。
         // 2.6.2：只要之前有一次入口是从真值出发、且没被用户移动污染，warp_ratio
         // 就是这台设备在入口发送节奏下的真实 px/计数；下一次直接按它折算，不再
@@ -3185,6 +3262,7 @@ impl Router {
             .motion
             .warp_gain
             .clamp(C::WARP_GAIN_MIN, C::WARP_GAIN_MAX);
+        let warp_measured = matches!(inner.warp_ratio, Some(ratio) if ratio > 0.0);
         let warp_gain = match inner.warp_ratio {
             Some(ratio) if ratio > 0.0 => {
                 (ratio / estimator.xscale()).max(C::WARP_GAIN_MIN)
@@ -3199,6 +3277,7 @@ impl Router {
             // 报文序列，也避免每次手动接管都让平板指针扫一遍屏幕。
             reports = Self::warp_to_entry(&mut estimator, entry_x, entry_y, false, warp_gain);
             resync_count = 0;
+            warp_counts = Self::sum_reports(&reports);
         } else {
             // 2.6.0：真值优先。空闲轮询（`dumpsys input` 顺带采）只要没被我们自己
             // 的报文作废，就给出平板指针的绝对位置；对齐之后直接从那儿 warp 到入口，
@@ -3222,6 +3301,9 @@ impl Router {
                 // 这比旧的"127 计数顶到最近的边"慢一点，但结果是确定的。
                 let home = Self::home_pin_reports(&estimator);
                 estimator.sync_to(0.0, 0.0);
+                // 2.6.3：不把 (0,0) 当成可学的 anchor —— 扫角那 230 条不在 warp
+                // 计数里，只有扫角"完整落地"时 (0,0) 才成立；报文丢了就会把比例学歪。
+                // 比例交给出口学（真值已静止），第一次入口靠落盘的比例兜底。
                 rdebug!(
                     "cap.entry home pin={} target=({entry_x},{entry_y})",
                     home.len()
@@ -3255,7 +3337,9 @@ impl Router {
             };
             resync_count = home.len();
             reports = home;
-            reports.extend(Self::warp_to_entry(&mut estimator, entry_x, entry_y, true, warp_gain));
+            let warp = Self::warp_to_entry(&mut estimator, entry_x, entry_y, true, warp_gain);
+            warp_counts = Self::sum_reports(&warp);
+            reports.extend(warp);
         }
         let clip = self.clip_rect(&*inner, &segment, &monitor, &tablet);
         inner.estimator = Some(estimator);
@@ -3284,10 +3368,6 @@ impl Router {
         let pin = Self::pin_to_edge_reports(entry_edge);
         let pin_count = pin.len();
         let report_count = reports.len();
-        // burst 的计数合计：入口纠偏收敛后用它反解平板的放大倍率。
-        let burst_counts = reports.iter().fold((0_i64, 0_i64), |acc, (dx, dy)| {
-            (acc.0 + i64::from(*dx), acc.1 + i64::from(*dy))
-        });
         reports.extend(pin);
         self.enqueue_burst(&reports);
         rdebug!("cap.burst queued={} pin={}", self.lock_queue().len(), pin_count);
@@ -3303,12 +3383,23 @@ impl Router {
             inner.buttons
         );
         rdebug!("cap.mask {}", self.mask.diagnose());
+        // 2.6.3：存档这次 warp，出口用静止后的真值学比例（用户一进来就动鼠标
+        // 也会被学到；入口纠偏那条路在那种情况下会被取消）。
+        inner.entry_warp = entry_truth.map(|from| EntryWarp {
+            from,
+            counts: warp_counts,
+            along_vertical: entry_edge.is_vertical(),
+        });
+        inner.entry_user_counts = (0, 0);
+        inner.entry_user_model = (0.0, 0.0);
+        inner.entry_fix_synced = false;
+        inner.entry_fix_trusted = warp_measured;
         // 2.6.0：burst 排空后读真值纠正落点（平板对位移有速度放大，开环到不了准）。
         self.start_entry_fix(
             inner,
             (entry_x, entry_y),
             entry_truth,
-            burst_counts,
+            warp_counts,
             warp_gain,
             entry_edge.is_vertical(),
         );
@@ -3334,6 +3425,13 @@ impl Router {
         (0..need(estimator.width()).max(need(estimator.height())))
             .map(|_| (-step, -step))
             .collect()
+    }
+
+    /// 一批报文的计数合计。
+    fn sum_reports(reports: &[(i32, i32)]) -> (i64, i64) {
+        reports.iter().fold((0_i64, 0_i64), |acc, (dx, dy)| {
+            (acc.0 + i64::from(*dx), acc.1 + i64::from(*dy))
+        })
     }
 
     /// 2.6.1（回归 2.5.1 的语义）：把"沿边轴"顶到最近的已知边。
@@ -3537,7 +3635,14 @@ impl Router {
             .motion
             .hid_clamp
             .clamp(1, i64::from(C::HID_CLAMP)) as i32;
+        let before_feed = estimator.position();
         let (dx, dy) = estimator.feed(f64::from(ev.dx), f64::from(ev.dy), gain, clamp);
+        let after_feed = estimator.position();
+        // 2.6.3：只累计用户移动让模型走的距离；warp 的位移由 warp_to_entry 直接
+        // 写进模型，不经过这条路径，出口减掉它剩下的就是 warp 的真实位移。
+        // 即使这一条被夹成 0 计数、模型内部仍有累加器位移，也必须记。
+        inner.entry_user_model.0 += after_feed.0 - before_feed.0;
+        inner.entry_user_model.1 += after_feed.1 - before_feed.1;
         let wheel = inner.take_wheel(ev.wheel);
         inner.estimator = Some(estimator);
         if inner.calib_active {
@@ -3546,6 +3651,9 @@ impl Router {
             inner.calib_dy += i64::from(dy);
         }
         if dx != 0 || dy != 0 {
+            // 2.6.3：出口学比例也要排除用户自己的位移。
+            inner.entry_user_counts.0 += i64::from(dx.abs());
+            inner.entry_user_counts.1 += i64::from(dy.abs());
             // 2.6.2：先记下用户自己贡献的计数，学入口比例时要把它排除掉
             // （真值位移 = warp + 用户移动，只拿 warp 的计数去除会把比例学高）。
             if let Some(fix) = inner.entry_fix.as_mut() {
@@ -3553,12 +3661,15 @@ impl Router {
                 fix.user_counts.1 += i64::from(dy.abs());
             }
             // 用户自己动了鼠标：入口纠偏收手，别把指针往回拽。
-            // 但穿屏那一拨位移常常在状态切换后才送到几十毫秒，所以留一段宽限。
+            // 但穿屏那一拨位移常常在状态切换后才送到几十毫秒，所以配置猜测
+            // 比例的入口留一段宽限。实测比例下开环落点已经够准，用户一动就
+            // 立刻收手 —— 否则宽限期内的移动会被纠偏拉回入口点（"回拽"）。
             if let Some(fix) = inner.entry_fix.as_ref() {
                 let now = self.clock.now();
-                if now - fix.started_at > C::ENTRY_FIX_ARM_GRACE_S {
+                let trusted = inner.entry_fix_trusted;
+                if trusted || now - fix.started_at > C::ENTRY_FIX_ARM_GRACE_S {
                     rdebug!(
-                        "cap.fix cancel user-move age={:.2}s d=({dx},{dy})",
+                        "cap.fix cancel user-move age={:.2}s trusted={trusted} d=({dx},{dy})",
                         now - fix.started_at
                     );
                     inner.entry_fix = None;
@@ -3623,12 +3734,23 @@ impl Router {
         // 那一帧刚发过位移报文，缓存真值必然被自己作废。所以这一下同步补查一次
         // （有界 `EXIT_TRUTH_SYNC_S`），先把模型钉到真实指针，再算落点；设备不
         // 提供真值通道或补查失败就保持原模型。
-        if let Some((truth_x, truth_y)) = self.session.fresh_exit_truth(C::EXIT_TRUTH_SYNC_S) {
-            if let Some(mut estimator) = inner.estimator {
+        let exit_truth = self.session.fresh_exit_truth(C::EXIT_TRUTH_SYNC_S);
+        if let Some((truth_x, truth_y)) = exit_truth {
+            if let Some(estimator) = inner.estimator {
+                // 2.6.3：先趁模型还没被真值覆盖，学这次入口 warp 的比例。
+                self.learn_warp_ratio_at_exit(inner, (truth_x, truth_y));
+                let mut estimator = estimator;
                 estimator.sync_to(truth_x, truth_y);
                 inner.estimator = Some(estimator);
             }
         }
+        // 2.6.3：入口学习窗口到此结束（没读到真值也关，避免下次入口用旧记录）。
+        inner.entry_warp = None;
+        inner.entry_fix = None;
+        inner.entry_user_counts = (0, 0);
+        inner.entry_user_model = (0.0, 0.0);
+        inner.entry_fix_synced = false;
+        inner.entry_fix_trusted = false;
         let mut exit_position: Option<(i32, i32)> = None;
         if let (Some(estimator), Some(placement)) = (inner.estimator, inner.placement.clone()) {
             let segment = inner.arm_segment.unwrap_or(placement.segment);
@@ -3878,18 +4000,44 @@ impl Router {
     /// 1. 这次入口从真值出发（`anchor_truth`），归零扫屏的起点只是"以为在角上"；
     /// 2. 沿边轴位移够大，且落点没撞到屏幕边（撞边时真实位移被截断）；
     /// 3. 用户自己在入口之后贡献的计数不超过 burst 的 1/5（否则位移里混进了
-    ///    用户移动，会把比例学高，下一次 warp 反而欠发）。
+    ///    用户移动，会把比例学高，下一次 warp 反而欠发）；并按模型记账减掉
+    ///    用户移动，剩下的才是 warp 的实际位移。
     fn learn_warp_ratio(&self, fix: &EntryFix, truth: (f64, f64)) {
         let Some((from_x, from_y)) = fix.anchor_truth else {
             return;
         };
-        let (delta, counts, user) = if fix.along_vertical {
-            (truth.1 - from_y, fix.sent_counts.1, fix.user_counts.1)
-        } else {
-            (truth.0 - from_x, fix.sent_counts.0, fix.user_counts.0)
+        // 2.6.3：用户自己的位移按模型记账减掉，和出口学习用同一套口径。
+        // 只靠"用户计数不超过 burst 的 1/5"不够：模型与设备每计数走的距离
+        // 不完全相等，留下的偏差会被当成 warp 的误差算进比例。
+        let (delta, counts, user, model_user, limit, at) = {
+            let inner = self.lock_inner();
+            let Some(estimator) = inner.estimator else {
+                return;
+            };
+            if fix.along_vertical {
+                let model_user = inner.entry_user_model.1;
+                (
+                    truth.1 - from_y - model_user,
+                    fix.sent_counts.1,
+                    fix.user_counts.1,
+                    model_user,
+                    f64::from(estimator.height()),
+                    truth.1,
+                )
+            } else {
+                let model_user = inner.entry_user_model.0;
+                (
+                    truth.0 - from_x - model_user,
+                    fix.sent_counts.0,
+                    fix.user_counts.0,
+                    model_user,
+                    f64::from(estimator.width()),
+                    truth.0,
+                )
+            }
         };
         rdebug!(
-            "cap.warp_ratio probe delta={delta:.1} counts={counts} user={user} truth=({:.1},{:.1}) from=({from_x:.1},{from_y:.1})",
+            "cap.warp_ratio probe delta={delta:.1} counts={counts} user={user} model_user={model_user:.1} truth=({:.1},{:.1}) from=({from_x:.1},{from_y:.1})",
             truth.0,
             truth.1
         );
@@ -3900,17 +4048,6 @@ impl Router {
             rdebug!("cap.warp_ratio skip user_counts={user} burst={counts}");
             return;
         }
-        let (limit, at) = {
-            let inner = self.lock_inner();
-            let Some(estimator) = inner.estimator else {
-                return;
-            };
-            if fix.along_vertical {
-                (f64::from(estimator.height()), truth.1)
-            } else {
-                (f64::from(estimator.width()), truth.0)
-            }
-        };
         if limit > 0.0 && (at <= 1.0 || at >= limit - 2.0) {
             return;
         }
@@ -3923,10 +4060,99 @@ impl Router {
             Some(previous) => previous * 0.5 + ratio * 0.5,
             None => ratio,
         };
-        inner.warp_ratio = Some(smoothed.clamp(0.5, 12.0));
+        let smoothed = smoothed.clamp(0.5, 12.0);
+        inner.warp_ratio = Some(smoothed);
+        let serial = inner
+            .facts
+            .as_ref()
+            .map(|facts| facts.serial.clone())
+            .unwrap_or_default();
+        drop(inner);
+        // 2.6.3：学到的比例落盘，下次启动的第一次入口不用再猜。
+        self.session.save_warp_ratio(&serial, smoothed);
         rdebug!(
-            "cap.warp_ratio observed={ratio:.2} smoothed={:.2} counts={counts}",
-            inner.warp_ratio.unwrap_or(ratio)
+            "cap.warp_ratio observed={ratio:.2} smoothed={smoothed:.2} counts={counts}"
+        );
+    }
+
+    /// 2.6.3：出口学入口 warp 的真实比例。
+    ///
+    /// 入口纠偏要等 burst 排空再等 settle，用户穿屏后马上动鼠标时样本会被取消
+    /// （handle_captured 里用户一动就清 entry_fix）。出口的真值是用户已经停下、
+    /// 又同步补查的一次，没有时序竞争；模型在入口被 warp_to_entry 精确放到
+    /// target，之后的位移只有用户自己的 feed（entry_user_model 记着）和 warp
+    /// 误差 —— 减掉用户那段，剩下的就是 warp 真实走出的距离。
+    fn learn_warp_ratio_at_exit(&self, inner: &mut Inner, truth: (f64, f64)) {
+        // 纠偏已经发过报文/用真值钉过模型之后，模型位置里混进了纠偏量，不再是
+        // 纯 warp 结果。还没发过任何纠偏报文的 fix 不影响这次学习（用户穿屏后
+        // 马上动鼠标时就是这种状态：fix 登记了但还没轮到采样）。
+        if inner.entry_fix_synced {
+            return;
+        }
+        if inner.entry_fix.as_ref().is_some_and(|fix| fix.sent > 0) {
+            return;
+        }
+        let Some(warp) = inner.entry_warp else {
+            return;
+        };
+        let height = f64::from(inner.estimator.map_or(0, |estimator| estimator.height()));
+        let width = f64::from(inner.estimator.map_or(0, |estimator| estimator.width()));
+        let (from, counts, user, model_user, at, limit) = if warp.along_vertical {
+            (
+                warp.from.1,
+                warp.counts.1,
+                inner.entry_user_counts.1,
+                inner.entry_user_model.1,
+                truth.1,
+                height,
+            )
+        } else {
+            (
+                warp.from.0,
+                warp.counts.0,
+                inner.entry_user_counts.0,
+                inner.entry_user_model.0,
+                truth.0,
+                width,
+            )
+        };
+        // 出口真值 - 用户自己走的那段 - 入口起点 = warp 实际位移。
+        let total = at - model_user - from;
+        rdebug!(
+            "cap.warp_ratio exit total={total:.1} counts={counts} user={user} model_user={model_user:.1} truth=({:.1},{:.1})",
+            truth.0,
+            truth.1
+        );
+        if counts.abs() < 20 || total.abs() < 120.0 {
+            return;
+        }
+        if user.abs() * 5 > counts.abs() {
+            rdebug!("cap.warp_ratio exit skip user_counts={user} burst={counts}");
+            return;
+        }
+        // 撞边：真实位移被截断，学出来会偏小。
+        if limit > 0.0 && (at <= 1.0 || at >= limit - 2.0) {
+            return;
+        }
+        let ratio = total / counts as f64;
+        if !ratio.is_finite() || !(0.5..=12.0).contains(&ratio) {
+            return;
+        }
+        let smoothed = match inner.warp_ratio {
+            Some(previous) => previous * 0.5 + ratio * 0.5,
+            None => ratio,
+        };
+        let smoothed = smoothed.clamp(0.5, 12.0);
+        inner.warp_ratio = Some(smoothed);
+        let serial = inner
+            .facts
+            .as_ref()
+            .map(|facts| facts.serial.clone())
+            .unwrap_or_default();
+        // 2.6.3：落盘，下次启动的第一次入口直接用。
+        self.session.save_warp_ratio(&serial, smoothed);
+        rdebug!(
+            "cap.warp_ratio exit observed={ratio:.2} smoothed={smoothed:.2} counts={counts}"
         );
     }
 
@@ -4121,6 +4347,8 @@ impl Router {
             if let Some(estimator) = inner.estimator.as_mut() {
                 estimator.sync_to(truth_x, truth_y);
             }
+            // 2.6.3：模型被真值钉过，出口误差不再是纯 warp 误差。
+            inner.entry_fix_synced = true;
         }
         // 2.6.2：学入口 warp 的真实 px/计数（只学没被用户移动污染的那一次）。
         self.learn_warp_ratio(&fix, (truth_x, truth_y));
@@ -4131,10 +4359,15 @@ impl Router {
             let moved_x = truth_x - from_x;
             let moved_y = truth_y - from_y;
             self.learn_burst_factor(&fix, (moved_x, moved_y), scale, truth_x, truth_y);
-            if let Some(state) = self.lock_inner().entry_fix.as_mut() {
+            // 2.6.3：新的学习窗口从这份真值开始，用户位移的记账也一起清零。
+            // 否则下一轮 delta 会把"上一窗口里用户走过的路"再减一次，比例学小。
+            let mut inner = self.lock_inner();
+            if let Some(state) = inner.entry_fix.as_mut() {
                 state.anchor_truth = Some((truth_x, truth_y));
                 state.sent_counts = (0, 0);
             }
+            inner.entry_user_counts = (0, 0);
+            inner.entry_user_model = (0.0, 0.0);
         }
         let target_x = fix.target.0;
         let target_y = fix.target.1;
@@ -4584,10 +4817,36 @@ impl Router {
                 // 2.6.2：facts 曾经被清空 = 新一次连接，设备可能已经换了；
                 // 入口比例是按设备实测的，不能把上一台的绕过用。
                 inner.warp_ratio = None;
+                // 2.6.3：同一台设备重启软件后，优先用上次实测并落盘的比例。
+                if let Some(ratio) = self.session.load_warp_ratio(&facts.serial) {
+                    inner.warp_ratio = Some(ratio);
+                    rdebug!("cap.warp_ratio load serial={} ratio={ratio:.2}", facts.serial);
+                }
+                inner.entry_warp = None;
+                inner.entry_fix = None;
+                inner.entry_user_counts = (0, 0);
+                inner.entry_user_model = (0.0, 0.0);
+                inner.entry_fix_synced = false;
+                inner.entry_fix_trusted = false;
                 inner.facts = Some(facts);
                 return false;
             }
         };
+        // 2.6.3：换了设备（serial 变了）不能沿用上一台实测的入口比例。
+        if facts.serial != old.serial {
+            inner.warp_ratio = None;
+            if let Some(ratio) = self.session.load_warp_ratio(&facts.serial) {
+                inner.warp_ratio = Some(ratio);
+                rdebug!("cap.warp_ratio load serial={} ratio={ratio:.2}", facts.serial);
+            }
+            // 换设备时这次入口的存档也作废。
+            inner.entry_warp = None;
+            inner.entry_fix = None;
+            inner.entry_user_counts = (0, 0);
+            inner.entry_user_model = (0.0, 0.0);
+            inner.entry_fix_synced = false;
+            inner.entry_fix_trusted = false;
+        }
         let changed = facts.width != old.width
             || facts.height != old.height
             || facts.orientation != old.orientation;
@@ -5494,6 +5753,13 @@ mod tests {
         pointer_truth: Mutex<Option<(f64, f64)>>,
         /// 2.6.1：设备是否提供真值通道（false = HarmonyOS，入口走沿边轴重同步）。
         truth_capable: AtomicBool,
+        /// 2.6.3：学到的 warp 比例写了哪些（serial, ratio）。
+        saved_warp_ratios: Mutex<Vec<(String, f64)>>,
+        /// 2.6.3：模拟落盘后重启：入口能读回的比例。
+        stored_warp_ratio: Mutex<Option<(String, f64)>>,
+        /// 2.6.3：prime_pointer 是否生效，以及建指针时报告的坐标。
+        prime_enabled: AtomicBool,
+        prime_truth: Mutex<(f64, f64)>,
     }
 
     impl FakeSession {
@@ -5543,6 +5809,22 @@ mod tests {
         /// 设置指针真值（None = 不知道）。
         fn set_pointer_truth(&self, truth: Option<(f64, f64)>) {
             *lock_mutex(&self.pointer_truth) = truth;
+        }
+
+        /// 模拟上次运行落盘的比例（重启后入口应读到）。
+        fn set_stored_warp_ratio(&self, serial: &str, ratio: f64) {
+            *lock_mutex(&self.stored_warp_ratio) = Some((serial.to_string(), ratio));
+        }
+
+        /// 让 prime_pointer 成功，并把指针放在给定位置。
+        fn set_prime(&self, truth: (f64, f64)) {
+            *lock_mutex(&self.prime_truth) = truth;
+            self.prime_enabled.store(true, Ordering::SeqCst);
+        }
+
+        /// 已写盘的 warp 比例。
+        fn saved_warp_ratios(&self) -> Vec<(String, f64)> {
+            lock_mutex(&self.saved_warp_ratios).clone()
         }
 
         /// 模拟写失败次数。
@@ -5643,6 +5925,27 @@ mod tests {
         /// 2.6.1：设备是否有 CursorStatesByDisplay（HarmonyOS 没有）。
         fn pointer_truth_capable(&self) -> bool {
             self.truth_capable.load(Ordering::SeqCst)
+        }
+
+        /// 2.6.3：模拟上次运行落盘的比例。
+        fn load_warp_ratio(&self, serial: &str) -> Option<f64> {
+            let stored = lock_mutex(&self.stored_warp_ratio).clone()?;
+            (stored.0 == serial).then_some(stored.1)
+        }
+
+        /// 2.6.3：记录写盘调用。
+        fn save_warp_ratio(&self, serial: &str, ratio: f64) {
+            lock_mutex(&self.saved_warp_ratios).push((serial.to_string(), ratio));
+        }
+
+        /// 2.6.3：模拟 nudge 之后 Android 建立了指针（直接给真值）。
+        fn prime_pointer(&self) -> bool {
+            if !self.prime_enabled.load(Ordering::SeqCst) {
+                return false;
+            }
+            let truth = *lock_mutex(&self.prime_truth);
+            *lock_mutex(&self.pointer_truth) = Some(truth);
+            true
         }
 
         fn health(&self) -> Result<Option<HealthReport>, RouterError> {
@@ -6868,6 +7171,140 @@ mod tests {
         assert!(
             ratio > scale * 1.5,
             "入口 burst 比例应显著高于普通移动的 scale: {ratio} vs {scale}"
+        );
+    }
+
+    /// 2.6.3：用户穿屏后马上动鼠标、入口纠偏还没发过报文就退出时，出口的真值
+    /// 仍然能反解入口 warp 比例（入口那条路在"用户一动就收手"时学不到）。
+    #[test]
+    fn exit_learns_warp_ratio_after_quick_move() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((500.0, 1450.0)));
+        rig.desktop.set_cursor(Some((1919, 500)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        let target = rig.router.estimator().expect("应有估计器").position();
+        let dy: i64 = rig
+            .reports()
+            .iter()
+            .map(|report| i64::from(report.2))
+            .sum();
+        assert!(dy.abs() > 20, "y 轴应有入口 burst: dy={dy}");
+        // 平板按 4.96 px/计数 执行了这次入口 warp；用户没停，直接推回左边缘。
+        let simulated = 1450.0 + dy as f64 * 4.96;
+        assert!(simulated > 1.0 && simulated < 3198.0);
+        rig.session.set_pointer_truth(Some((target.0, simulated)));
+        rig.raw(-200, 0);
+        assert_ne!(
+            rig.router.state(),
+            State::Captured,
+            "推出左边缘应结束接管（RETURNING 或 IDLE）"
+        );
+        let ratio = rig.router.warp_ratio_for_test().expect("出口应学到入口比例");
+        assert!(
+            (ratio - 4.96).abs() < 0.6,
+            "出口学到的比例应≈4.96，实得 {ratio}"
+        );
+        let saved = rig.session.saved_warp_ratios();
+        assert_eq!(saved.last().map(|item| item.1), Some(ratio));
+        assert_eq!(saved.last().map(|item| item.0.as_str()), Some("FAKE0001"));
+    }
+
+    /// 2.6.3：出口学习要减掉用户自己的位移。用户沿边轴走了 20 个计数
+    /// （测试配置 model_scale=1.0，设备也按 1 px/计数），真值里这部分不能被
+    /// 算成 warp 的位移，否则比例会被学高、下一次 warp 欠发。
+    #[test]
+    fn exit_learning_subtracts_user_movement() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((500.0, 1450.0)));
+        rig.desktop.set_cursor(Some((1919, 500)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        let target = rig.router.estimator().expect("应有估计器").position();
+        let dy: i64 = rig
+            .reports()
+            .iter()
+            .map(|report| i64::from(report.2))
+            .sum();
+        assert!(dy.abs() > 20, "y 轴应有入口 burst: dy={dy}");
+        // 用户沿 y 走 20 计数：模型 +20，设备真值也 +20。
+        rig.raw(0, 20);
+        let simulated = 1450.0 + dy as f64 * 4.96 + 20.0;
+        assert!(simulated > 1.0 && simulated < 3198.0);
+        rig.session.set_pointer_truth(Some((target.0, simulated)));
+        rig.raw(-200, 0);
+        assert_ne!(
+            rig.router.state(),
+            State::Captured,
+            "推出左边缘应结束接管（RETURNING 或 IDLE）"
+        );
+        let ratio = rig.router.warp_ratio_for_test().expect("出口应学到入口比例");
+        assert!(
+            (ratio - 4.96).abs() < 0.6,
+            "减掉用户位移后比例应≈4.96，实得 {ratio}"
+        );
+    }
+
+    /// 2.6.3：重启后第一次入口直接用上次落盘的比例，不再用配置值猜。
+    #[test]
+    fn entry_uses_persisted_warp_ratio() {
+        let rig = make_rig(test_config());
+        rig.session.set_stored_warp_ratio("FAKE0001", 4.96);
+        rig.session.set_pointer_truth(Some((500.0, 1450.0)));
+        rig.desktop.set_cursor(Some((1919, 500)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        assert_eq!(
+            rig.router.warp_ratio_for_test(),
+            Some(4.96),
+            "入口应加载上次落盘的比例"
+        );
+    }
+
+    /// 2.6.3：入口用的是实测比例时，用户一动就取消纠偏 —— 不能等 0.3s
+    /// 宽限再把用户拉回入口点（那就是"回拽"）。
+    #[test]
+    fn trusted_entry_skips_fix_on_user_move() {
+        let rig = make_rig(test_config());
+        rig.session.set_stored_warp_ratio("FAKE0001", 4.96);
+        rig.session.set_pointer_truth(Some((500.0, 1450.0)));
+        rig.desktop.set_cursor(Some((1919, 500)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        assert!(
+            rig.router.lock_inner().entry_fix.is_some(),
+            "入口应登记纠偏"
+        );
+        rig.raw(0, 10);
+        assert!(
+            rig.router.lock_inner().entry_fix.is_none(),
+            "实测比例下用户一动应立即取消纠偏"
+        );
+    }
+
+    /// 2.6.3：nudge 建立指针之后，入口直接从真值 warp，不再 230 条归零扫角。
+    #[test]
+    fn prime_pointer_skips_home_pin_sweep() {
+        let rig = make_rig(test_config());
+        rig.session.set_prime((500.0, 1450.0));
+        rig.desktop.set_cursor(Some((1919, 500)));
+        rig.raw(5, 0);
+        assert_eq!(rig.router.state(), State::Arming, "应先进入 ARMING");
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        let reports = rig.reports();
+        // 归零扫角是 230 条 7 计数报文；从真值 warp 只有几十条。
+        assert!(
+            reports.len() < 100,
+            "prime 之后不该再发 230 条扫角，实得 {} 条报文",
+            reports.len()
         );
     }
 

@@ -610,6 +610,8 @@ pub struct StateStore {
 pub const POINTER_SPEED_STATE: &str = "pointer_speed_state.json";
 /// 熄屏超时状态文件名。
 pub const SCREEN_TIMEOUT_STATE: &str = "screen_timeout_state.json";
+/// 2.6.3：入口 warp 实测比例（按设备 serial 隔离）。
+pub const WARP_RATIO_STATE: &str = "warp_ratio_state.json";
 
 impl StateStore {
     /// 指定目录（测试用临时目录）。
@@ -1311,6 +1313,18 @@ impl SessionPort for TabletSession {
         self.core.fresh_exit_truth(timeout_s)
     }
 
+    fn load_warp_ratio(&self, serial: &str) -> Option<f64> {
+        self.core.load_warp_ratio(serial)
+    }
+
+    fn save_warp_ratio(&self, serial: &str, ratio: f64) {
+        self.core.save_warp_ratio(serial, ratio);
+    }
+
+    fn prime_pointer(&self) -> bool {
+        self.core.prime_pointer()
+    }
+
     fn pointer_truth(&self, max_age_s: f64) -> Option<(f64, f64)> {
         self.core.fresh_pointer_truth(max_age_s)
     }
@@ -1808,6 +1822,34 @@ impl SessionCore {
     }
 
     // -- 状态文件 ----------------------------------------------------------
+
+    /// 2.6.3：读这台设备的入口 warp 比例。serial 不匹配（换了设备）就当没有。
+    fn load_warp_ratio(&self, serial: &str) -> Option<f64> {
+        let value = self.store.load(WARP_RATIO_STATE)?;
+        let stored = value.get("serial").and_then(|item| item.as_str())?;
+        if stored != serial {
+            return None;
+        }
+        let ratio = value.get("ratio").and_then(|item| item.as_f64())?;
+        (ratio.is_finite() && (0.5..=12.0).contains(&ratio)).then_some(ratio)
+    }
+
+    /// 2.6.3：按 serial 记住入口 warp 比例（原子写，失败不影响路由）。
+    fn save_warp_ratio(&self, serial: &str, ratio: f64) {
+        if !ratio.is_finite() || !(0.5..=12.0).contains(&ratio) {
+            return;
+        }
+        let payload = serde_json::json!({"serial": serial, "ratio": ratio});
+        let _ = self.store.save(WARP_RATIO_STATE, payload);
+    }
+
+    /// 2.6.3：Nudge 一个计数，让 Android 给 UHID 鼠标建立光标 sprite。
+    ///
+    /// 只在入口拿不到真值且设备有真值通道时调用；1 计数 ≈ 几个像素，用户
+    /// 看不见。写失败（socket 还没起来）就返回 false，入口照旧扫角。
+    fn prime_pointer(&self) -> bool {
+        self.send_mouse(0, 0, 1, 0).is_ok()
+    }
 
     fn save_pointer_state(&self, serial: &str, value: i64) {
         let payload = serde_json::json!({"serial": serial, "value": value});
@@ -4563,6 +4605,23 @@ mod tests {
         );
         store.clear(POINTER_SPEED_STATE);
         assert!(store.load_entry(POINTER_SPEED_STATE).is_none());
+    }
+
+    #[test]
+    fn warp_ratio_persists_per_serial() {
+        let harness = harness();
+        harness.session.core.save_warp_ratio("S1", 4.96);
+        assert_eq!(harness.session.core.load_warp_ratio("S1"), Some(4.96));
+        // 换设备（serial 不同）不能沿用上一台的比例。
+        assert_eq!(harness.session.core.load_warp_ratio("S2"), None);
+        // 越界的值直接拒绝，不能把坏样本写进去。
+        harness.session.core.save_warp_ratio("S1", 99.0);
+        harness.session.core.save_warp_ratio("S1", 0.1);
+        assert_eq!(harness.session.core.load_warp_ratio("S1"), Some(4.96));
+        let raw = StateStore::new(&harness.dir.path)
+            .load(WARP_RATIO_STATE)
+            .expect("应当能读回");
+        assert_eq!(raw.get("serial").and_then(|value| value.as_str()), Some("S1"));
     }
 
     // -- 启动 --------------------------------------------------------------

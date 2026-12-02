@@ -2,6 +2,19 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.6.3] — 2026-12-02
+
+### 修复
+
+- **穿屏进入平板仍有一次可见的「回拽」（2.6.2 之后的新反馈）**：2.6.2 把模型钉回真值后「乱跳」消失，但每次进入平板仍会先过冲/欠冲、再被入口纠偏拉回一次。根因不是纠偏方向算错，而是**入口 warp 的比例始终没被可靠地测出来**：① 唯一的学习点是入口纠偏读真值，而用户穿屏后往往 0.3s 内就动鼠标，ENTRY_FIX_ARM_GRACE_S 一到纠偏被取消，样本拿不到；② warp_ratio 只存在内存里，重启后第一次入口仍用全局 motion.warp_gain 猜（CGA-W00 配置 1.5 × scale 2.0 = 3.0，实测入口约 4.96 px/计数），于是第一次必偏、靠纠偏硬拉；③ 连接刚建立、UHID 鼠标还没发过位移报文时 Android 没有光标 sprite，入口读不到真值，只能走 230 条 home_pin 扫角，而这类入口原来被当成「起点已知」去学比例，会把 burst_factor 学歪。
+- 修法：① 新增**出口学比例** Router::learn_warp_ratio_at_exit：交还前用 fresh_exit_truth 的真值减去入口起点、再减去用户自己的模型位移，反解 warp 的真实 px/计数；入口纠偏已经 sync_to 过就跳过（那份样本已在入口学过），穿屏后立刻移动也能学到。② 比例按设备 serial 落盘到 warp_ratio_state.json（复用 StateStore 原子写），ensure_estimator / apply_facts 在建立事实时载入，serial 变了就清空；重启后第一次入口直接用上次实测值，不再猜。③ 入口拿不到真值时先 prime_pointer 发 1 计数 nudge（约几个像素，用户看不见）让 Android 建立光标 sprite，再补查一次 dumpsys input；拿到真值就不扫角，失败则原样退回 home_pin，HarmonyOS 等无真值通道的设备不发。④ home_pin 入口不再伪造 anchor=(0,0)：扫角不保证精确落地，这个假设会把纠偏倍率算歪；这类入口的比例交给出口路径。⑤ 入口用的是实测比例时，用户一动就立即取消入口纠偏，不再等 0.3s 宽限 —— 宽限期内纠偏读到的是"用户已经走了一段"的真值，会把指针拉回入口点，正是"回拽"的另一半。
+- 顺带删掉 2.6.2 起一直报 dead_code 的 set_warp_ratio_for_test。
+
+### 验证
+
+- cargo test（padlend-core）：617 passed、10 ignored。新增 exit_learns_warp_ratio_after_quick_move（穿屏后马上移动，出口仍按 4.96 px/计数 学到比例并落盘）、entry_uses_persisted_warp_ratio（重启后第一次入口直接读落盘比例）、prime_pointer_skips_home_pin_sweep（nudge 建出真值后入口报文 <100，不再 230 条扫角）、exit_learning_subtracts_user_movement（用户沿边轴走了 20 计数，出口仍学回 4.96）、trusted_entry_skips_fix_on_user_move（用落盘比例入口时，用户一动纠偏立即收手）、warp_ratio_persists_per_serial（按 serial 隔离、越界值拒绝）。
+- npm test：95 passed / 16 files；cargo check（src-tauri）无警告。
+- **真机回归待做**（本次未连接平板）：重启后第一次入口是否还回拽、快速二次穿屏是否还扫角、出口高度是否一致。调试日志 PADLEND_ROUTER_DEBUG=1，关注 cap.entry prime、cap.warp_ratio load、cap.warp_ratio exit、cap.fix ok。
 ## [2.6.2] — 2026-12-02
 
 ### 修复
