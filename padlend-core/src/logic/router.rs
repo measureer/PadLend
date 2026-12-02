@@ -441,6 +441,32 @@ pub trait SessionPort: Send + Sync + fmt::Debug {
         None
     }
 
+    /// 请求会话立刻补查一次平板指针真值（2.6.0：入口落点闭环纠偏用）。
+    ///
+    /// 与 refresh_orientation 共用唤醒旗标，但节流更小（每轮纠偏都要新样本）。
+    /// 默认什么都不做：模拟会话 / 测试替身没有 adb 通道。实现方必须非阻塞。
+    fn request_pointer_refresh(&self) -> bool {
+        false
+    }
+
+    /// 设备是否提供指针真值通道（`dumpsys input` 里有没有 CursorStatesByDisplay）。
+    ///
+    /// 2.6.1：HONOR MagicOS 打印这一节，HarmonyOS（LIO-AN00）整段不打印。
+    /// 没有真值的设备上，入口纠偏闭环永远等不到样本，只能空转 —— 调用方据此
+    /// 退回 2.5.x 的沿边轴重同步。默认 true：模拟会话/测试替身按"有真值"处理。
+    fn pointer_truth_capable(&self) -> bool {
+        true
+    }
+
+    /// 取一份足够新的平板指针真值（逻辑显示坐标）；None = 不知道或已作废。
+    ///
+    /// 2.6.0：入口 warp 用它把估计器对齐真值。会话侧的实现来自 `dumpsys input`
+    /// 的 hoveringPointers（朝向轮询顺带采集），发过位移报文之后自动失效。
+    /// 默认 None：模拟会话与测试替身没有这条通道，Router 退回 2.5.1 的重同步路径。
+    fn pointer_truth(&self, _max_age_s: f64) -> Option<(f64, f64)> {
+        None
+    }
+
     /// 把最新的应用配置推给会话（可选扩展）。
     ///
     /// Python 里会话持有的是同一个 Config 对象，配置一保存就可见；Rust 的会话用的是
@@ -750,6 +776,11 @@ pub struct CursorEstimator {
     residual: [f64; 2],
     /// 最近一次实际发出的 HID 计数。
     last_report: (i32, i32),
+    /// 2.6.0：绝对位置是否来自真值（`sync_to` 设、`reset` 清）。
+    ///
+    /// 只有它为 true 时入口才能跳过"大计数顶边"直接 warp —— 否则模型坐标只是
+    /// 一个猜的位置，warp 会把指针搬到屏幕上的任意地方。
+    synced: bool,
 }
 
 impl CursorEstimator {
@@ -768,6 +799,7 @@ impl CursorEstimator {
             y: 0.0,
             residual: [0.0, 0.0],
             last_report: (0, 0),
+            synced: false,
         })
     }
 
@@ -802,13 +834,34 @@ impl CursorEstimator {
     }
 
     /// 重置位置；缺省归中（旋转/重启后指针位置未知，DESIGN 6.4.3）。
+    ///
+    /// 2.6.0：`reset` 表达的是"位置只是猜的"，所以顺手把 `synced` 清掉 ——
+    /// 入口只有在真值对齐过之后才敢跳过重同步。
     pub fn reset(&mut self, x: Option<f64>, y: Option<f64>) {
         let target_x = x.unwrap_or((self.width - 1.0) / 2.0);
         let target_y = y.unwrap_or((self.height - 1.0) / 2.0);
         self.x = target_x;
         self.y = target_y;
         self.residual = [0.0, 0.0];
+        self.synced = false;
         self.clamp();
+    }
+
+    /// 用真值对齐绝对位置（2.6.0：`dumpsys input` 的 hoveringPointers）。
+    ///
+    /// 与 `reset` 的区别只在于它把 `synced` 置真：之后的入口 warp 可以直接
+    /// 从这个已知点出发，不必再靠"大计数顶边"把坐标压到已知边。
+    pub fn sync_to(&mut self, x: f64, y: f64) {
+        self.x = x;
+        self.y = y;
+        self.residual = [0.0, 0.0];
+        self.synced = true;
+        self.clamp();
+    }
+
+    /// 绝对位置是否已由真值对齐（`reset` 之后为 false）。
+    pub fn synced(&self) -> bool {
+        self.synced
     }
 
     /// 与系统行为对齐：PointerController 也会夹紧，我们不夹就会越走越偏。
@@ -893,16 +946,27 @@ impl CursorEstimator {
     /// 0.71 倍、2 count 约 1.12 倍、3 count 及以上稳定在 1.5 倍；旧的
     /// 127 count 大包会把 68px 的入口打成 452px。这里用 7 count/包保证饱和，
     /// 再按 1.5 倍换算，避免“实际走 1.5 倍、模型只记 1 倍”的累计偏差。
-    pub fn warp_to_calibrated(&mut self, target_x: f64, target_y: f64) -> Vec<(i32, i32)> {
+    pub fn warp_to_calibrated(
+        &mut self,
+        target_x: f64,
+        target_y: f64,
+        warp_gain: f64,
+    ) -> Vec<(i32, i32)> {
         let mut out: Vec<(i32, i32)> = Vec::new();
         let tx = target_x.clamp(0.0, self.width - 1.0);
         let ty = target_y.clamp(0.0, self.height - 1.0);
-        // 标定参数固定写死：入口 warp 是产品行为，不能由外部环境变量改变。
-        // 7 count/包已高于加速饱和阈值；1.5 是 LIO-AN00 与 CGA 1560 上的共同放大比例。
+        // 7 count/包在 LIO-AN00 上已高于加速饱和阈值（稳定 1.5 倍）；
+        // CGA-W00 没有 PointerVelocityControlParameters 段，同样这串报文
+        // 每帧 4 条挤着发时实测 1.8~2.6 倍，慢发才是 1.0 倍 —— 倍率随发送
+        // 模式漂，所以 2.5.7 起改由配置给「粗投」中位数（motion.warp_gain：
+        // LIO 1.5、CGA 2.0），精确落点交给入口闭环 EntryFix 纠正。
         const WARP_STEP_LIMIT: i32 = 7;
-        const WARP_GAIN: f64 = 1.5;
         let step_limit = WARP_STEP_LIMIT;
-        let warp_gain = WARP_GAIN;
+        let warp_gain = if warp_gain.is_finite() && warp_gain >= C::WARP_GAIN_MIN {
+            warp_gain
+        } else {
+            C::WARP_GAIN_DEFAULT
+        };
         let effective_scale = self.scale * warp_gain;
         let mut remaining_cx = trunc_i32((tx - self.x) / effective_scale);
         let mut remaining_cy = trunc_i32((ty - self.y) / effective_scale);
@@ -1096,6 +1160,41 @@ pub struct ConnectFailure {
     pub detail: String,
 }
 
+/// 2.6.0：入口 warp 之后的闭环纠偏状态。
+///
+/// 平板对鼠标位移有**速度相关的放大**：同一批 7 计数报文，慢速（每帧 2 条）实测
+/// 2.68 px/计数，高速（每帧 4 条挤在一起）能放到 5 px/计数以上（HONOR CGA-W00，
+/// PITFALLS 40）。所以入口 warp 的开环落点只能到"大概"，最终必须读一次
+/// `dumpsys input` 的 hoveringPointers 把残差纠掉 —— 单条小报文在静止后发送
+/// 又回到 2.68 px/计数，纠偏量小、不会再次被放大。
+#[derive(Debug, Clone)]
+struct EntryFix {
+    /// 目标落点（逻辑坐标）。
+    target: (f64, f64),
+    /// 待发的纠偏报文（已按 HID_CLAMP 切片、按 [C::ENTRY_FIX_PACE_S] 排队）。
+    pending: Vec<(i32, i32)>,
+    /// 下一条报文的发送时刻（clock）。
+    next_send_at: f64,
+    /// 已排出的纠偏报文条数（上限 [C::ENTRY_FIX_MAX_CHUNKS]）。
+    sent: u8,
+    /// 这次入口 warp 用的增益（学倍率时要从"实际比例"里除掉它）。
+    gain: f64,
+    /// 上一批计数出发前的真值（学倍率 + 判断"这一批走了多远"）。
+    anchor_truth: Option<(f64, f64)>,
+    /// 自上一份真值以来实际发出的计数（用来反解真实 px/计数）。
+    sent_counts: (i64, i64),
+    /// 是否已经发过"探针"批（倍率未知时先走三分之一，免得一头冲到对面边）。
+    probed: bool,
+    /// 最后一条报文发出去的时刻（clock）：真值要等它静下来才算数。
+    last_sent_at: f64,
+    /// 发起时刻（clock）；超过 [C::ENTRY_FIX_WINDOW_S] 就放弃。
+    started_at: f64,
+    /// 上次请求补查真值的时刻（clock）。
+    requested_at: f64,
+    /// 已经请求过几次补查（真值长期拿不到就放弃，别让朝向线程空转）。
+    refresh_requests: u8,
+}
+
 /// 全部可变状态（对应 Python Router 的实例字段，除发送队列/线程/回调）。
 struct Inner {
     /// start 是否调用过。
@@ -1139,6 +1238,16 @@ struct Inner {
     /// RETURNING 去抖截止时刻。
     return_deadline: f64,
 
+    /// 2.6.0：上一次把指针真值搬进估计器的时刻（sender 线程节流用）。
+    truth_checked_at: f64,
+    /// 2.6.0：入口落点的闭环纠偏（None = 不在纠偏）。
+    entry_fix: Option<EntryFix>,
+    /// 2.6.0：入口 burst 的实测放大倍率（1.0 = 与模型一致）。
+    ///
+    /// 平板把"挤在一帧里的连续报文"当成一次高速甩动，实际位移是模型的 1.5–2 倍
+    /// （HONOR CGA-W00 实测 1.97）。入口纠偏读真值算出这个倍率后缓存下来，
+    /// 下一次入口的 warp 直接按它少发计数，落点一次就到、不用再甩出去再拉回来。
+    burst_factor: f64,
     /// 最近一次连接失败（devices.connect 用它把真实原因立刻告诉用户，
     /// 而不是干等到 30s 超时再报一句"请确认 USB 调试已授权"）。
     last_connect_failure: Option<ConnectFailure>,
@@ -1221,6 +1330,9 @@ impl Inner {
             neutral_until_release: false,
             hit_logged: false,
             return_deadline: 0.0,
+            truth_checked_at: 0.0,
+            entry_fix: None,
+            burst_factor: 1.0,
             last_connect_failure: None,
             connect_failure_seq: 0,
             health_failures: 0,
@@ -1542,6 +1654,18 @@ impl Router {
     /// 平板指针估计器快照。
     pub fn estimator(&self) -> Option<CursorEstimator> {
         self.lock_inner().estimator
+    }
+
+    /// 入口纠偏是否还在等真值（测试用）。
+    #[cfg(test)]
+    fn entry_fix_pending(&self) -> bool {
+        self.lock_inner().entry_fix.is_some()
+    }
+
+    /// 学到的 burst 放大倍率（测试用）。
+    #[cfg(test)]
+    fn burst_factor_for_test(&self) -> f64 {
+        self.lock_inner().burst_factor
     }
 
     /// 当前设备事实；未连接时为 None。
@@ -2184,11 +2308,12 @@ impl Router {
                 Some(estimator) => estimator,
                 None => return Err(RouterError::unexpected("校准缺少 estimator")),
             };
-            // 顶到左上角：两个方向都发最大步长，PointerController 会把指针夹在 (0,0)。
-            let reports: Vec<(i32, i32)> = (0..C::CALIBRATION_PIN_REPORTS)
-                .map(|_| (-C::HID_CLAMP, -C::HID_CLAMP))
-                .collect();
-            estimator.reset(Some(0.0), Some(0.0));
+            // 2.6.0：顶到左上角改用**小计数**报文（每轴 7/条），不再用 14 条 ±127 ——
+            // 实测 CGA-W00 会把 127 计数/条的长串截断到六条左右，顶边不成立，
+            // 校准量出来的 px/count 就跟着偏（起点根本不是左上角）。
+            let reports = Self::home_pin_reports(&estimator);
+            // 这一串按构造必然越过左上角，模型可以直接钉在 (0,0)。
+            estimator.sync_to(0.0, 0.0);
             inner.estimator = Some(estimator);
             self.enqueue_burst(&reports);
             inner.calib_active = true;
@@ -2457,7 +2582,14 @@ impl Router {
             }
         }
         if contacts.is_empty() {
-            rdebug!("arm.skip contacts=0");
+            rdebug!(
+                "arm.skip contacts=0 pc=({x},{y}) segs={} tablet=({:.0},{:.0},{:.0},{:.0})",
+                segments.len(),
+                tablet.left,
+                tablet.top,
+                tablet.right,
+                tablet.bottom
+            );
             return Ok(());
         }
         let chosen = match self.resolve_corner(inner, &contacts, (ev.dx, ev.dy)) {
@@ -2998,28 +3130,78 @@ impl Router {
         let entry_edge = segment.edge.opposite();
         let mut reports;
         let resync_count;
+        // 2.5.7：入口 warp 的放大比例来自配置（默认 1.5，不加速设备设 1.0）。
+        // 注意别把 burst_factor 乘进来：入口 warp 是 7 计数/条的小报文（本机实测
+        // 1.0x 线性），而大计数报文串才有 ~1.8x 的突发放大，两者的倍率不通用。
+        let warp_gain = self
+            .cfg()
+            .motion
+            .warp_gain
+            .clamp(C::WARP_GAIN_MIN, C::WARP_GAIN_MAX);
+        // 入口时的真值（None = 这次是"归零扫屏"进去的，学不了放大倍率）。
+        let mut entry_truth: Option<(f64, f64)> = None;
         if reason == "manual" {
             // 手动接管（Ctrl+Ctrl/托盘）不重同步：入口固定在平板边中点，
             // 估计器刚 reset 到中点，沿边无需长距离搬运；保持 2.5.0 的
             // 报文序列，也避免每次手动接管都让平板指针扫一遍屏幕。
-            reports = Self::warp_to_entry(&mut estimator, entry_x, entry_y, false);
+            reports = Self::warp_to_entry(&mut estimator, entry_x, entry_y, false, warp_gain);
             resync_count = 0;
         } else {
-            let along_target = if entry_edge.is_vertical() {
-                entry_y
+            // 2.6.0：真值优先。空闲轮询（`dumpsys input` 顺带采）只要没被我们自己
+            // 的报文作废，就给出平板指针的绝对位置；对齐之后直接从那儿 warp 到入口，
+            // 不再"大计数顶边"。原因是实测（HONOR CGA-W00）：127 计数/条的长串会被
+            // Android 截断到 ~6 条，顶边根本不成立 —— 模型以为指针在边上、真实指针
+            // 还在中间，warp 于是落到随机位置，用户看到"先出现在中间、再跳到最下面"。
+            let truth_capable = self.session.pointer_truth_capable();
+            let home = if let Some((truth_x, truth_y)) =
+                self.session.pointer_truth(C::POINTER_FACT_MAX_AGE_S)
+            {
+                estimator.sync_to(truth_x, truth_y);
+                entry_truth = Some((truth_x, truth_y));
+                rdebug!(
+                    "cap.entry truth=({truth_x:.1},{truth_y:.1}) target=({entry_x},{entry_y}) warp_gain={warp_gain:.2}"
+                );
+                Vec::new()
+            } else if truth_capable {
+                // 拿不到真值（刚连上、或者刚发过 burst）：小计数归零。7 计数/条的
+                // 串完整落地，顶到 (0,0) 之后起点按构造已知，模型可以直接对齐。
+                // 这比旧的"127 计数顶到最近的边"慢一点，但结果是确定的。
+                let home = Self::home_pin_reports(&estimator);
+                estimator.sync_to(0.0, 0.0);
+                rdebug!(
+                    "cap.entry home pin={} target=({entry_x},{entry_y})",
+                    home.len()
+                );
+                home
             } else {
-                entry_x
+                // 2.6.1：设备根本没有光标状态可读（HarmonyOS 连
+                // CursorStatesByDisplay 都不 dump）。归零扫屏是给"有真值、
+                // 只是暂时没有"的设备准备的：它靠一长串 7 计数报文把指针
+                // 对角拖到左上角，没有真值兜底时用户每次穿屏都看到指针先甩到
+                // 角落再回来（LIO-AN00 实测就是"乱跳"）。这类设备回到 2.5.x
+                // 的沿边轴重同步：127 计数/条、约 2 倍轴长，把模型认为的最近边
+                // 顶到，剩下的距离交给 warp，报文数少一个数量级。
+                let along_target = if entry_edge.is_vertical() {
+                    entry_y
+                } else {
+                    entry_x
+                };
+                let (resync, along_corner) =
+                    Self::resync_along_reports(&estimator, entry_edge, along_target);
+                if entry_edge.is_vertical() {
+                    estimator.reset(Some(entry_x), Some(along_corner));
+                } else {
+                    estimator.reset(Some(along_corner), Some(entry_y));
+                }
+                rdebug!(
+                    "cap.entry resync={} corner={along_corner:.0} target=({entry_x},{entry_y})",
+                    resync.len()
+                );
+                resync
             };
-            let (mut resync, along_corner) =
-                Self::resync_along_reports(&estimator, entry_edge, along_target);
-            resync_count = resync.len();
-            if entry_edge.is_vertical() {
-                estimator.reset(Some(entry_x), Some(along_corner));
-            } else {
-                estimator.reset(Some(along_corner), Some(entry_y));
-            }
-            resync.extend(Self::warp_to_entry(&mut estimator, entry_x, entry_y, true));
-            reports = resync;
+            resync_count = home.len();
+            reports = home;
+            reports.extend(Self::warp_to_entry(&mut estimator, entry_x, entry_y, true, warp_gain));
         }
         let clip = self.clip_rect(&*inner, &segment, &monitor, &tablet);
         inner.estimator = Some(estimator);
@@ -3045,9 +3227,13 @@ impl Router {
         inner.hit_logged = false;
         inner.suppress_logged = false;
         self.queue_mouse(0, 0, 0, 0);
-        let pin = Self::pin_to_edge_reports(&estimator, entry_edge);
+        let pin = Self::pin_to_edge_reports(entry_edge);
         let pin_count = pin.len();
         let report_count = reports.len();
+        // burst 的计数合计：入口纠偏收敛后用它反解平板的放大倍率。
+        let burst_counts = reports.iter().fold((0_i64, 0_i64), |acc, (dx, dy)| {
+            (acc.0 + i64::from(*dx), acc.1 + i64::from(*dy))
+        });
         reports.extend(pin);
         self.enqueue_burst(&reports);
         rdebug!("cap.burst queued={} pin={}", self.lock_queue().len(), pin_count);
@@ -3063,14 +3249,38 @@ impl Router {
             inner.buttons
         );
         rdebug!("cap.mask {}", self.mask.diagnose());
+        // 2.6.0：burst 排空后读真值纠正落点（平板对位移有速度放大，开环到不了准）。
+        self.start_entry_fix(inner, (entry_x, entry_y), entry_truth, burst_counts, warp_gain);
         Ok(())
     }
 
-    /// 入口前把沿边轴顶到最近的已知边，返回 (报告, 该边坐标)。
+    /// 入口前"归零"：小计数报文把指针顶到左上角，返回这些报文。
     ///
-    /// 只推沿边轴：法线轴由 warp 后的 pin 顶满。2 倍屏宽保证真实
-    /// px/count 只有模型一半时也能压到边界；模型坐标随后由调用方 reset，
-    /// 于是 warp 的沿边距离是已知的短距离，不再依赖历史累计位置。
+    /// 必须用 7 计数/条的小步骤：实测（HONOR CGA-W00）127 计数/条的长串会被
+    /// Android 截断到六条左右，"顶到最近的边"的前提不成立 —— 模型以为指针在
+    /// 边上、真实指针还在中间，warp 于是落到随机位置（PITFALLS 39）。小计数串
+    /// 哪怕两百条也完整落地，跨过 (0,0) 后由 PointerController 夹住，起点按构造已知。
+    fn home_pin_reports(estimator: &CursorEstimator) -> Vec<(i32, i32)> {
+        let scale = if estimator.xscale() > 0.0 {
+            estimator.xscale()
+        } else {
+            1.0
+        };
+        let step = C::CALIBRATION_PIN_STEP.max(1);
+        let need = |axis: i32| -> usize {
+            (f64::from(axis) / scale / f64::from(step)).ceil() as usize + 1
+        };
+        (0..need(estimator.width()).max(need(estimator.height())))
+            .map(|_| (-step, -step))
+            .collect()
+    }
+
+    /// 2.6.1（回归 2.5.1 的语义）：把"沿边轴"顶到最近的已知边。
+    ///
+    /// 无真值设备（HarmonyOS）的入口只能用开环办法把某个轴变成已知量：发一条
+    /// 2 倍轴长的 127 计数串，指针会被 PointerController 夹在边上，模型坐标随之
+    /// 设到该边。取"最近边"是为了让串尽量短；夹紧保证多余计数不累积。
+    /// 返回 (报文, 顶到的坐标)。
     fn resync_along_reports(
         estimator: &CursorEstimator,
         edge: Edge,
@@ -3113,9 +3323,10 @@ impl Router {
         target_x: f64,
         target_y: f64,
         calibrated: bool,
+        warp_gain: f64,
     ) -> Vec<(i32, i32)> {
         let mut reports = if calibrated {
-            estimator.warp_to_calibrated(target_x, target_y)
+            estimator.warp_to_calibrated(target_x, target_y, warp_gain)
         } else {
             estimator.warp_to(target_x, target_y)
         };
@@ -3149,26 +3360,14 @@ impl Router {
     }
 
     /// 入口边"顶满"报告（对应 Python _pin_to_edge_reports）。
-    fn pin_to_edge_reports(estimator: &CursorEstimator, edge: Edge) -> Vec<(i32, i32)> {
+    ///
+    /// 2.6.0：不再发 127 计数/条的长串 —— CGA-W00 会把这种串截断到六条左右
+    /// （PITFALLS 39）。warp 已经用小计数走到边上了，这里只要一点点越界量就能
+    /// 让 PointerController 把指针夹在边上、让模型的边坐标精确成立。
+    fn pin_to_edge_reports(edge: Edge) -> Vec<(i32, i32)> {
         let (nx, ny) = edge.outward_normal();
-        let axis = if edge.is_vertical() {
-            estimator.raw_width()
-        } else {
-            estimator.raw_height()
-        };
-        let scale = if estimator.xscale() == 0.0 {
-            1.0
-        } else {
-            estimator.xscale()
-        };
-        let mut remaining = trunc_i32(axis / scale) + 1;
-        let mut out: Vec<(i32, i32)> = Vec::new();
-        while remaining > 0 {
-            let step = C::HID_CLAMP.min(remaining);
-            remaining -= step;
-            out.push((step * nx, step * ny));
-        }
-        out
+        let step = C::CALIBRATION_PIN_STEP.max(1);
+        vec![(step * nx, step * ny); C::ENTRY_PIN_REPORTS]
     }
 
     /// 计算 1 像素宽的剪贴条（对应 Python _clip_rect）。
@@ -3284,6 +3483,20 @@ impl Router {
             // 校准只累计真正发给平板的计数（有符号，来回移动会互相抵消）。
             inner.calib_dx += i64::from(dx);
             inner.calib_dy += i64::from(dy);
+        }
+        if dx != 0 || dy != 0 {
+            // 用户自己动了鼠标：入口纠偏收手，别把指针往回拽。
+            // 但穿屏那一拨位移常常在状态切换后才送到几十毫秒，所以留一段宽限。
+            if let Some(fix) = inner.entry_fix.as_ref() {
+                let now = self.clock.now();
+                if now - fix.started_at > C::ENTRY_FIX_ARM_GRACE_S {
+                    rdebug!(
+                        "cap.fix cancel user-move age={:.2}s d=({dx},{dy})",
+                        now - fix.started_at
+                    );
+                    inner.entry_fix = None;
+                }
+            }
         }
         self.queue_mouse(buttons, dx, dy, wheel);
         let entry = match inner.entry_edge {
@@ -3484,6 +3697,347 @@ impl Router {
         out
     }
 
+    /// 2.6.0：空闲期把会话缓存的指针真值搬进估计器（每 POINTER_TRUTH_SYNC_S 一次）。
+    ///
+    /// 只读缓存、不跑 adb（采样是朝向轮询顺带做的）。它保证入口 warp 有一个
+    /// 可信起点：入口自己也会再读一次（enter_captured），这里负责让"模型位置"
+    /// 在两次入口之间不会因为丢包/夹紧而慢慢脱节。
+    fn sync_pointer_truth(&self) {
+        let now = self.clock.now();
+        {
+            let mut inner = self.lock_inner();
+            if inner.stopped || inner.state == State::Captured {
+                return;
+            }
+            if now - inner.truth_checked_at < C::POINTER_TRUTH_SYNC_S {
+                return;
+            }
+            inner.truth_checked_at = now;
+        }
+        let Some((truth_x, truth_y)) = self.session.pointer_truth(C::POINTER_FACT_MAX_AGE_S) else {
+            return;
+        };
+        let mut inner = self.lock_inner();
+        if inner.stopped || inner.state == State::Captured {
+            return;
+        }
+        let Some(mut estimator) = inner.estimator else {
+            return;
+        };
+        let was_synced = estimator.synced();
+        let (old_x, old_y) = (estimator.x, estimator.y);
+        estimator.sync_to(truth_x, truth_y);
+        inner.estimator = Some(estimator);
+        if !was_synced || (old_x - truth_x).abs() > 8.0 || (old_y - truth_y).abs() > 8.0 {
+            rdebug!(
+                "cap.truth synced=({truth_x:.1},{truth_y:.1}) model=({old_x:.1},{old_y:.1}) first={}",
+                !was_synced
+            );
+        }
+    }
+    /// 2.6.0：登记一次入口落点的闭环纠偏。
+    ///
+    /// 入口 burst 的开环落点受平板速度放大的影响只能到"大概"（PITFALLS 40），
+    /// 这里记下目标点，由 [Self::maybe_fix_entry] 在 burst 排空后读真值纠残差。
+    /// 注意：入口路径调用时 Router 的 Inner 锁已经在调用方手里（`enter_captured`
+    /// 拿到的是 `&mut Inner`），所以这里只改传入的 Inner，不再自己加锁 ——
+    /// std::sync::Mutex 不可重入，重入就是死锁。
+    fn start_entry_fix(
+        &self,
+        inner: &mut Inner,
+        target: (f64, f64),
+        start_truth: Option<(f64, f64)>,
+        burst: (i64, i64),
+        gain: f64,
+    ) {
+        let now = self.clock.now();
+        if inner.state != State::Captured {
+            return;
+        }
+        inner.entry_fix = Some(EntryFix {
+            target,
+            pending: Vec::new(),
+            next_send_at: now,
+            sent: 0,
+            gain,
+            anchor_truth: start_truth,
+            sent_counts: if start_truth.is_some() { burst } else { (0, 0) },
+            probed: false,
+            last_sent_at: now,
+            started_at: now,
+            requested_at: now,
+            refresh_requests: 0,
+        });
+        self.session.request_pointer_refresh();
+    }
+
+    /// 把一段计数按 HID_CLAMP 切成若干条（每条都在 ±127 以内）。
+    ///
+    /// 两条轴的条数不同时取较大者，短的那条轴平均分到各条里 —— 这样一组报文
+    /// 的合矢量仍指向目标，不会先走 x 再走 y。
+    fn split_counts(cx: i64, cy: i64, max_chunks: usize) -> Vec<(i32, i32)> {
+        let clamp = i64::from(C::HID_CLAMP);
+        let chunks_x = ((cx.abs() + clamp - 1) / clamp) as usize;
+        let chunks_y = ((cy.abs() + clamp - 1) / clamp) as usize;
+        let total = chunks_x.max(chunks_y).max(1).min(max_chunks.max(1));
+        let mut out = Vec::with_capacity(total);
+        let (mut prev_x, mut prev_y) = (0_i64, 0_i64);
+        for index in 1..=total as i64 {
+            let next_x = cx * index / total as i64;
+            let next_y = cy * index / total as i64;
+            out.push(((next_x - prev_x) as i32, (next_y - prev_y) as i32));
+            prev_x = next_x;
+            prev_y = next_y;
+        }
+        out
+    }
+
+    /// 2.6.0：从"这一批计数实际把指针搬了多远"反解放大倍率。
+    ///
+    /// CGA-W00 实测：7 计数/条的报文串是 1.0 倍（2.68 px/计数），而 >=100 计数
+    /// 的报文哪怕 60ms 一条也会被 PointerController 放大到 ~2 倍（115 计数走
+    /// ~1240px）。倍率会存在估计器里给下一次入口用，纠偏自己也按它折算。
+    ///
+    /// 只在位移够大、且落点没被屏幕边缘夹住时学，避免把夹紧算成 "倍率偏小"。
+    fn learn_burst_factor(
+        &self,
+        fix: &EntryFix,
+        moved: (f64, f64),
+        scale: f64,
+        truth_x: f64,
+        truth_y: f64,
+    ) {
+        if scale <= 0.0 {
+            return;
+        }
+        let (width, height) = {
+            let inner = self.lock_inner();
+            match inner.estimator {
+                Some(est) => (f64::from(est.width()), f64::from(est.height())),
+                None => (0.0, 0.0),
+            }
+        };
+        let mut learned: Option<f64> = None;
+        for (index, (delta, counts, at, limit)) in [
+            (0usize, (moved.0, fix.sent_counts.0, truth_x, width)),
+            (1usize, (moved.1, fix.sent_counts.1, truth_y, height)),
+        ] {
+            let _ = index;
+            if counts.abs() < 20 || delta.abs() < 150.0 {
+                continue;
+            }
+            // 撞边（0 或 width-1）：真实位移被截断，学不出倍率。
+            if limit > 0.0 && (at <= 1.0 || at >= limit - 2.0) {
+                continue;
+            }
+            let observed = delta / counts as f64;
+            // 除掉"模型本来就用上的增益"：burst_factor 是相对配置增益的倍率。
+            let factor = observed / (scale * fix.gain.max(0.01));
+            if factor.is_finite() && factor > 0.2 {
+                learned = Some(match learned {
+                    Some(previous) => (previous + factor) / 2.0,
+                    None => factor,
+                });
+            }
+        }
+        let Some(factor) = learned else {
+            return;
+        };
+        let factor = factor.clamp(1.0, C::WARP_GAIN_MAX);
+        let mut inner = self.lock_inner();
+        inner.burst_factor = factor;
+        rdebug!("cap.factor burst_factor={factor:.2} scale={scale:.2}");
+    }
+
+    /// 2.6.0：推进入口纠偏；sender 每帧调一次，绝不阻塞。
+    ///
+    /// 两步：burst 排空后读一次真值，按残差切出若干条 ≤127 计数的报文，然后
+    /// 每 [C::ENTRY_FIX_PACE_S] 发一条（实测 60ms 一条是线性的，挤在帧里会被
+    /// 指针加速放大）。发完再读一次真值，收敛就结束并顺手学出 burst 的放大倍率。
+    /// 用户一旦自己动了鼠标就立刻收手（handle_captured 里清掉 entry_fix）。
+    fn maybe_fix_entry(&self) {
+        let now = self.clock.now();
+        // 2.6.1：设备没有光标真值通道（HarmonyOS 不 dump CursorStatesByDisplay）
+        // 时，闭环永远等不到样本：实测在 LIO-AN00 上空转 3 秒、每 0.12s 叫醒
+        // 朝向线程跑一整份 dumpsys，最后 cap.fix stop sent=0。入口那条路已经
+        // 改回沿边轴重同步，这里直接关掉，别让 adb 白跑。
+        if !self.session.pointer_truth_capable() {
+            let mut inner = self.lock_inner();
+            if inner.entry_fix.take().is_some() {
+                rdebug!("cap.fix skip no-truth");
+            }
+            return;
+        }
+        // 1) 有待发的纠偏报文：一条一条按节奏发。
+        let pending = {
+            let mut inner = self.lock_inner();
+            let state = inner.state;
+            let Some(fix) = inner.entry_fix.as_mut() else {
+                return;
+            };
+            if state != State::Captured {
+                inner.entry_fix = None;
+                return;
+            }
+            if fix.pending.is_empty() || now < fix.next_send_at {
+                None
+            } else {
+                let report = fix.pending.remove(0);
+                fix.next_send_at = now + C::ENTRY_FIX_PACE_S;
+                fix.sent += 1;
+                fix.sent_counts.0 += i64::from(report.0);
+                fix.sent_counts.1 += i64::from(report.1);
+                fix.last_sent_at = now;
+                fix.requested_at = now;
+                Some(report)
+            }
+        };
+        if let Some((cx, cy)) = pending {
+            let buttons = self.lock_inner().effective_buttons();
+            self.queue_mouse(buttons, cx, cy, 0);
+            // 模型跟着纠偏挪过去：之后用户接管移动时不会有系统性偏差。
+            {
+                let mut inner = self.lock_inner();
+                if let Some(mut estimator) = inner.estimator {
+                    estimator.feed(f64::from(cx), f64::from(cy), 1.0, C::HID_CLAMP);
+                    inner.estimator = Some(estimator);
+                }
+            }
+            let remaining = self
+                .lock_inner()
+                .entry_fix
+                .as_ref()
+                .map(|fix| fix.pending.len())
+                .unwrap_or(0);
+            if remaining == 0 {
+                // 这一批发完了：要一份新样本再判断下一步。
+                self.session.request_pointer_refresh();
+            }
+            return;
+        }
+        // 2) 没有待发报文：要么在等样本，要么该切新的一批。
+        let snapshot = {
+            let inner = self.lock_inner();
+            let Some(fix) = inner.entry_fix.as_ref() else {
+                return;
+            };
+            Some((
+                fix.clone(),
+                inner
+                    .estimator
+                    .map(|estimator| estimator.xscale())
+                    .unwrap_or(0.0),
+            ))
+        };
+        let Some((fix, scale)) = snapshot else {
+            return;
+        };
+        if now - fix.started_at > C::ENTRY_FIX_WINDOW_S || fix.sent >= C::ENTRY_FIX_MAX_CHUNKS {
+            rdebug!(
+                "cap.fix stop sent={} age={:.2}s",
+                fix.sent,
+                now - fix.started_at
+            );
+            self.lock_inner().entry_fix = None;
+            return;
+        }
+        // burst 还没发完：等它排空。边发边纠会再次被速度放大，等于白纠。
+        if !self.lock_queue().is_empty() {
+            return;
+        }
+        // 队列空了不等于平板已经走完：报文还在路上/还在 uhid 里排队。读到半路
+        // 的坐标会补出多余的一批（实测出现过 (1519,1519) 的半路真值）。
+        if now - fix.last_sent_at < C::ENTRY_FIX_SETTLE_S {
+            return;
+        }
+        let Some((truth_x, truth_y)) = self.session.pointer_truth(C::POINTER_FACT_MAX_AGE_S) else {
+            // 没有"比最后一次位移更新"的真值：定期叫醒朝向线程补查一次。
+            if now - fix.requested_at >= C::ENTRY_FIX_RESAMPLE_S {
+                if fix.refresh_requests >= 4 {
+                    // 补查 4 次还没有新样本：别再让朝向线程每 0.12s 跑一遍 dumpsys。
+                    rdebug!(
+                        "cap.fix stop no-truth age={:.2}s asked={}",
+                        now - fix.started_at,
+                        fix.refresh_requests
+                    );
+                    self.lock_inner().entry_fix = None;
+                    return;
+                }
+                let asked = self.session.request_pointer_refresh();
+                rdebug!(
+                    "cap.fix wait truth age={:.2}s asked={asked}",
+                    now - fix.started_at
+                );
+                if let Some(state) = self.lock_inner().entry_fix.as_mut() {
+                    state.requested_at = now;
+                    state.refresh_requests = state.refresh_requests.saturating_add(1);
+                }
+            }
+            return;
+        };
+        // 先拿"上一批计数实际走了多远"校准放大倍率：CGA-W00 上大计数报文
+        // （>=100 计数）实测被 PointerController 放大到 ~2 倍，而 7 计数/条
+        // 是 1.0 倍。不校准就会像实测那样从底部一头冲到顶部（2.07x 过冲）。
+        if let Some((from_x, from_y)) = fix.anchor_truth {
+            let moved_x = truth_x - from_x;
+            let moved_y = truth_y - from_y;
+            self.learn_burst_factor(&fix, (moved_x, moved_y), scale, truth_x, truth_y);
+            if let Some(state) = self.lock_inner().entry_fix.as_mut() {
+                state.anchor_truth = Some((truth_x, truth_y));
+                state.sent_counts = (0, 0);
+            }
+        }
+        let target_x = fix.target.0;
+        let target_y = fix.target.1;
+        // 用"校准后的有效比例"折算计数：大计数报文按学到倍率放大，否则会过冲。
+        let effective = scale * self.lock_inner().burst_factor.max(1.0);
+        let err_x = target_x - truth_x;
+        let err_y = target_y - truth_y;
+        if err_x.abs() <= C::ENTRY_FIX_TOLERANCE_PX && err_y.abs() <= C::ENTRY_FIX_TOLERANCE_PX {
+            rdebug!(
+                "cap.fix ok err=({err_x:.1},{err_y:.1}) sent={} truth=({truth_x:.1},{truth_y:.1})",
+                fix.sent
+            );
+            self.lock_inner().entry_fix = None;
+            return;
+        }
+        if effective <= 0.0 {
+            self.lock_inner().entry_fix = None;
+            return;
+        }
+        let budget = i64::from(C::HID_CLAMP) * i64::from(C::ENTRY_FIX_MAX_CHUNKS - fix.sent);
+        // 倍率还是未知（=1.0）而残差很大：先只走三分之一。实测大计数报文串
+        // 会被 PointerController 放大到 ~1.8x，一次补满会直接冲到对面的边，
+        // 既看不到真实倍率（撞边数据作废）又白花一批计数。
+        let unknown_factor = self.lock_inner().burst_factor <= 1.01;
+        let probe = unknown_factor && !fix.probed && err_x.abs().max(err_y.abs()) > 400.0;
+        let divisor = if probe { 3.0 } else { 1.0 };
+        let cx = (err_x / effective / divisor).trunc() as i64;
+        let cy = (err_y / effective / divisor).trunc() as i64;
+        let cx = cx.clamp(-budget, budget);
+        let cy = cy.clamp(-budget, budget);
+        if cx == 0 && cy == 0 {
+            // 残差不足一个计数（< 1 px/计数 时可能发生）：到此为止。
+            rdebug!("cap.fix sub-count err=({err_x:.1},{err_y:.1})");
+            self.lock_inner().entry_fix = None;
+            return;
+        }
+        let chunks = Self::split_counts(cx, cy, C::ENTRY_FIX_MAX_CHUNKS as usize - fix.sent as usize);
+        rdebug!(
+            "cap.fix plan err=({err_x:.1},{err_y:.1}) counts=({cx},{cy}) chunks={} eff={effective:.2} probe={probe} truth=({truth_x:.1},{truth_y:.1})",
+            chunks.len()
+        );
+        let mut inner = self.lock_inner();
+        if let Some(state) = inner.entry_fix.as_mut() {
+            state.pending = chunks;
+            state.next_send_at = now;
+            state.requested_at = now;
+            if probe {
+                state.probed = true;
+            }
+        }
+    }
+
     /// 出一帧（对应 Python _sender_frame）；sender 线程与测试共用。
     pub fn sender_frame(&self) {
         let (inactive, captured) = {
@@ -3498,6 +4052,8 @@ impl Router {
             self.metrics.set_backlog(0);
             return;
         }
+        // 2.6.0：空闲期先把真值搬进估计器（入口 warp 的起点靠它）。
+        self.sync_pointer_truth();
         let messages = self.drain();
         if !messages.is_empty() {
             let bursts = messages.iter().filter(|message| message.burst).count();
@@ -3524,6 +4080,8 @@ impl Router {
         }
         let depth = self.lock_queue().len();
         self.metrics.set_backlog(depth as i64);
+        // 2.6.0：入口落点闭环纠偏（只在 burst 排空后推进，最多几轮）。
+        self.maybe_fix_entry();
     }
 
     /// 发心跳（必须带当前按键位图，PITFALLS 2.2）。
@@ -4780,6 +5338,10 @@ mod tests {
         fresh_facts_calls: AtomicI32,
         /// fresh_facts 的返回值；None 表示“没有更新的事实”（默认，等价于旧行为）。
         fresh_facts_result: Mutex<Option<DeviceFacts>>,
+        /// 2.6.0：指针真值（None = 会话不知道，入口走重同步）。
+        pointer_truth: Mutex<Option<(f64, f64)>>,
+        /// 2.6.1：设备是否提供真值通道（false = HarmonyOS，入口走沿边轴重同步）。
+        truth_capable: AtomicBool,
     }
 
     impl FakeSession {
@@ -4791,7 +5353,13 @@ mod tests {
             *lock_mutex(&session.socket_ok) = true;
             session.has_facts.store(true, Ordering::SeqCst);
             *lock_mutex(&session.link_ok) = true;
+            session.truth_capable.store(true, Ordering::SeqCst);
             session
+        }
+
+        /// 模拟"设备不提供光标真值"（HarmonyOS）。
+        fn set_truth_capable(&self, capable: bool) {
+            self.truth_capable.store(capable, Ordering::SeqCst);
         }
 
         /// 已记录的鼠标报文。
@@ -4818,6 +5386,11 @@ mod tests {
         fn set_facts(&self, facts: Option<DeviceFacts>) {
             self.has_facts.store(facts.is_some(), Ordering::SeqCst);
             *lock_mutex(&self.facts) = facts;
+        }
+
+        /// 设置指针真值（None = 不知道）。
+        fn set_pointer_truth(&self, truth: Option<(f64, f64)>) {
+            *lock_mutex(&self.pointer_truth) = truth;
         }
 
         /// 模拟写失败次数。
@@ -4875,6 +5448,12 @@ mod tests {
                 self.fail_sends.store(remaining - 1, Ordering::SeqCst);
                 return Err(RouterError::new(ErrorCode::SocketBroken, "模拟写失败"));
             }
+            // 真实会话只在"带位移"的报文之后作废真值样本（`note_pointer_moved`），
+            // 心跳的零位移报文不作废。测试替身保持同样语义，否则入口纠偏会拿着
+            // "入口前"的旧样本反复纠。
+            if dx != 0 || dy != 0 {
+                *lock_mutex(&self.pointer_truth) = None;
+            }
             lock_mutex(&self.mouse_reports).push((buttons, dx, dy, wheel));
             Ok(())
         }
@@ -4902,6 +5481,16 @@ mod tests {
                 return None;
             }
             lock_mutex(&self.facts).clone()
+        }
+
+        /// 2.6.0：入口 warp 的真值通道（测试里直接给坐标）。
+        fn pointer_truth(&self, _max_age_s: f64) -> Option<(f64, f64)> {
+            *lock_mutex(&self.pointer_truth)
+        }
+
+        /// 2.6.1：设备是否有 CursorStatesByDisplay（HarmonyOS 没有）。
+        fn pointer_truth_capable(&self) -> bool {
+            self.truth_capable.load(Ordering::SeqCst)
         }
 
         fn health(&self) -> Result<Option<HealthReport>, RouterError> {
@@ -5433,6 +6022,12 @@ mod tests {
             self.router.sender_frame();
         }
 
+        /// 让假时钟往前走一点再出一帧（真值要等报文静下来才算数）。
+        fn frame_after(&self, seconds: f64) {
+            self.clock.advance(seconds);
+            self.router.sender_frame();
+        }
+
         /// 看护一次。
         fn tick(&self) {
             self.router.tick_supervisor();
@@ -5472,8 +6067,10 @@ mod tests {
         }
 
         /// 连续出帧直到队列排空（1.7.10 起每帧最多 4 条，burst 也要跨帧）。
+        ///
+        /// 归零 burst 最长可达数百条（无真值时先小步归零再 warp），64 帧不够排空。
         fn settle(&self) {
-            for _ in 0..64 {
+            for _ in 0..1024 {
                 if self.router.lock_queue().is_empty() {
                     break;
                 }
@@ -5727,10 +6324,19 @@ mod tests {
         assert_eq!(reports[0], (0, 0, 0, 0), "首条必须是全零松键");
         assert!(reports.iter().all(|report| report.0 == 0), "接管瞬间所有按键位必须为 0");
         let total: i32 = reports.iter().map(|report| report.1).sum();
-        assert!(
-            -total >= 1600,
-            "入口 pinning 至少覆盖一个平板宽度，实际 {}",
-            -total
+        assert!(total < 0, "入口 burst 必须把指针推向入口边，实际 {total}");
+        // 2.6.0：贴边不再用 127 计数/条（平板会截断长串），改成小计数多几条，
+        // 让 Android 真正把指针夹到边缘。
+        let tail: Vec<(i32, i32, i32, i32)> = reports
+            .iter()
+            .rev()
+            .take(C::ENTRY_PIN_REPORTS)
+            .copied()
+            .collect();
+        assert_eq!(
+            tail,
+            vec![(0, -C::CALIBRATION_PIN_STEP, 0, 0); C::ENTRY_PIN_REPORTS],
+            "入口末尾应是沿法线的小计数贴边报文"
         );
         assert_eq!(rig.router.estimator().map(|est| est.x), Some(0.0));
 
@@ -5800,44 +6406,36 @@ mod tests {
         assert_eq!(estimator.xscale(), 2.0, "旋转不能覆盖校准比例");
     }
 
-    /// 2.5.1：入口先沿边轴重同步到最近的边，再 warp 到入口点。
+    /// 2.6.0：拿不到指针真值时，入口先用**小计数**归零，再 warp 到入口点。
     ///
-    /// 回归“从屏幕上方穿过去，平板指针却出现在下方”：旧实现只 pin 法线轴，
-    /// 沿边轴完全依赖估计器的历史位置；估计器一旦漂移（旋转复位、校准、
-    /// 真实 px/count 偏差），warp 就会把一个过大的距离发下去。这里要求
-    /// 入口 burst 的第一段沿边位移总是指向最近的边，之后才反向走回入口。
+    /// 旧实现（2.5.1）用 127 计数/条把沿边轴顶到最近的边；实测 CGA-W00 会把
+    /// 这种长串截断到六条左右，"顶到边"的前提不成立 —— 模型以为在边上、真实
+    /// 指针还在中间，warp 落点随机（用户看到指针先出现在中间、再跳到最下面）。
     #[test]
-    fn entry_resyncs_along_axis_to_nearest_edge() {
-        for (cursor_y, entry_y, first_positive) in
-            [(500, 1240, false), (1000, 1740, true)]
-        {
+    fn entry_without_truth_pins_small_steps_to_the_corner() {
+        for (cursor_y, entry_y) in [(500, 1240), (1000, 1740)] {
             let rig = make_rig(test_config());
             rig.desktop.set_cursor(Some((1919, cursor_y)));
             rig.raw(5, 0);
             assert_eq!(rig.router.state(), State::Arming, "应先进入 ARMING");
             rig.raw(200, 0);
-            assert_eq!(
-                rig.router.state(),
-                State::Captured,
-                "cursor_y={cursor_y} 应进入 CAPTURED"
-            );
+            assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
             rig.settle();
-            let reports = rig.reports();
-            let first_dy = reports
+            let moves: Vec<(i32, i32)> = rig
+                .reports()
                 .iter()
-                .map(|report| report.2)
-                .find(|dy| *dy != 0)
-                .unwrap_or(0);
+                .map(|report| (report.1, report.2))
+                .filter(|(dx, dy)| *dx != 0 || *dy != 0)
+                .collect();
+            let step = C::CALIBRATION_PIN_STEP;
             assert_eq!(
-                first_dy > 0,
-                first_positive,
-                "cursor_y={cursor_y} 的第一段沿边位移方向不对: {first_dy}"
+                moves.first().copied(),
+                Some((-step, -step)),
+                "cursor_y={cursor_y} 入口应先小计数归零: {moves:?}"
             );
-            let later_dy = reports.iter().map(|report| report.2).skip(1);
             assert!(
-                later_dy.clone().any(|dy| dy.signum() == -first_dy.signum()),
-                "cursor_y={cursor_y} warp 应反向走回入口: {:?}",
-                reports.iter().map(|r| (r.1, r.2)).collect::<Vec<_>>()
+                moves.iter().all(|(dx, dy)| dx.abs() <= step && dy.abs() <= step),
+                "cursor_y={cursor_y} 入口报文必须都是小计数: {moves:?}"
             );
             let estimator = rig.router.estimator().expect("应有估计器");
             assert!(
@@ -5845,41 +6443,48 @@ mod tests {
                 "cursor_y={cursor_y} 入口 y 应为 {entry_y}，实得 {}",
                 estimator.y
             );
+            assert!(estimator.synced(), "归零后模型应标记为已对齐");
         }
     }
 
-    /// 沿边重同步必须能把“模型在上、真实指针在下”的错位压回已知边。
+    /// 归零 burst 必须能把"模型在上、真实指针在下"的错位压回已知的 (0,0)。
     ///
-    /// 用 2.86 px/count 的真实比例模拟 Android 端（模型按 2.0 校准），
-    /// 旧逻辑只发 +250 counts 会让真实指针从底部继续往下、停在底部；
-    /// 新逻辑先发 -2560 counts 压到顶边，再走 +250 counts，落点回到入口附近。
+    /// 用 2.86 px/count 的真实比例模拟 Android 端（模型按 2.0 校准）。旧实现
+    /// 发 127 计数/条，被 Android 截断后根本到不了角落；小计数串逐条完整落地。
     #[test]
-    fn along_resync_recovers_a_bottom_stuck_pointer() {
+    fn home_pin_recovers_a_bottom_stuck_pointer() {
         let estimator = CursorEstimator::new(1600, 2560, 2.0).expect("合法尺寸");
-        let (reports, corner) = Router::resync_along_reports(&estimator, Edge::Left, 500.0);
-        assert_eq!(corner, 0.0);
-        let mut real = 2559.0_f64;
-        for (_, dy) in &reports {
-            real = (real + f64::from(*dy) * 2.86).clamp(0.0, 2559.0);
-        }
-        assert_eq!(real, 0.0, "重同步必须把真实指针压到顶边");
-
-        let mut model = CursorEstimator::new(1600, 2560, 2.0).expect("合法尺寸");
-        model.reset(Some(0.0), Some(corner));
-        let warp = model.warp_to(0.0, 500.0);
-        for (_, dy) in &warp {
-            real = (real + f64::from(*dy) * 2.86).clamp(0.0, 2559.0);
-        }
+        let reports = Router::home_pin_reports(&estimator);
         assert!(
-            real > 0.0 && real < 1500.0,
-            "重同步后落点应回到入口附近，实得 {real}"
+            reports
+                .iter()
+                .all(|(dx, dy)| *dx == -C::CALIBRATION_PIN_STEP && *dy == -C::CALIBRATION_PIN_STEP),
+            "归零必须用小计数报文: {reports:?}"
+        );
+        let mut real_x = 1400.0_f64;
+        let mut real_y = 2559.0_f64;
+        for (dx, dy) in &reports {
+            real_x = (real_x + f64::from(*dx) * 2.86).clamp(0.0, 1599.0);
+            real_y = (real_y + f64::from(*dy) * 2.86).clamp(0.0, 2559.0);
+        }
+        assert_eq!(
+            (real_x, real_y),
+            (0.0, 0.0),
+            "归零必须把真实指针压到左上角"
         );
 
-        // 旧逻辑：模型以为在顶部，只发 +250 counts；真实指针在底部，
-        // 继续往下只会被夹在底部。
-        let old_dy = (500.0_f64 / 2.0).round() as i32;
-        let old_real = (2559.0_f64 + f64::from(old_dy) * 2.86).clamp(0.0, 2559.0);
-        assert_eq!(old_real, 2559.0, "旧逻辑确实会留在底部");
+        // 归零之后模型知道自己在 (0,0)，warp 只走已知距离。真实/模型比例不同时
+        // 由 warp_gain 承担（这里 2.86/2.0 ≈ 1.43），落点应贴近入口。
+        let mut model = CursorEstimator::new(1600, 2560, 2.0).expect("合法尺寸");
+        model.sync_to(0.0, 0.0);
+        let warp = model.warp_to_calibrated(0.0, 500.0, 1.43);
+        for (_, dy) in &warp {
+            real_y = (real_y + f64::from(*dy) * 2.86).clamp(0.0, 2559.0);
+        }
+        assert!(
+            (real_y - 500.0).abs() <= 21.0,
+            "归零后 warp 落点应贴近入口，实得 {real_y}"
+        );
     }
 
     /// 自动入口 warp 必须按 Android 加速饱和后的真实比例落点，而不是按 2px/count。
@@ -5891,7 +6496,7 @@ mod tests {
     fn calibrated_entry_warp_matches_android_saturated_ratio() {
         let mut estimator = CursorEstimator::new(1176, 2400, 2.0).expect("合法尺寸");
         estimator.reset(Some(600.0), Some(700.0));
-        let reports = estimator.warp_to_calibrated(0.0, 1091.0);
+        let reports = estimator.warp_to_calibrated(0.0, 1091.0, C::WARP_GAIN_DEFAULT);
 
         assert!(
             reports.iter().all(|(dx, dy)| dx.abs() <= 7 && dy.abs() <= 7),
@@ -5910,6 +6515,183 @@ mod tests {
         assert!(
             (real_x - 0.0).abs() <= 21.0 && (real_y - 1091.0).abs() <= 21.0,
             "真实落点应贴近入口，实得 ({real_x}, {real_y})"
+        );
+    }
+
+    /// CGA-W00：实测完全线性（2.6795 px/count，1/7/70/127 计数、快慢一致，
+    /// PITFALLS 39），warp_gain 必须是 1.0。旧的写死 1.5 会让入口 warp 按
+    /// 4.02 px/count 折算报文、少走 33%，表现就是「指针停在屏幕底部」。
+    #[test]
+    fn calibrated_entry_warp_is_exact_on_linear_device() {
+        let mut estimator = CursorEstimator::new(2136, 3200, 2.68).expect("合法尺寸");
+        // 沿边轴已被 resync 顶到底边，法线轴（x）刚 pin 好在左边。
+        estimator.reset(Some(0.0), Some(3199.0));
+        let reports = estimator.warp_to_calibrated(0.0, 1629.0, 1.0);
+        let mut real = 3199.0_f64;
+        for (_, dy) in &reports {
+            real = (real + f64::from(*dy) * 2.6795).clamp(0.0, 3199.0);
+        }
+        assert!(
+            (real - 1629.0).abs() <= 21.0,
+            "线性设备（无指针加速）落点应贴近入口，实得 {real}"
+        );
+    }
+
+    /// 2.6.0：有指针真值时，入口直接真值 → warp，不再先"顶边"。
+    ///
+    /// 实测 CGA-W00 会把 127 计数/条的长串截断到六条左右，顶边的前提不成立；
+    /// 旧实现于是把模型送到"以为在边上、真实还在屏幕中间"的状态，warp 落点
+    /// 随机（用户看到指针先出现在中间、再跳到最下面）。这里用"真值在入口上方"
+    /// 与"没有真值（先向上归零）"两种情况区分：前者第一段沿边位移朝下（走向
+    /// 入口 1740），后者先朝上。
+    #[test]
+    fn entry_uses_pointer_truth_instead_of_home_pin() {
+        for (truth, expect_first_positive) in [(Some((500.0, 200.0)), true), (None, false)] {
+            let rig = make_rig(test_config());
+            if let Some((x, y)) = truth {
+                rig.session.set_pointer_truth(Some((x, y)));
+            }
+            rig.desktop.set_cursor(Some((1919, 1000)));
+            rig.raw(5, 0);
+            assert_eq!(rig.router.state(), State::Arming, "应先进入 ARMING");
+            rig.raw(200, 0);
+            assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+            rig.settle();
+            let reports = rig.reports();
+            let first_dy = reports
+                .iter()
+                .map(|report| report.2)
+                .find(|dy| *dy != 0)
+                .expect("入口 burst 应有沿边位移");
+            assert_eq!(
+                first_dy > 0,
+                expect_first_positive,
+                "truth={truth:?} 的第一段沿边位移方向不对: {first_dy}"
+            );
+            let estimator = rig.router.estimator().expect("应有估计器");
+            assert!(
+                (estimator.y - 1740.0).abs() < 1e-9,
+                "truth={truth:?} 入口 y 应为 1740，实得 {}",
+                estimator.y
+            );
+            assert!(estimator.synced(), "入口之后模型应标记为已对齐");
+        }
+    }
+
+    /// 没有真值通道的设备（HarmonyOS）不能走"归零扫屏"：那串 7 计数报文会把
+    /// 指针从对角整屏拖到左上角，用户看到的是"每次穿屏都先甩到角落"。
+    /// 这类设备必须回到 2.5.x 的沿边轴重同步，并且不再登记纠偏。
+    #[test]
+    fn entry_without_pointer_truth_uses_along_resync() {
+        let rig = make_rig(test_config());
+        rig.session.set_truth_capable(false);
+        rig.desktop.set_cursor(Some((1919, 1000)));
+        rig.raw(5, 0);
+        assert_eq!(rig.router.state(), State::Arming, "应先进入 ARMING");
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        let reports = rig.reports();
+        // 沿边轴重同步：整条 127 计数（HID_CLAMP），不是 7 计数的小步。
+        let first_dy = reports
+            .iter()
+            .map(|report| report.2)
+            .find(|dy| *dy != 0)
+            .expect("入口 burst 应有沿边位移");
+        assert_eq!(
+            first_dy.abs(),
+            C::HID_CLAMP,
+            "无真值入口应先用满幅重同步报文，实得 dy={first_dy}"
+        );
+        // 归零扫屏是"对角"的（每条同时带 dx、dy），沿边轴重同步只走一条轴。
+        let diagonal = reports
+            .iter()
+            .filter(|report| report.1 != 0 && report.2 != 0)
+            .count();
+        assert!(
+            diagonal <= 2,
+            "无真值入口不该发对角归零扫屏：{diagonal} 条对角报文"
+        );
+        let estimator = rig.router.estimator().expect("应有估计器");
+        assert!(
+            !estimator.synced(),
+            "沿边轴重同步之后模型位置仍是猜的，不该标成已对齐"
+        );
+        assert!(
+            !rig.router.entry_fix_pending(),
+            "没有真值通道就不该登记纠偏（否则每 0.12s 空跑一次 dumpsys）"
+        );
+    }
+
+    /// 入口落点闭环纠偏：burst 排空后读到真值，应补一条小报文把落点拉向目标。
+    ///
+    /// 平板对位移有速度放大（PITFALLS 40），开环 warp 只能到"大概"，纠偏这条
+    /// 路径是入口准确性的最后一道保险。
+    #[test]
+    fn entry_fix_pulls_pointer_toward_truth_after_burst() {
+        let rig = make_rig(test_config());
+        rig.desktop.set_cursor(Some((1919, 1000)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        assert!(rig.router.entry_fix_pending(), "入口之后应登记纠偏");
+        let target = rig.router.estimator().expect("应有估计器").position();
+        rig.clear_reports();
+        // 真值在目标的左下：需要向右、向上纠。
+        rig.session
+            .set_pointer_truth(Some((target.0 - 300.0, target.1 + 60.0)));
+        // 纠偏是分步的：一帧读真值切批次、一帧发一条、再一帧真正写出去。
+        // 报文发出去后要静 [C::ENTRY_FIX_SETTLE_S] 才认样本。
+        for _ in 0..4 {
+            rig.frame_after(0.3);
+        }
+        let reports = rig.reports();
+        let fix = reports
+            .iter()
+            .copied()
+            .filter(|report| report.1 != 0 || report.2 != 0)
+            .next_back()
+            .expect("应有纠偏报文");
+        assert!(fix.1 > 0, "真值在目标左侧应向右纠: {fix:?}");
+        assert!(fix.2 < 0, "真值在目标下方应向上纠: {fix:?}");
+        assert!(fix.1.abs() <= C::HID_CLAMP && fix.2.abs() <= C::HID_CLAMP);
+        let moved = rig.router.estimator().expect("应有估计器").position();
+        assert!(
+            moved.0 > target.0 && moved.1 < target.1,
+            "模型应跟着纠偏走一步: {moved:?} vs {target:?}"
+        );
+        // 纠偏是有界的：没有更多新样本时它要停下，不能无限补报文。
+        for _ in 0..8 {
+            rig.frame_after(0.3);
+        }
+        assert!(
+            !rig.router.entry_fix_pending(),
+            "纠偏必须在有限批次内结束"
+        );
+    }
+
+    /// 入口纠偏收敛后用真值反解 burst 放大倍率：模型自洽时应学出 ≈1.0。
+    #[test]
+    fn entry_fix_learns_burst_factor_from_truth() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((500.0, 200.0)));
+        rig.desktop.set_cursor(Some((1919, 1000)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        let target = rig.router.estimator().expect("应有估计器").position();
+        // 假设平板老实执行了 burst：真值正好落在目标上，倍率应学出 1.0。
+        rig.session.set_pointer_truth(Some(target));
+        for _ in 0..4 {
+            rig.frame_after(0.3);
+        }
+        assert!(!rig.router.entry_fix_pending(), "目标已达成，纠偏应结束");
+        let factor = rig.router.burst_factor_for_test();
+        assert!(
+            (factor - 1.0).abs() < 0.3,
+            "自洽模型应学出 ≈1.0，实得 {factor}"
         );
     }
 
@@ -6227,19 +7009,30 @@ mod tests {
         assert!(first.active, "开始后应处于累计状态");
         assert_eq!((first.counts_x, first.counts_y), (0, 0));
         assert!(first.height > 0);
+        // 2.6.0：钉角用小计数报文（7/条），发完模型直接钉在 (0,0)。
+        let at_corner = rig.router.estimator().expect("应有估计器");
+        assert_eq!((at_corner.x, at_corner.y), (0.0, 0.0), "钉角后模型应在左上角");
+        assert!(at_corner.synced(), "钉角后应标记为已对齐");
         rig.session.clear_reports();
 
         // 向下推 400 px（×gain 后超过 ±127，会被 clamp）。
         rig.router.on_raw(&RawDelta::new(0, 400, 0, 0, false, 0.0));
-        rig.settle();
+        // 一次 settle 最多 64 帧（256 条）；测试机 scale=1 时钉角 burst 更长。
+        for _ in 0..4 {
+            rig.settle();
+        }
         let moved = rig.router.calibrate_state();
         assert!(moved.counts_y > 0, "向下推应累计正计数");
+        let pins = rig
+            .session
+            .reports()
+            .iter()
+            .filter(|report| report.1 == -C::CALIBRATION_PIN_STEP && report.2 == -C::CALIBRATION_PIN_STEP)
+            .count();
+        let span = at_corner.height().max(at_corner.width()) as f64;
         assert!(
-            rig.session
-                .reports()
-                .iter()
-                .any(|report| report.1 == -127 && report.2 == -127),
-            "校准开始时应把指针钉到左上角"
+            pins as f64 * f64::from(C::CALIBRATION_PIN_STEP) * at_corner.xscale() >= span,
+            "钉角报文必须够跨过整屏：{pins} 条"
         );
 
         // 交还 PC 后计数窗口关闭，读数保留。

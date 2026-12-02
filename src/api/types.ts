@@ -146,6 +146,14 @@ export interface Config {
     boundary_inset_px: number;
     /** 校准得到的 px/计数；0 表示未校准（引擎退回 xscale）。 */
     px_per_count: number;
+    /**
+     * 入口 warp 的比例增益（2.5.7）。
+     *
+     * 指针加速型设备（LIO-AN00 实测 7 计数报文走 1.5 倍）保持 1.5；
+     * CGA-W00 这类实测完全线性（2.6795 px/计数）的设备必须是 1.0，
+     * 否则穿屏 warp 会少走 33%，指针停在屏幕底部。校准后自动置 1.0。
+     */
+    warp_gain: number;
   };
   keyboard: {
     forward: boolean;

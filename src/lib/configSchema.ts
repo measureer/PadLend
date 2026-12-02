@@ -109,6 +109,21 @@ export const SETTING_GROUPS: SettingGroup[] = [
         applies: 'live',
         hint: '每个 HID 计数在平板上走多少像素，填 1–10；0 表示按分辨率推理论值（不写镜头距离）。自动校准会随手速浮动（推得越快测得越小），填比校准值低 10–20% 更稳：估计器宁可偏晚交还，也不会在屏幕中间掉回 PC；觉得回 PC 太迟钝就往大调。',
       },
+      {
+        id: 'warp_gain', section: 'motion', key: 'warp_gain', label: '入口 warp 放大', kind: 'number',
+        min: 1, max: 3, step: 0.05,
+        text: (v) => v.toFixed(2),
+        parse: (text) => {
+          const parsed = Number.parseFloat(text.replace(',', '.'));
+          if (!Number.isFinite(parsed)) return null;
+          if (parsed < 1) return 1;
+          if (parsed > 3) return 3;
+          return parsed;
+        },
+        unit: '倍',
+        applies: 'live',
+        hint: '穿屏时把指针送到入口用的换算增益：模型按「指针比例」算距离，真实指针每计数还要再走这么多倍。指针加速型平板（LIO-AN00）实测 1.5；完全不加速的平板（CGA-W00 实测 1/7/70/127 计数一律 2.68 px/计数）必须填 1.0，否则入口 warp 会少走 33%，看起来像「指针跳到屏幕底部」。自动校准会把它归 1。',
+      },
     ],
   },
   {
@@ -278,6 +293,9 @@ export function validateConfig(config: Config): string[] {
   if (!(motion.px_per_count === 0 || (motion.px_per_count >= 1 && motion.px_per_count <= 10))) {
     // 2.0.2：带上当前值，否则用户只看到一句规则，不知道哪个数越界。
     problems.push(`motion.px_per_count 必须是 0 或 1..10（当前 ${motion.px_per_count}）`);
+  }
+  if (!(motion.warp_gain >= 1 && motion.warp_gain <= 3)) {
+    problems.push(`motion.warp_gain 必须在 1..3（当前 ${motion.warp_gain}）`);
   }
   if (motion.edge_band_px < 1) problems.push('motion.edge_band_px 必须 ≥1');
   if (motion.debounce_ms < 0) problems.push('motion.debounce_ms 不能为负');

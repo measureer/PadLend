@@ -191,7 +191,7 @@ PadLend/
 │  ├─ src/win/             # DPI、桌面几何、Raw Input、遮罩、钩子、热键
 │  ├─ src/tablet/          # adb、协议、UHID、server、session、键盘映射
 │  └─ src/service/         # RPC 方法、序列化、诊断、设备注册表
-├─ tools/                  # PowerShell 构建与发版脚本
+├─ tools/                  # PowerShell 构建、发版与调试脚本
 ├─ vendor/                 # scrcpy-server jar、内置 adb、SHA256SUMS
 ├─ frontend-dist/          # 前端构建输出（与 dist/ 分离）
 └─ dist/                   # 发布产物
@@ -230,6 +230,14 @@ powershell -ExecutionPolicy Bypass -File tools\release.ps1
 `vendor/scrcpy-server-v5.0.1.jar` 和 `vendor/adb/platform-tools/` 随仓库提供，校验和见 `vendor/SHA256SUMS`。adb 的查找顺序是：`PADLEND_ADB` → 内置 `vendor/adb/platform-tools/` → PATH → 常见 SDK 目录。
 
 排障时可设 `PADLEND_ROUTER_DEBUG=1`（非 0 值即开启）：引擎会输出路由决策与 Raw Input 采样诊断日志，详见 [docs/PITFALLS.md](docs/PITFALLS.md)。
+
+平板侧指针行为（方向、丢帧、抖动）可以直接在平板内核里录：`tools\trace-tablet-mouse.ps1` 按设备名找到 PadLend Mouse 的 `/dev/input/eventN`（重连换号不用改），用 `getevent -lt` 采集后导出 CSV、摘要与轨迹 SVG：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\trace-tablet-mouse.ps1 -Seconds 15
+```
+
+录到的是内核收到的相对 HID 报文，不含 Android 指针加速，累计值不等于屏幕真实位移；要看真实落点请打开开发者选项的「指针位置」。已有的 `getevent -lt` 输出可以用 `-FromFile` 离线解析。
 
 ## 开发与验收
 

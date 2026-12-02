@@ -2,6 +2,29 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.6.1] — 2026-12-02
+
+### 修复
+
+- **华为 LIO-AN00（HarmonyOS）穿屏时指针先甩到左上角**：2.6.0 把「没采到光标真值」当成「这台设备有真值、只是暂时没采到」，入口于是走归零扫屏（173 条对角小报文把指针拖到 (0,0) 再 warp），而 2.5.x 的沿边轴重同步只要 19 条；更糟的是纠偏闭环在这类设备上永远等不到 `hoveringPointers`（HarmonyOS 不 dump `CursorStatesByDisplay`），每 0.12s 叫醒朝向线程跑一整份 `dumpsys input`，空转满 3s 才放弃。修法：① 会话侧新增 `pointer_truth_capable`（按 dumpsys 里有没有 `CursorStatesByDisplay` 判定，注意 HONOR 有、HarmonyOS 没有）；② `enter_captured` 三分支：有真值 → 对齐真值，无真值但设备支持 → 归零扫屏 + 闭环，**设备不支持 → 回到 2.5.1 的沿边轴重同步**；③ 不支持的设备不再登记纠偏（一行 `cap.fix skip no-truth` 收手）；④ 支持真值的设备补查最多 4 次，之后直接停，避免朝向线程陪着空转。实测 LIO-AN00：`cap.entry resync=19` / `cap.start reports=70` / 一行 `cap.fix skip no-truth`（修复前 `reports=232 resync=173` + 25 行 `cap.fix wait truth`）；CGA-W00 回归 `cap.fix ok err=(0.0,-2.3)`。
+
+### 新增
+
+- 单测 `entry_without_pointer_truth_uses_along_resync`：锁住「无真值设备不得走归零扫屏、不得登记纠偏」。
+
+## [2.6.0] — 2026-12-02
+
+### 修复
+
+- **CGA-W00 穿屏入口先出现在中间、再跳到屏幕最底**：入口 burst 是开环的（沿边轴重同步 → warp → 垂直轴顶边），而 HONOR CGA-W00 的 PointerController 会把“计数大、间隔近”的报文串当成一次高速甩动：7 计数/条在 25–60ms 间隔下是精确的 2.68 px/计数，但入口那样**每帧 4 条连发**会放大到 1.8–2.6 倍，127 计数更夸张。“顶到边再算”的前提在真机上不成立，warp 从错误起点出发，落点飘到另一端（实测 1548px 的计划走了 3044px）。修法：① `motion.warp_gain` 把入口 warp 的放大比例参数化（CGA-W00 实测 2.0，LIO-AN00 默认 1.5）；② 新增入口落点闭环 `EntryFix`：burst 排空、静 `ENTRY_FIX_SETTLE_S`(0.25s) 后读 `dumpsys input` 的 `hoveringPointers` 真值，按残差补小报文（0.06s 一条、最多 8 条、窗口 3s），收敛到 8px 内收手；③ 倍率未知且残差大时先走 1/3 的探针批，避免一次补满冲到对面边；④ 用户自己动鼠标立刻取消（穿屏那一拨留 0.3s 宽限）；⑤ 真值采样要求“朝向正立 + 比最后一次位移更新”，会话侧新增 `request_pointer_refresh()` 叫醒朝向线程补查（0.15s 节流），`POINTER_FACT_MAX_AGE_S` 3s → 8s。实测：无真值入口 `(0,0) → (2069,2040) → (2069,1533) → (2134,1651)`（目标 1651，误差 0.8px）；有真值入口 burst 只 5 条报文、误差 0.2px。
+- **USB 连过一次之后，关掉 USB 调试就再也发现不了那台平板的无线端口**：自动发现只遍历“记录里的无线端点”，只剩 USB 端点的记录没有发现目标；`should_auto_relocate` 又只在当前 serial 是无线端点时才动作（硬件序列号不进这条路）。修法：① `discovery_targets` 把 USB-only 记录也列成目标，按硬件序列号匹配 mDNS，锚点用历史无线 IP 或该 MAC 的 ARP；② 新增端口扫描兜底 `scan_wireless_port`（只扫已知 IP 的临时端口段，TCP + adb 握手成功才算）；③ USB 刚掉线立刻扫一次、之后每分钟补扫；④ USB 在线时仍保持 USB 优先；⑤ 无线端点沿用“启动自动连接”开关，USB 端点不看它。
+- **大计数报文串的写节奏**：`MAX_BATCH` 8 → 1 并新增 `SEND_PACE_S`(2ms)，避免一次 write 把 8 条报文背靠背塞进平板 evdev 的 8 packet 环形缓冲（丢包且发送端照旧记账）。
+
+### 新增
+
+- 配置项 `motion.warp_gain`（1.0–3.0，默认 1.5）：入口 warp 的放大比例，配置页「入口 warp 放大」；校准完成后自动置 1.0。
+- Router 调试日志（`PADLEND_ROUTER_DEBUG=1`）新增 `cap.truth` / `cap.entry` / `cap.fix plan|ok|stop` / `cap.factor`，入口落点问题可只用日志定位。
+
 ## [2.5.6] — 2026-12-01
 
 ### 修复

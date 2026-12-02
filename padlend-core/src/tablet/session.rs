@@ -307,6 +307,77 @@ pub fn parse_orientation(text: &str) -> i32 {
 }
 
 
+/// 从 `dumpsys input` 输出里取 PadLend 鼠标的指针坐标（逻辑显示坐标）。
+///
+/// 2.6.0：入口 warp 不再靠"大计数顶边再回走"。实测 HONOR CGA-W00 会把
+/// 127 计数/条的长串截断到六条左右（顶边的前提不成立，模型与真实指针脱节，
+/// 用户看到的就是"指针先出现在屏幕中间、再跳到最下面"）。改用这个读数把
+/// 估计器直接对齐真值，之后只按实际发出的计数累计。
+///
+/// 认识的形状（CGA-W00 实测，`dumpsys input`）：
+/// ```text
+///   Device 695: PadLend Mouse
+///   ...
+///     DeviceId(695):[touchingPointers=[], hoveringPointers=[Pointer(id=0, MOUSE) at (1178.05, 155.568)]]
+/// ```
+/// 同一台机器上可能残留上一次会话的 uhid 设备，所以按 id 逐个找、取第一个
+/// 带 hoveringPointers 的。
+pub fn parse_pointer_position(text: &str, device_name: &str) -> Option<(f64, f64)> {
+    let mut ids: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("Device ") else {
+            continue;
+        };
+        let Some((id, name)) = rest.split_once(':') else {
+            continue;
+        };
+        if name.trim() != device_name {
+            continue;
+        }
+        let id = id.trim();
+        if !id.is_empty() && id.chars().all(|value| value.is_ascii_digit()) {
+            ids.push(id.to_string());
+        }
+    }
+    for id in ids {
+        let needle = format!("DeviceId({id})");
+        let mut from = 0usize;
+        while let Some(relative) = text[from..].find(&needle) {
+            let start = from + relative + needle.len();
+            let tail = &text[start..];
+            // 一段 cursor state 到下一个 DeviceId( 为止；上限防止把整份 dump 吞进来。
+            let mut end = tail.find("DeviceId(").unwrap_or(tail.len()).min(768);
+            while end > 0 && !tail.is_char_boundary(end) {
+                end -= 1;
+            }
+            let segment = &tail[..end];
+            if let Some(position) = segment.find("hoveringPointers=") {
+                if let Some(point) = parse_at_point(&segment[position..]) {
+                    return Some(point);
+                }
+            }
+            from = start;
+        }
+    }
+    None
+}
+
+/// 解析 `at (x, y)` 形状的坐标。
+fn parse_at_point(text: &str) -> Option<(f64, f64)> {
+    let start = text.find("at (")?;
+    let after = &text[start + 4..];
+    let end = after.find(')')?;
+    let (x, y) = after[..end].split_once(',')?;
+    let x: f64 = x.trim().parse().ok()?;
+    let y: f64 = y.trim().parse().ok()?;
+    if x.is_finite() && y.is_finite() {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
 /// 朝向为奇数时交换宽高（对应 oriented_size）。
 pub fn oriented_size(width: i32, height: i32, orientation: i32) -> (i32, i32) {
     if orientation & 1 == 1 {
@@ -835,6 +906,10 @@ impl SessionBuilder {
             auto_flush: AtomicBool::new(auto_flush),
             facts: Mutex::new(None),
             facts_at: Mutex::new(None),
+            pointer_truth: Mutex::new(None),
+            last_pointer_move: Mutex::new(None),
+            pointer_refresh_at: Mutex::new(None),
+            pointer_truth_capable: AtomicBool::new(true),
             last_error: Mutex::new(String::new()),
             started_at: Mutex::new(None),
             failures: AtomicU32::new(0),
@@ -1220,14 +1295,34 @@ impl SessionPort for TabletSession {
         self.core.request_orientation_refresh()
     }
 
+    fn request_pointer_refresh(&self) -> bool {
+        self.core.request_pointer_refresh()
+    }
+
     fn fresh_facts(&self, max_age_s: f64, timeout_s: f64) -> Option<DeviceFacts> {
         self.core.fresh_facts(max_age_s, timeout_s)
+    }
+
+    fn pointer_truth(&self, max_age_s: f64) -> Option<(f64, f64)> {
+        self.core.fresh_pointer_truth(max_age_s)
+    }
+
+    fn pointer_truth_capable(&self) -> bool {
+        self.core.pointer_truth_capable()
     }
 }
 
 // ---------------------------------------------------------------------------
 // 会话内核（所有状态都在这里；TabletSession 只是薄门面）
 // ---------------------------------------------------------------------------
+
+/// 2.6.0：一次平板指针真值样本（`dumpsys input` 的 hoveringPointers）。
+#[derive(Debug, Clone, Copy)]
+struct PointerTruth {
+    x: f64,
+    y: f64,
+    at: Instant,
+}
 
 /// 握手尝试的中间结果：区分"协议错误"（立即失败）与"还没就绪"（重试）。
 enum HandshakeFailure {
@@ -1271,6 +1366,18 @@ struct SessionCore {
     facts: Mutex<Option<DeviceFacts>>,
     /// 2.5.6：facts 写入时刻（单调钟），给入口前的同步补查判断新鲜度。
     facts_at: Mutex<Option<Instant>>,
+    /// 2.6.0：最近一次从 `dumpsys input` 读到的平板指针真值（逻辑显示坐标）。
+    pointer_truth: Mutex<Option<PointerTruth>>,
+    /// 2.6.0：最近一次真正改变指针位置的报文时刻；比真值样本新就说明样本已作废。
+    last_pointer_move: Mutex<Option<Instant>>,
+    /// 2.6.0：上一次请求补查指针真值的时刻（入口纠偏用的小间隔节流）。
+    pointer_refresh_at: Mutex<Option<Instant>>,
+    /// 2.6.1：设备是否 dump 光标状态（CursorStatesByDisplay）。
+    ///
+    /// HONOR MagicOS 有这一节，HarmonyOS（LIO-AN00）根本没有 —— 那边读不到
+    /// hoveringPointers，入口纠偏闭环永远等不到真值，只能空转。这里记下能力，
+    /// 让 Router 对没有真值的设备走 2.5.x 的沿边轴重同步（短、而且自洽）。
+    pointer_truth_capable: AtomicBool,
     last_error: Mutex<String>,
     started_at: Mutex<Option<Instant>>,
     failures: AtomicU32,
@@ -1512,10 +1619,87 @@ impl SessionCore {
         true
     }
 
+    /// 2.6.0：请求朝向线程立刻补查一次 `dumpsys input`（入口落点纠偏要读新的
+    /// hoveringPointers）。
+    ///
+    /// 与 `request_orientation_refresh` 共用同一个唤醒旗标（都是"补一次 dump"），
+    /// 区别只在节流：那个给贴边预热用、2.5s 一次就够；纠偏每轮 ~350ms 就要一个
+    /// 新样本，所以按 [C::POINTER_REFRESH_MIN_GAP_S] 单独节流。同样只抬旗标、
+    /// 不跑 adb —— 调用方在 125Hz 的发送路径上，不能被 adb 阻塞。
+    fn request_pointer_refresh(&self) -> bool {
+        if let Ok(mut guard) = self.pointer_refresh_at.lock() {
+            if let Some(last) = *guard {
+                if last.elapsed().as_secs_f64() < C::POINTER_REFRESH_MIN_GAP_S {
+                    return false;
+                }
+            }
+            *guard = Some(Instant::now());
+        }
+        self.orientation_wake.store(true, Ordering::SeqCst);
+        true
+    }
+
     /// 设备事实距今多少秒（没有事实时 None）。
     fn facts_age_s(&self) -> Option<f64> {
         let guard = self.facts_at.lock().ok()?;
         (*guard).map(|at| at.elapsed().as_secs_f64())
+    }
+
+    /// 记一次指针真值（朝向轮询/入口补查里顺带采集，不额外跑 adb）。
+    fn apply_pointer_truth(&self, text: &str) {
+        // 先记能力：有没有 CursorStatesByDisplay 决定设备能不能提供光标真值
+        // （HarmonyOS 整段都不 dump，HONOR 即使没有悬停光标也会打印头部）。
+        self.pointer_truth_capable
+            .store(text.contains("CursorStatesByDisplay"), Ordering::SeqCst);
+        // 只有正立（orientation=0）时 hoveringPointers 才是用户看到的屏幕坐标；
+        // 倒置时它是面板坐标（PITFALLS 38：180° 下用户看到的是 (W-1-x, H-1-y)），
+        // 横向是换轴。这些情况宁可不用真值，走交付里验证过的归零路径。
+        if parse_orientation(text) != 0 {
+            return;
+        }
+        let Some((x, y)) = parse_pointer_position(text, C::HID_MOUSE_DEVICE_NAME) else {
+            return;
+        };
+        let sample = PointerTruth {
+            x,
+            y,
+            at: Instant::now(),
+        };
+        if let Ok(mut guard) = self.pointer_truth.lock() {
+            // 只是刷新时刻，别把"已作废"的状态弄丢：last_pointer_move 单独记。
+            *guard = Some(sample);
+        }
+    }
+
+    /// 设备是否提供光标真值通道（最近一次 dumpsys 里有没有 CursorStatesByDisplay）。
+    fn pointer_truth_capable(&self) -> bool {
+        self.pointer_truth_capable.load(Ordering::SeqCst)
+    }
+
+    /// 取一份"还没被我们自己的报文作废"的指针真值（2.6.0 入口 warp 用）。
+    ///
+    /// 采样之后只要发过带位移的报文，这份样本就落后于真实指针，直接判 None，
+    /// 让调用方退回旧的重同步路径，而不是拿一个过期坐标去对齐。
+    fn fresh_pointer_truth(&self, max_age_s: f64) -> Option<(f64, f64)> {
+        let sample = (*self.pointer_truth.lock().ok()?)?;
+        if sample.at.elapsed().as_secs_f64() > max_age_s {
+            return None;
+        }
+        if let Ok(moved) = self.last_pointer_move.lock() {
+            if let Some(moved_at) = *moved {
+                if moved_at > sample.at {
+                    return None;
+                }
+            }
+        }
+        Some((sample.x, sample.y))
+    }
+
+    /// 发了一条改变指针位置的报文：之前的真值样本作废。
+    fn note_pointer_moved(&self) {
+        if let Ok(mut guard) = self.last_pointer_move.lock() {
+            *guard = Some(Instant::now());
+        }
     }
 
     /// 同步补查一次朝向，最多等 timeout_s 秒（2.5.6：压线进 CAPTURED 之前用）。
@@ -1536,6 +1720,8 @@ impl SessionCore {
             if text.contains("orientation=") {
                 self.apply_orientation_quiet(&text);
             }
+            // 2.6.0：同一次 dump 顺带刷新指针真值（入口对齐估计器用）。
+            self.apply_pointer_truth(&text);
         }
         self.facts_clone()
     }
@@ -2737,6 +2923,24 @@ impl SessionCore {
         if let Ok(mut guard) = self.last_mouse_buttons.lock() {
             *guard = None;
         }
+        // 2.6.0：光标"存在性"探针。新 UHID 设备在第一条带位移的报文到达之前，
+        // dumpsys input 的 CursorStatesByDisplay 里根本没有它的光标状态，入口就
+        // 拿不到真值（只能退回慢路径）。这里走一格再退回一格（净位移 0，肉眼
+        // 看不到），让 InputReader 建出 cursor state，下一轮朝向轮询就能读到
+        // 真实坐标，入口 warp 直接对齐。
+        //
+        // 直接走 send_quiet 而不是 send_mouse：不占会话队列，免得和"队列里只该有
+        // 业务报文"的记账/单测打架；两条报告间隔一帧，避免被平板合并。
+        for dx in [1_i32, -1_i32] {
+            let report = crate::tablet::uhid::mouse_report(0, dx, 0, 0);
+            let Ok(payload) =
+                crate::tablet::protocol::uhid_report(C::UHID_MOUSE_ID as i64, &report)
+            else {
+                continue;
+            };
+            let _ = self.send_quiet(&payload, false);
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
         eprintln!(
             "[tablet.session] UHID 已创建：鼠标 id=0x{:04X}、键盘 id=0x{:04X}",
             C::UHID_MOUSE_ID, C::UHID_KEYBOARD_ID
@@ -2821,6 +3025,14 @@ impl SessionCore {
             // 发送线程在 queue_cv 上等空队列；入队后叫醒它，不再靠 1ms 轮询。
             self.queue_cv.notify_one();
         }
+    }
+
+    /// 队列里还有没有待发报文（发送线程的节奏控制用）。
+    fn has_pending(&self) -> bool {
+        self.queue
+            .lock()
+            .map(|guard| !guard.is_empty())
+            .unwrap_or(false)
     }
 
     /// 发送线程的空队列等待（2.2.0）。
@@ -2911,7 +3123,19 @@ impl SessionCore {
             .name("padlend-sender".to_string())
             .spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
-                    let _ = shared.sender_frame();
+                    match shared.sender_frame() {
+                        Ok(written) if written > 0 => {
+                            // 2.5.7：报文之间留出平板排空 evdev 环的时间。一整帧
+                            // 的 burst 从 router 队列里成串下来，写得太密会被内核
+                            // 整段丢掉（见 C::MAX_BATCH 的注释）。
+                            if shared.has_pending() {
+                                thread::sleep(Duration::from_secs_f64(C::SEND_PACE_S));
+                            }
+                        }
+                        // 写失败时别空转：socket 断了会一直返回 0。
+                        Err(_) => thread::sleep(Duration::from_millis(5)),
+                        _ => {}
+                    }
                     shared.wait_for_sender_work(&stop);
                 }
             });
@@ -3106,6 +3330,8 @@ impl SessionCore {
             match device.shell(&["dumpsys", "input"], ORIENTATION_QUERY_TIMEOUT_S) {
                 Ok(text) if text.contains("orientation=") => {
                     self.apply_orientation(&text);
+                    // 2.6.0：朝向轮询每轮都会跑整份 dumpsys input，指针真值顺带记下。
+                    self.apply_pointer_truth(&text);
                     interval = orientation_interval(self.capturing.load(Ordering::SeqCst));
                 }
                 Ok(_) => {
@@ -3260,6 +3486,13 @@ impl SessionCore {
         self.sock_broken.store(false, Ordering::SeqCst);
         self.audio_active.store(false, Ordering::SeqCst);
         self.failures.store(0, Ordering::SeqCst);
+        // 2.6.0：新会话的 uhid 设备是新的，旧的指针真值不再成立。
+        if let Ok(mut guard) = self.pointer_truth.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.last_pointer_move.lock() {
+            *guard = None;
+        }
         eprintln!("[tablet.session] 连接层已清理");
     }
 
@@ -3292,6 +3525,11 @@ impl SessionCore {
         let report = crate::tablet::uhid::mouse_report(buttons, dx, dy, wheel);
         let payload = crate::tablet::protocol::uhid_report(C::UHID_MOUSE_ID as i64, &report)
             .map_err(|error| SessionError::Unexpected(format!("鼠标报告编码失败: {error}")))?;
+        if dx != 0 || dy != 0 {
+            // 2.6.0：真值样本只描述"最后一次采样时指针在哪"；一旦发了位移，
+            // 它就不再等于真实指针，作废掉（入口 warp 会退回重同步路径）。
+            self.note_pointer_moved();
+        }
         self.enqueue(payload);
         Ok(())
     }
@@ -4006,6 +4244,54 @@ mod tests {
         assert_eq!(parse_orientation("orientation=横"), 0);
     }
 
+    /// 2.6.0：从 dumpsys input 里认出 PadLend 鼠标的指针坐标（入口 warp 的真值）。
+    #[test]
+    fn parse_pointer_position_reads_the_hovering_pointer() {
+        let dump = [
+            "  Device 534: gpio-keys",
+            "  Device 695: PadLend Mouse",
+            "    Sources: MOUSE",
+            "  Device 691: PadLend Keyboard",
+            "  CursorStatesByDisplay:",
+            "    LogicalDisplayId 0: TouchedWindows:",
+            "      DeviceId(691):[touchingPointers=[], hoveringPointers=[]]",
+            "      DeviceId(695):[touchingPointers=[], hoveringPointers=[Pointer(id=0, MOUSE) at (1178.05, 155.568)]]",
+        ]
+        .join("\n");
+        assert_eq!(
+            parse_pointer_position(&dump, "PadLend Mouse"),
+            Some((1178.05, 155.568))
+        );
+    }
+
+    #[test]
+    fn parse_pointer_position_prefers_the_device_with_cursor_state() {
+        // 上一次会话残留的 uhid 设备也会叫 PadLend Mouse，但只有当前设备有 cursor state。
+        let dump = [
+            "  Device 656: PadLend Mouse",
+            "  Device 695: PadLend Mouse",
+            "      DeviceId(695):[touchingPointers=[], hoveringPointers=[Pointer(id=0, MOUSE) at (12.5, 34.5)]]",
+        ]
+        .join("\n");
+        assert_eq!(
+            parse_pointer_position(&dump, "PadLend Mouse"),
+            Some((12.5, 34.5))
+        );
+    }
+
+    #[test]
+    fn parse_pointer_position_returns_none_without_a_cursor() {
+        let dump = [
+            "  Device 695: PadLend Mouse",
+            "      DeviceId(695):[touchingPointers=[], hoveringPointers=[]]",
+        ]
+        .join("\n");
+        assert_eq!(parse_pointer_position(&dump, "PadLend Mouse"), None);
+        // 同名但没有任何 cursor state（例如触摸屏），或者干脆没这台设备。
+        assert_eq!(parse_pointer_position("  Device 12: touchscreen\n", "PadLend Mouse"), None);
+        assert_eq!(parse_pointer_position("", "PadLend Mouse"), None);
+    }
+
     #[test]
     fn releasing_control_then_waking_does_not_starve_the_orientation_loop() {
         // P0-6：心跳线程（None）不许消费朝向唤醒；朝向线程（Some）第一片就醒。
@@ -4280,7 +4566,7 @@ mod tests {
     // -- 发送 --------------------------------------------------------------
 
     #[test]
-    fn send_queue_batches_at_most_eight_messages() {
+    fn send_queue_writes_one_message_per_frame() {
         let harness = harness();
         harness.session.connect().expect("应当启动");
         let socket = harness.factory.last().expect("应当有控制通道");
@@ -4294,7 +4580,7 @@ mod tests {
         assert_eq!(harness.session.pending_len(), 10);
         let written = harness.session.sender_frame().expect("应当写出");
         assert_eq!(written, C::MAX_BATCH);
-        assert_eq!(harness.session.pending_len(), 2);
+        assert_eq!(harness.session.pending_len(), 10 - C::MAX_BATCH);
         // 每条鼠标报告是 UHID_INPUT：1 + 2 + 2 + 4 = 9 字节。
         assert_eq!(socket.written().len(), 9 * C::MAX_BATCH);
     }
@@ -4395,7 +4681,7 @@ mod tests {
         assert!(harness.session.pending_len() == 0);
     }
     #[test]
-    fn sender_frame_writes_each_batch_in_one_call() {
+    fn sender_frame_writes_one_message_per_call() {
         let harness = harness();
         harness.session.connect().expect("应当启动");
         let socket = harness.factory.last().expect("应当有控制通道");
@@ -4404,11 +4690,14 @@ mod tests {
             harness.session.send_mouse(0, 1, 1, 0).expect("应当入队");
         }
         let before = socket.write_calls();
+        // 2.5.7：一次 write 只带一条 —— 平板 evdev 环只有 8 个 packet，
+        // 背靠背灌多条会被内核整段丢掉（入口 warp 于是只生效一部分）。
         let written = harness.session.sender_frame().expect("应当写出");
-        assert_eq!(written, 3);
-        assert_eq!(socket.write_calls() - before, 1, "一帧只应一次 write_all");
+        assert_eq!(written, 1);
+        assert_eq!(socket.write_calls() - before, 1, "一条报文一次 write_all");
         // 每条鼠标报告是 UHID_INPUT：1 + 2 + 2 + 4 = 9 字节。
-        assert_eq!(socket.written().len(), 9 * 3);
+        assert_eq!(socket.written().len(), 9);
+        assert_eq!(harness.session.pending_len(), 2);
     }
     #[test]
     fn sender_frame_flags_broken_after_three_write_failures() {
@@ -4440,6 +4729,8 @@ mod tests {
         harness.session.set_clipboard("你好").expect("应当入队");
         harness.session.inject_text("").expect("空串忽略");
         assert_eq!(harness.session.pending_len(), 2);
+        // 2.5.7：一次 write 只带一条，两条要发两帧。
+        harness.session.sender_frame().expect("应当写出");
         harness.session.sender_frame().expect("应当写出");
         let written = socket.written();
         // 键盘：1 + 2 + 2 + 8 = 13；剪贴板：1 + 8 + 1 + 4 + 6 = 20。

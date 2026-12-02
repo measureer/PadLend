@@ -1648,4 +1648,44 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 教训 | **「失败时留下的状态」比失败本身更危险**。清理分支只回滚了 `started` 却漏了 `facts`，而这个事实的下游判断（`reconnect` vs `start`）决定了「会不会再试」：一个漏清的字段就能把可自愈的瞬时失败变成必须重启的死局。凡是「写事实早于真正成功」的地方，失败路径必须把事实一起回滚，并且下游要能用 `started()` 这类显式状态校正残留事实，而不是靠「facts 是不是 Some」猜会话状态。 |
 | 再犯的代价 | 症状（转圈 30s 后一句「请确认 USB 调试已授权」）与根因（陈旧 facts 导致永不重启）完全不同，而且**重开就好**，极易被当成平板端问题或 adb 授权问题反复排查；安装版的 `service.log` 还是 0 字节，真机上连这条 `E101 连接后健康检查失败` 的日志都看不到，只能靠探针抓 stderr。 |
 
+## 41. 2.6.0 补录：CGA-W00 穿屏入口先中间后底部（大计数报文串被指针加速放大，开环 warp 必然过冲）（2026-12-02）
 
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 从 Windows 屏幕中间穿到 HONOR CGA-W00（2136x3200，竖屏）：光标先在平板中部出现，几十毫秒内跳到屏幕最底部，再慢慢被拽回来。LIO-AN00 上没有这个问题。 |
+| 触发条件 | 只在**入口 burst**上出现；进入之后按普通速度移动完全正常。越是"从远处穿进去"（warp 距离长）越明显。 |
+| 相关文件 | `padlend-core/src/logic/router.rs`（`CursorEstimator::warp_to_calibrated`、`warp_to_entry`、`resync_along_reports`、`pin_to_edge_reports`、`enter_captured`、`maybe_fix_entry`、`learn_burst_factor`）、`padlend-core/src/tablet/session.rs`（`request_pointer_refresh` / `apply_pointer_truth` / `fresh_pointer_truth`）、`padlend-core/src/constants.rs`（`ENTRY_FIX_*`、`WARP_GAIN_*`、`POINTER_FACT_MAX_AGE_S`） |
+| 根因 | 入口 burst 是"开环"的：先沿边轴重同步到端点，再 warp 到目标，最后把垂直的轴顶到边。CGA-W00 的 PointerController 会把**计数大、间隔近**的报文串当成一次高速甩动：7 计数/条、每条间隔 25–60ms 时是精确的 2.68 px/计数（线性无加速），但同样的 7 计数/条**每帧 4 条连发**（入口 burst 的节奏）实测放大到 **1.8–2.6 倍**；127 计数的报文串更夸张。于是 warp 走的是模型距离的 2 倍以上，"顶到边的假设"在 CGA-W00 上不成立：重同步没有真的顶到边，warp 从错误起点出发，落点会飘到屏幕另一端（实测 1548px 的计划走到 3044px）。 |
+| 修法 | ① 入口 warp 的放大比例参数化：`motion.warp_gain`（1.0..3.0，配置页「入口 warp 放大」）；CGA-W00 实测取 **2.0**（LIO-AN00 用默认 1.5）。② 入口落点闭环：`enter_captured` 末尾登记 `EntryFix`，`maybe_fix_entry` 在 burst 排空、且最后一条报文之后静 `ENTRY_FIX_SETTLE_S`(0.25s) 后读一次 `dumpsys input` 的 `hoveringPointers` 真值，按残差补一批小报文（`ENTRY_FIX_PACE_S`=0.06s 一条，最多 `ENTRY_FIX_MAX_CHUNKS`=8 条、窗口 `ENTRY_FIX_WINDOW_S`=3s），收敛到 `ENTRY_FIX_TOLERANCE_PX`=8px 即收手。③ 倍率未知且残差 >400px 时先只走 1/3（探针批），避免"一次补满直接冲到对面边"——撞边会让真实倍率无法反解。④ 用户自己动鼠标（超过 `ENTRY_FIX_ARM_GRACE_S`=0.3s 宽限）立刻取消纠偏，别把指针往回拽。⑤ 有入口真值时（同一次连接里除第一次外都是），burst 只走 5 条报文、落点误差 ~2px，几乎看不见。⑥ 纠偏用的 burst 放大倍率 `burst_factor` 从"这一批计数实际搬了多远"反解并缓存，和 `warp_gain` 分开用（入口 warp 是 7 计数/条的小报文，两者倍率不通用）。 |
+| 如何验证 / 回归 | 单测：`entry_fix_pulls_pointer_toward_truth_after_burst`（纠偏报文方向、模型跟随、有限批次内结束）、`entry_fix_learns_burst_factor_from_truth`、`calibrated_entry_warp_is_exact_on_linear_device`。真机探针 `C:\Code\PadLend\.tmp-probe\probe-fix.ps1`（先 20×`mouse_event(127,0)` 释放，再 `SetCursorPos(30,Y)` + 4×`mouse_event(-12,0)` 触发），每 ~110ms 读一次 `dumpsys input` 的 `hoveringPointers`：修复前 `(0,0) → (2135,3199)` 停在底部；修复后 `(0,0) → (2069,2040) → (2069,1533) → (2134,1651)`，日志 `cap.fix ok err=(0.8,0.2)`；同一连接里第二次穿屏 `cap.start reports=0 … point=(2135,1651)`、`cap.fix ok err=(0.0,0.2)`。 |
+| 版本 | 2.6.0 |
+| 教训 | **"顶到边再算"只在设备对计数线性时才成立**。同一个"7 计数/条"的模式，稀疏发是 1.0 倍、挤在帧里是 2 倍以上——把"比例"当成设备常量（尤其写死 1.5）必然在别的机型上翻车。凡是开环一次到位、又依赖"某个中间状态一定到达"的设计，都要有一条读真值的闭环收敛路径兜底；而闭环本身也必须"发完等静下来再读"，否则读到的是半路坐标（实测抓到过 `(1519,1519)`），纠出来的批次反而制造新的抖动。 |
+
+## 42. 2.6.0 补录：USB 连过一次之后，关掉 USB 调试就再也发现不了那台平板的无线端口（2026-12-02）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | CGA-W00 一开始用无线调试连着；换成 USB 连接后，把平板的 USB 调试关掉、想再用无线：软件不再去扫这台平板的无线调试端口，只能手动"添加设备"填 `IP:端口`。日志里是 `候选 AM4NBB5C23001691 不可用：USB 设备 AM4NBB5C23001691 未出现在 adb devices`。 |
+| 触发条件 | 注册表（`devices.json`）里这台设备**只剩 USB 端点**（无线端点被"USB 优先"合并/清掉之后）。此时 `device.serial` 存的是硬件序列号，adb 里只有 `IP:端口`。 |
+| 相关文件 | `padlend-core/src/service/engine.rs`（`relocate_wireless` / `relocate_wireless_with` / `discovery_targets` / `locate_discovery_target` / `should_auto_relocate`）、`padlend-core/src/tablet/locator.rs`（`scan_wireless_port`、ARP/mDNS 定位、`allow_wireless_scan`） |
+| 根因 | 自动发现只遍历"记录里的**无线端点**"：USB-only 的记录没有任何无线端点，也就没有发现目标 → 永远不会再查这台设备的无线地址。而 `should_auto_relocate` 又只在"当前 serial 是无线端点"时才动作，硬件序列号（USB 身份）根本不进这条路径。于是"用 USB 连过一次"就等于把这台设备的无线能力从自动发现里删掉了。 |
+| 修法 | ① `discovery_targets` 把 USB-only 的记录也列成目标（锚点 = 历史无线 IP 或该 MAC 的 ARP 地址，按硬件序列号匹配 mDNS 广播；序列号对不上的广播不连）；② 新增端口扫描兜底 `scan_wireless_port`：只扫这台设备**已知 IP** 的临时端口段，TCP 通 + adb 握手成功才算，连接目标绝不来自网段扫描；③ USB 刚掉线时立刻扫一次，之后每 6 轮（≈1 分钟）补扫；④ USB 端点还在线时保持"USB 优先"，不把配置切到无线；⑤ `should_auto_relocate` 明确两套语义：无线端点沿用"启动自动连接"开关，USB 端点不看这个开关（用户在平板上关掉 USB 调试后只能靠自动发现接回去）。 |
+| 如何验证 / 回归 | 单测：`auto_relocate_runs_when_the_usb_endpoint_goes_away`、`port_scan_is_throttled_to_the_first_and_every_sixth_miss`、`usb_only_record_still_gets_a_discovery_target`、`usb_record_uses_arp_ip_as_the_scan_anchor`、`mixed_record_discovers_wireless_but_skips_the_usb_endpoint`、`usb_record_matches_the_wireless_service_by_hardware_serial`。真机：停应用 → 把 `device.serial` 改成硬件序列号（模拟"上次是 USB 连的"）→ 重启，平板只在无线 192.168.66.73:44835 可达 → 点"连接此设备"：日志 `候选 AM4NBB5C23001691 不可用…` → `[tablet.mdns] mDNS 找到 1 个 adb 服务` → `使用设备 192.168.66.73:44835（CGA-W00）` → `tablet.connect serial=192.168.66.73:44835 …` → `tablet.reconnect result=ok`。 |
+| 版本 | 2.6.0 |
+| 教训 | **"自动发现"要按设备身份组织，不能按"当前那条端点"组织**。一旦把 USB 与无线当成同一台设备的两种端点去合并/择优（这本身是对的），就必须保证"只剩一种端点"的记录在另一种端点不可用时仍然可被发现，否则"连过一次 USB"就成了隐式的删除操作。另外发现链要有兜底层级（mDNS → ARP 锚点 + 端口扫描），且兜底只能扫**已知 IP**，否则就是在网段里乱敲门。 |
+
+
+
+
+## 43. 2.6.1：入口纠偏闭环在 HarmonyOS 上把华为手机（LIO-AN00）拖成每次穿屏先甩到左上角（2026-12-02）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 2.6.0 上线后用户报「华为 LIO-AN00 的鼠标也乱跳了」：每次从 Windows 左侧穿到手机，指针先跑到屏幕左上角、再划回入口点，穿屏那一下有明显的大幅横移。CGA-W00 上反而正常。 |
+| 触发条件 | 只发生在**设备不提供光标真值**的机型上，且只在入口（cap.start）那一瞬间。接管后的普通移动完全正常。 |
+| 相关文件 | padlend-core/src/logic/router.rs（enter_captured 的三分支、resync_along_reports、maybe_fix_entry、SessionPort::pointer_truth_capable）、padlend-core/src/tablet/session.rs（SessionCore.pointer_truth_capable、apply_pointer_truth） |
+| 根因 | ① 2.6.0 的入口把「拿不到真值」一律当成「**这台**设备有真值、只是暂时没采到」，于是走 home_pin（一长串 7 计数对角报文把指针拖到 (0,0)）再 warp。LIO-AN00 上这条串是 173 条报文，而 2.5.x 的沿边轴重同步只要 19 条 —— 用户看到的就是「先甩到左上角」。② 更糟的是闭环：LIO 的 HarmonyOS 根本不 dump CursorStatesByDisplay，hoveringPointers 永远读不到，maybe_fix_entry 每 0.12s 叫醒朝向线程跑一整份 dumpsys input（单次 73ms），空转满 ENTRY_FIX_WINDOW_S(3s) 才 cap.fix stop sent=0。日志实证：cap.entry home pin=173 → cap.start reports=232 resync=173 → 25 行 cap.fix wait truth → cap.fix stop。 |
+| 修法 | 把「设备有没有真值通道」变成显式能力，而不是靠「这一次有没有采到」猜：① 会话侧 SessionCore.pointer_truth_capable: AtomicBool，apply_pointer_truth 每次解析前先 text.contains("CursorStatesByDisplay") 记下能力（HONOR 有、HarmonyOS 整段都没有）；② SessionPort::pointer_truth_capable() 默认 true，enter_captured 按能力三分支：有真值 → 对齐真值；无真值但设备支持 → 归零扫屏 + 闭环；**设备不支持 → 回到 2.5.1 的沿边轴 resync_along_reports（127 计数/条，约 2 倍轴长）**；③ maybe_fix_entry 开头对不支持的设备直接 entry_fix.take()（只打一行 cap.fix skip no-truth）；④ 附带：就算设备支持，补查真值也最多请求 4 次，之后 cap.fix stop no-truth，不再让朝向线程陪着空转。 |
+| 如何验证 / 回归 | 单测：entry_without_pointer_truth_uses_along_resync（断言首条沿边报文是满幅 HID_CLAMP、入口 burst 里没有对角报文、模型不标 synced、不登记纠偏）。真机 LIO-AN00（USB 9YSGY21726000032）：cap.entry resync=19 corner=0 target=(1175,1062) → cap.burst queued=75 pin=4 → cap.start reports=70 resync=19 → 一行 cap.fix skip no-truth，对比修复前 reports=232 resync=173 + 25 行空转。CGA-W00（无线 192.168.66.73:44835，有真值）回归：cap.entry home pin=230 → cap.fix plan err=(0.0,-1330.0) → cap.fix ok err=(0.0,-2.3)，真值落在 (2135, 1648.85)，与目标 1646.6 差 2px。 |
+| 版本 | 2.6.1 |
+| 教训 | **「这次没采到样本」和「这台设备根本没有这个能力」必须分开**。前者可以重试，后者重试就是白烧 adb 与用户的时间；把两者混成一个 Option，闭环在无能力设备上会永远转下去，而且入口会为了「将来也许能纠回来」先做一次又长又显眼的扫屏。能力探测要选一个**恒定出现/恒定缺失**的标志（这里是 CursorStatesByDisplay 这一节的标题），而不是「某次解析是否成功」。 |

@@ -20,3 +20,9 @@ src-tauri/gen/
 padlend-core/target/
 src-tauri/binaries/
 frontend-dist/
+# 临时探针/抓包脚本（开发期现场工具，不进版本库）
+.tmp-probe/
+.tmp-*.txt
+.tmp-*.png
+.tmp-*.md
+

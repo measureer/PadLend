@@ -330,6 +330,10 @@ pub const HID_KEYBOARD_PRODUCT_ID: u16 = 0x0002;
 
 /// 鼠标设备名（UHID `name` 字段要求定长字节串）。
 pub const HID_MOUSE_NAME: &[u8] = b"PadLend Mouse";
+
+/// 同一个名字的 &str 形式：用于在 `dumpsys input` 文本里认设备
+/// （`Device <id>: PadLend Mouse`）。2.6.0 起入口 warp 用它的 hoveringPointers。
+pub const HID_MOUSE_DEVICE_NAME: &str = "PadLend Mouse";
 /// 键盘设备名。
 pub const HID_KEYBOARD_NAME: &[u8] = b"PadLend Keyboard";
 
@@ -424,6 +428,22 @@ pub const CORNER_DIRECTION_RATIO: f64 = 0.15;
 
 /// 默认增益。
 pub const DEFAULT_GAIN: f64 = 1.0;
+
+/// 入口 warp 的比例增益默认值（motion.warp_gain）。
+///
+/// 这个系数不是设备常数，而是「发送模式」的函数：LIO-AN00 有明确的加速曲线，
+/// ≥3 计数/条饱和在 1.5 倍（PITFALLS 37），正好对上 warp 的 7 计数/条；
+/// CGA-W00 慢发（60ms 一条）是精确 2.6795 px/计数，但同一批 7 计数报文每帧
+/// 4 条挤着发（正是入口 warp 的节奏）实测放大到 1.8~2.6 倍（PITFALLS 41）。
+///
+/// 所以这里只给一个「粗投」用的中位数，精确落点由入口闭环纠正
+/// （ENTRY_FIX_*：发完 burst 读 hoveringPointers 真值，按误差补发小批报文）。
+/// 换设备/换发送模式后不要指望它一步到位。
+pub const WARP_GAIN_DEFAULT: f64 = 1.5;
+/// motion.warp_gain 允许的下限（不加速设备）。
+pub const WARP_GAIN_MIN: f64 = 1.0;
+/// motion.warp_gain 允许的上限。
+pub const WARP_GAIN_MAX: f64 = 3.0;
 /// 默认上报频率（Hz）。
 ///
 /// 2.0.1 起 125：无线链路下 125 Hz 已经够跟手，报文少一半还更省电；
@@ -438,8 +458,100 @@ pub const REPORT_HZ_CHOICES: [i32; 4] = [125, 250, 500, 1000];
 /// 空闲心跳的最高频率（2.2.0）：sender 在队列空时最多每 4ms 发一条心跳，
 /// 即使 report_hz=1000 也不会把心跳也拉到 1kHz；非 CAPTURED 状态不发心跳。
 pub const HEARTBEAT_MIN_INTERVAL_S: f64 = 0.004;
-/// 单帧最多 8 报文（D12）。
-pub const MAX_BATCH: usize = 8;
+/// 单次 socket 写入最多带几条报文（2.5.7 起固定 1）。
+///
+/// 一次 write 里塞 N 条，服务端会背靠背把 N 条 UHID 报文写进 `/dev/uhid`；
+/// 平板 evdev 的每设备环形缓冲只有 8 个 packet（`EVDEV_BUF_PACKETS`），
+/// 每条鼠标报文占 2 个（REL_X/REL_Y + SYN_REPORT），也就是 4 条一灌就满。
+/// 实测 CGA-W00：一条一条发（间隔 ≈2ms）时 90 条的入口 burst 完整落地；
+/// 一口气灌 8~10 条会丢掉大半 —— 而发送端仍按"已发"记账，入口 warp 于是
+/// 只生效一部分，指针停在屏幕底部（用户看到"先出现在中间、再跳到最下面"）。
+pub const MAX_BATCH: usize = 1;
+
+/// 两条报文之间的最小间隔（秒）。
+///
+/// 约等于 InputReader 的 2ms 轮询周期，保证内核环在下一条到达前已被排空。
+/// 与 `PACKETS_PER_FRAME=4 / 8ms` 的稳态节奏对齐，不额外拖慢入口：
+/// 90 条的入口 burst ≈ 180ms，和改之前一样。
+pub const SEND_PACE_S: f64 = 0.002;
+
+/// 平板指针真值（`dumpsys input` 里 PadLend Mouse 的 `hoveringPointers`）最长可用年龄（秒）。
+///
+/// 2.6.0：入口 warp 的起点不再靠"大计数顶边"（CGA-W00 会把 127 计数/条的长串
+/// 截断到 ~6 条，clamp 的前提不成立），改成用这个真值把估计器对齐。
+/// 采样由朝向轮询顺带做（空闲 5s 一轮、接管 60s 一轮）；但只要我们发过一条
+/// 真正带位移的报文，样本就算作废（见 `SessionCore::send_mouse` 的记账），
+/// 所以它描述的是"多久以前量的还能用"，不是刷新周期。
+///
+/// 2.6.0 实测：3s 太短 —— 空闲轮询 5s 一轮，落在 3s 之外的样本占大半，
+/// 入口于是频繁退回旧重同步（日志 `resync=19` 而不是 0）。空闲期本应用
+/// 只累计不发送（不 forward），指针只会在我们发过报文后才动，而那种情况
+/// 已经由 `last_pointer_move` 判废，所以这里给到 8s（> 5s 轮询 + 抖动）。
+pub const POINTER_FACT_MAX_AGE_S: f64 = 8.0;
+
+/// 空闲期把真值搬进估计器的检查间隔（秒）。
+///
+/// 只读会话里缓存的样本（不加 adb 查询），所以可以很密；它决定"入口之前
+/// 模型最多落后真值多久"。0.25s ≈ 两个上报周期。
+pub const POINTER_TRUTH_SYNC_S: f64 = 0.25;
+
+/// 校准起始"顶到左上角"的每轴步长（计数）。
+///
+/// 必须用**小计数**报文：实测 CGA-W00 上 127 计数/条的长串会被 Android 截断到
+/// 六条左右，顶边不成立，校准的起点与模型脱节、量出来的 px/count 跟着偏。
+/// 7 计数/条的串哪怕 170 条也能完整落地（PITFALLS 37/39）。
+pub const CALIBRATION_PIN_STEP: i32 = 7;
+
+/// 入口 warp 之后沿法线方向"越界"的小报文条数（每条 CALIBRATION_PIN_STEP 计数）。
+///
+/// 作用只是让 PointerController 把指针夹在边上（模型据此认为边坐标精确成立），
+/// 4 条 × 7 计数 ≈ 75px 的越界量足够，不必像旧版那样再扫一遍整屏。
+pub const ENTRY_PIN_REPORTS: usize = 4;
+
+/// 2.6.0：入口落点闭环纠偏的容差（逻辑像素）。
+///
+/// 平板的鼠标指针有速度相关的放大：同一批 7 计数报文，慢速时 2.68 px/计数、
+/// 高速时可以放到 5 px/计数以上（实测 CGA-W00）。所以入口 warp 的开环落点只能
+/// 到"大概"，最终必须靠 dumpsys 的 hoveringPointers 读回来纠一次；误差在
+/// 这个量级以内就当落地成功（低于肉眼可见的抖动）。
+pub const ENTRY_FIX_TOLERANCE_PX: f64 = 8.0;
+
+/// 2.6.0：入口纠偏最多发几条报文（每条 ≤ HID_CLAMP 计数）。
+///
+/// 纠偏量和入口 warp 的过冲是同一个量级（实测平板上整整多走一倍，≈1500px
+/// ≈ 570 计数），只发 3 条根本纠不完；8 × 127 计数 ≈ 2700px 的量程够用。
+pub const ENTRY_FIX_MAX_CHUNKS: u8 = 8;
+
+/// 2.6.0：入口纠偏的时间窗（秒）。超过就放弃，免得用户已经开始用鼠标了
+/// 还把它往回拽。
+pub const ENTRY_FIX_WINDOW_S: f64 = 3.0;
+
+/// 2.6.0：入口纠偏相邻两条报文的间隔（秒）。
+///
+/// 实测 127 计数/条、间隔 ≥60ms 时完全线性（2.68 px/计数）；挤在一帧里
+/// （2ms 一条）会被指针加速放大到 5 px/计数以上。纠偏要的是准，所以按 60ms
+/// 排队发，一条一条来。
+pub const ENTRY_FIX_PACE_S: f64 = 0.06;
+
+/// 2.6.0：入口纠偏期间两次采样之间的等待（秒）。
+pub const ENTRY_FIX_RESAMPLE_S: f64 = 0.12;
+
+/// 最后一条报文发出去之后要静这么久，才把 hoveringPointers 当真值。
+///
+/// 平板侧处理报文有延迟：burst 还没走完就去读，读到的是"半路"的坐标，
+/// 按它算残差会补出一次多余的抖动（实测抓到过 (1519,1519) 这种半路值）。
+pub const ENTRY_FIX_SETTLE_S: f64 = 0.25;
+
+/// 入口刚被接管的这段窗口内，来自 PC 的残余位移算"穿屏那一拨"，
+/// 不当作"用户现在要用鼠标"，别因此取消纠偏（实测 4 条 -12 的触发位移
+/// 会晚于状态切换几十毫秒才送到，把纠偏当场清掉）。
+pub const ENTRY_FIX_ARM_GRACE_S: f64 = 0.30;
+
+/// 2.6.0：请求朝向线程补查真值的最小间隔（秒）。
+///
+/// 朝向补查本身有 2.5s 节流（贴边预热用），纠偏每轮 ~350ms 就要一个新样本，
+/// 所以单独用一个更小的节流值。
+pub const POINTER_REFRESH_MIN_GAP_S: f64 = 0.15;
 /// 1.7.10：单帧真正发往平板的报文上限（burst 也受这个限制）。
 ///
 /// Linux evdev 的每设备环形缓冲只有 8 个 packet（`EVDEV_BUF_PACKETS`）；写满后
