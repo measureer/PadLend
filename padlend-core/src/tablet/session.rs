@@ -1303,6 +1303,14 @@ impl SessionPort for TabletSession {
         self.core.fresh_facts(max_age_s, timeout_s)
     }
 
+    fn fresh_entry_facts(&self, max_age_s: f64, timeout_s: f64) -> Option<DeviceFacts> {
+        self.core.fresh_entry_facts(max_age_s, timeout_s)
+    }
+
+    fn fresh_exit_truth(&self, timeout_s: f64) -> Option<(f64, f64)> {
+        self.core.fresh_exit_truth(timeout_s)
+    }
+
     fn pointer_truth(&self, max_age_s: f64) -> Option<(f64, f64)> {
         self.core.fresh_pointer_truth(max_age_s)
     }
@@ -1733,6 +1741,39 @@ impl SessionCore {
             return Some(facts);
         }
         self.refresh_orientation_blocking(timeout_s)
+    }
+
+    /// 2.6.2：入口专用刷新。facts 够新不代表指针真值够新：发过位移报文之后
+    /// fresh_pointer_truth 一定判 None，可 facts 可能才刚查过 0.5s。入口 warp
+    /// 要真值，所以两条判据都满足才用缓存，否则同步跑一次 dumpsys（同一次
+    /// dump 会把 facts、朝向、真值一起更新）。
+    fn fresh_entry_facts(&self, max_age_s: f64, timeout_s: f64) -> Option<DeviceFacts> {
+        let facts = self.facts_clone()?;
+        let facts_fresh = self.facts_age_s().is_some_and(|age| age <= max_age_s);
+        let truth_fresh = !self.pointer_truth_capable()
+            || self.fresh_pointer_truth(C::POINTER_FACT_MAX_AGE_S).is_some();
+        if facts_fresh && truth_fresh {
+            return Some(facts);
+        }
+        self.refresh_orientation_blocking(timeout_s)
+    }
+
+    /// 2.6.2：交还前取一份真值 —— 缓存没用就同步补一次 `dumpsys input`。
+    ///
+    /// 出口的 along 用估计器算，而接管期间估计器读不到真值：用户推出边的最后
+    /// 一帧位移报文刚把缓存真值作废（`note_pointer_moved`），`fresh_pointer_truth`
+    /// 一定判 None。只读缓存等于没修，所以这里再跑一次补查，拿到样本后用
+    /// `sync_to` 把模型钉正。设备不提供真值通道（HarmonyOS）直接返回 None，
+    /// 不白跑 adb。接受方传的是有界超时（`EXIT_TRUTH_SYNC_S`）。
+    fn fresh_exit_truth(&self, timeout_s: f64) -> Option<(f64, f64)> {
+        if let Some(truth) = self.fresh_pointer_truth(C::POINTER_FACT_MAX_AGE_S) {
+            return Some(truth);
+        }
+        if !self.pointer_truth_capable() {
+            return None;
+        }
+        self.refresh_orientation_blocking(timeout_s);
+        self.fresh_pointer_truth(C::POINTER_FACT_MAX_AGE_S)
     }
 
     /// 可中断睡眠一个朝向轮询周期；返回 true 表示要退出。
@@ -4377,6 +4418,52 @@ mod tests {
         let refreshed = core.fresh_facts(0.0, 1.0).expect("补查后仍应有事实");
         assert_eq!(refreshed.orientation, 1, "应当读到 dumpsys 里的朝向");
         assert_eq!((refreshed.width, refreshed.height), (2560, 1600));
+    }
+
+    /// 2.6.2：出口真值 —— 缓存被我们自己的位移报文作废后要同步补查一次；
+    /// 设备没有真值通道时不白跑 adb。
+    #[test]
+    fn fresh_exit_truth_refreshes_after_our_own_reports() {
+        let harness = harness();
+        let core = harness.session.core.as_ref();
+        core.started.store(true, Ordering::SeqCst);
+        core.set_dev_adb(Some(Arc::new(harness.adb.clone())));
+        core.set_facts(Some(DeviceFacts::new("S1", "Pad 7", 1600, 2560, 0, 2.0, 0)));
+        harness.adb.set_shell(
+            "dumpsys input",
+            "  Viewport INTERNAL: displayId=0, orientation=0\n  Device 695: PadLend Mouse\n  CursorStatesByDisplay:\n    DeviceId(695):[touchingPointers=[], hoveringPointers=[Pointer(id=0, MOUSE) at (1200.0, 2000.0)]]\n",
+        );
+        let dumps = || {
+            harness
+                .adb
+                .calls()
+                .iter()
+                .filter(|call| call.as_str() == "shell dumpsys input")
+                .count()
+        };
+
+        // 首次没有缓存：补查一次并记下样本，顺便学到"有真值通道"。
+        assert_eq!(core.fresh_exit_truth(1.0), Some((1200.0, 2000.0)));
+        assert_eq!(dumps(), 1);
+
+        // 缓存还新鲜且没被作废：直接返回，不再跑 adb。
+        assert_eq!(core.fresh_exit_truth(1.0), Some((1200.0, 2000.0)));
+        assert_eq!(dumps(), 1, "缓存可用时不该再查");
+
+        // 交还前刚发过位移报文，缓存被作废 —— 出口必须补查，不能拿旧样本。
+        core.note_pointer_moved();
+        assert_eq!(
+            core.fresh_exit_truth(1.0),
+            Some((1200.0, 2000.0)),
+            "作废后要补查新样本"
+        );
+        assert_eq!(dumps(), 2);
+
+        // 设备不提供真值通道（HarmonyOS）：直接 None，不跑 adb。
+        core.note_pointer_moved();
+        core.pointer_truth_capable.store(false, Ordering::SeqCst);
+        assert_eq!(core.fresh_exit_truth(1.0), None);
+        assert_eq!(dumps(), 2, "无真值通道时不该跑 adb");
     }
 
     /// 2.5.6：入口前的同步补查不能回调 —— 它跑在 Router 持有 Inner 锁的路径上，

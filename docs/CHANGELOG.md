@@ -2,6 +2,17 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.6.2] — 2026-12-02
+
+### 修复
+
+- **穿屏后鼠标落点与画布上的设备位置对不上、光标在屏幕上跳（2.5.0 以来的老问题）**：根因不是几何公式，而是系统里同时存在两个绝对位置——估计器模型与平板真实指针——却没有任何一条路径保证它们相等。入口 `warp_to_calibrated` 发完报文无条件把目标写进模型（`router.rs` 的 `self.x = tx; self.y = ty`），入口纠偏每补一批又把计数 `feed` 进同一个模型；出口 `along`、`at_edge`、溢出判断全读这个模型，而接管期间 `sync_pointer_truth` 直接返回——模型从入口起就和真实指针分叉。修法：① **出口**：新增 `SessionPort::fresh_exit_truth`，交还前先看缓存真值，缓存被自己最后一帧位移报文作废（`note_pointer_moved`）就同步补跑一次 `dumpsys input`（有界 `EXIT_TRUTH_SYNC_S`=0.25s，只在出口一次），先把模型 `sync_to` 真实指针再算 `along`；无真值通道的机型（HarmonyOS）不跑 adb。② **入口**：`fresh_entry_facts` 同时检查 facts 年龄与指针真值新鲜度（真值被我们自己的报文作废时也补查），有真值就不再走 230 条归零扫屏；入口从真值出发时，用 burst 后的第一份真值反解这台设备在入口节奏下的真实 px/计数（`warp_ratio`，排除用户自己贡献的计数、撞边不学），下一次 warp 直接按 `ratio / xscale` 折算，不再用全局 `warp_gain` 猜；纠偏每读到一份新真值先 `sync_to` 再累计位移；新一次连接会清掉上一台设备的比例。
+
+### 验证
+
+- `cargo test`（padlend-core）：611 passed、10 ignored。新增 `exit_landing_uses_pointer_truth_when_available`、`fresh_exit_truth_refreshes_after_our_own_reports`、`entry_learns_warp_ratio_from_truth`；改写 `entry_fix_pulls_pointer_toward_truth_after_burst`，断言模型先对齐真值再纠偏。入口比例按 CGA-W00 实测的 4.96 px/计数 模拟并通过。
+- **真机回归待做**（本次未连接平板）：重点看 CGA-W00 快速二次穿屏（真值必然被自己报文作废）是否还扫地、出口光标高度是否与推出位置一致、入口落点是否一次到位。
+
 ## [2.6.1] — 2026-12-02
 
 ### 修复
