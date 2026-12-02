@@ -25,6 +25,7 @@ use crate::logic::ports::{DesktopAdapter, MaskAdapter};
 use crate::logic::router::{CaptureHotkey, DesktopPort, DeviceFacts, MaskPort, Router, SessionPort};
 use crate::tablet::adb::{Adb, AdbApi, AdbErrorCode, DeviceEntry};
 use crate::tablet::locator;
+use crate::tablet::mdns::MdnsService;
 use crate::tablet::session::{SessionBuilder, TabletSession};
 use crate::tablet::simulated::{SimulatedAdb, SimulatedSession};
 use crate::win::desktop::DesktopMap;
@@ -50,6 +51,10 @@ pub const SNAPSHOT_LOGS: usize = 200;
 const AUTO_RELOCATE_INTERVAL: Duration = Duration::from_secs(10);
 /// 连续落空多少次后给一次可操作的提示（只发一次，避免刷屏）。
 const AUTO_RELOCATE_HINTS: u32 = 3;
+/// USB 端点掉线后做端口扫描兜底的预算（秒）：只扫这台设备已知的 IP。
+const WIRELESS_SCAN_BUDGET_S: f64 = 3.5;
+/// 端口扫描里单次 adb connect 握手的超时（秒）。
+const WIRELESS_SCAN_HANDSHAKE_S: f64 = 4.0;
 
 /// `adb disconnect` 的超时（秒）。断开/退出是同步路径，宁可放过也不能卡住。
 const ADB_DISCONNECT_TIMEOUT_S: f64 = 3.0;
@@ -1848,85 +1853,173 @@ impl Engine {
         self.located_snapshot()
     }
 
-    /// 注册表里的无线端点（最多 `MAX_ENDPOINTS` 条）：(地址, MAC, 硬件序列号)。
-    fn wireless_targets(&self) -> Vec<(String, String, String)> {
-        let registry = lock(&self.registry);
-        let mut targets: Vec<(String, String, String)> = Vec::new();
-        for record in &registry.devices {
-            for endpoint in &record.endpoints {
-                if endpoint.transport != "wifi" {
-                    continue;
-                }
-                targets.push((
-                    endpoint.serial.clone(),
-                    record.macs.first().cloned().unwrap_or_default(),
-                    record.hardware_serial.clone(),
-                ));
-                if targets.len() >= registry::MAX_ENDPOINTS {
-                    return targets;
-                }
-            }
-        }
-        targets
-    }
-
-    /// 在局域网里重定位无线端点；返回（在线数，迁移列表 old → new）。
+    /// 在局域网里重定位/发现端点；返回（在线数，当前设备的迁移列表 old → new）。
     fn relocate_wireless(
         &self,
         query_timeout: f64,
         locate_timeout: f64,
     ) -> (usize, Vec<(String, String)>) {
-        let targets = self.wireless_targets();
-        if targets.is_empty() {
+        self.relocate_wireless_with(query_timeout, locate_timeout, true)
+    }
+
+    /// [relocate_wireless] 的实现。
+    ///
+    /// `allow_scan` 控制端口扫描兜底：watcher 在 USB 刚掉线时扫一次，之后按分钟补扫，
+    /// 免得平板关机后每 10 秒都扫一遍端口。
+    fn relocate_wireless_with(
+        &self,
+        query_timeout: f64,
+        locate_timeout: f64,
+        allow_scan: bool,
+    ) -> (usize, Vec<(String, String)>) {
+        if self.simulate {
             return (0, Vec::new());
         }
         let Some(adb) = self.adb.as_ref() else {
             return (0, Vec::new());
         };
+        let arp = locator::arp_table();
+        let targets = {
+            let registry = lock(&self.registry);
+            discovery_targets(&registry, &arp)
+        };
+        if targets.is_empty() {
+            return (0, Vec::new());
+        }
+        let live = adb_live_serials(adb);
         let services = {
             let query = || adb.mdns_services();
             locator::discovered_mdns(Some(&query), query_timeout)
         };
+        let current = lock(&self.config).device.serial.trim().to_string();
+        let current_record = {
+            let registry = lock(&self.registry);
+            registry
+                .find_by_serial(&current)
+                .map(|record| record.id.clone())
+        };
         let mut online = 0usize;
         let mut moved: Vec<(String, String)> = Vec::new();
-        for (serial, mac, hardware) in targets {
-            let lookup = || services.clone();
-            let arp = || locator::arp_table();
-            let located = locator::locate(
-                &serial,
-                &mac,
-                &hardware,
-                None,
-                Some(&lookup),
-                Some(&arp),
+        for target in targets.iter() {
+            // 同一条记录的 USB 端点还在线 ⇒ 保持“USB 优先”，不把配置切到无线。
+            let usb_online = !target.usb_serial.is_empty()
+                && live
+                    .iter()
+                    .any(|serial| serial.eq_ignore_ascii_case(&target.usb_serial));
+            if !target.wireless && usb_online {
+                continue;
+            }
+            let mut located = locate_discovery_target(
+                target,
+                &services,
+                &arp,
                 locate_timeout,
+                &locator::tcp_open,
             );
+            if allow_scan && located.address.is_empty() {
+                let mut scan_ips = target.known_ips.clone();
+                if !located.ip.is_empty() && !scan_ips.contains(&located.ip) {
+                    scan_ips.push(located.ip.clone());
+                }
+                for ip in &scan_ips {
+                    let Some(port) = self.scan_wireless_port(adb, ip, &target.known_ports) else {
+                        continue;
+                    };
+                    located = locator::Located {
+                        status: Some(locator::LocateStatus::Moved),
+                        address: locator::format_address(ip, port),
+                        ip: ip.clone(),
+                        port,
+                        mac: located.mac.clone(),
+                        detail: format!("端口扫描在 {ip} 找到无线调试端口 {port}"),
+                    };
+                    break;
+                }
+            }
             if located.online() {
                 online += 1;
             }
-            if located.reachable()
-                && located.status == Some(locator::LocateStatus::Moved)
-                && !located.address.is_empty()
-            {
+            let found_wireless = !located.address.is_empty()
+                && (located.status == Some(locator::LocateStatus::Moved)
+                    || (!target.wireless && located.online()));
+            if found_wireless {
                 let mut registry = lock(&self.registry);
-                let _ = registry.rename_endpoint(&serial, &located.address, &located.mac, "locate");
-                let _ = registry.save();
-                let mut config = lock(&self.config);
-                if config.device.serial == serial {
-                    config.device.serial = located.address.clone();
-                    drop(config);
-                    let _ = self.save_config();
-                    let value = self.config_dict().unwrap_or(Value::Null);
-                    self.emit(
-                        "config",
-                        json!({ "config": value, "issues": Value::Array(Vec::new()) }),
+                if target.wireless {
+                    let _ = registry.rename_endpoint(
+                        &target.serial,
+                        &located.address,
+                        &located.mac,
+                        "locate",
+                    );
+                } else {
+                    // 只有 USB 端点的记录：补一条无线端点，USB 端点保留（插回线还能用）。
+                    let _ = registry.upsert(
+                        &located.address,
+                        &target.hardware_serial,
+                        &target.model,
+                        &located.mac,
+                        "",
+                        "locate",
                     );
                 }
-                moved.push((serial.clone(), located.address.clone()));
+                let _ = registry.save();
+                drop(registry);
+                let owns_current = !current.is_empty()
+                    && (target.record_id == current_record.clone().unwrap_or_default()
+                        || target.serial == current);
+                if owns_current && !usb_online {
+                    let mut config = lock(&self.config);
+                    if config.device.serial != located.address {
+                        config.device.serial = located.address.clone();
+                        drop(config);
+                        let _ = self.save_config();
+                        let value = self.config_dict().unwrap_or(Value::Null);
+                        self.emit(
+                            "config",
+                            json!({ "config": value, "issues": Value::Array(Vec::new()) }),
+                        );
+                    }
+                    moved.push((target.serial.clone(), located.address.clone()));
+                }
             }
-            self.set_located(&serial, serializers::located_dict(&located));
+            self.set_located(&target.serial, serializers::located_dict(&located));
         }
         (online, moved)
+    }
+
+    /// 端口扫描兜底：只对这台设备已知的 IP 扫，TCP 连上后再做一次 adb 握手确认。
+    ///
+    /// 只用于“mDNS / ARP 都没给出端口”的情况；连接目标绝不来自网段扫描。
+    fn scan_wireless_port(&self, adb: &Arc<dyn AdbApi>, ip: &str, prefer: &[u16]) -> Option<u16> {
+        let probe = |ip: &str, port: u16| -> bool {
+            let address = locator::format_address(ip, port);
+            if address.is_empty() {
+                return false;
+            }
+            if adb.connect(&address, WIRELESS_SCAN_HANDSHAKE_S).is_err() {
+                return false;
+            }
+            let online = adb
+                .devices()
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry.online() && entry.serial.trim() == address)
+                })
+                .unwrap_or(false);
+            if !online {
+                // 端口开着但不是可用的调试设备：别把它留在 adb server 里。
+                let _ = adb.disconnect(Some(&address), 1.0);
+            }
+            online
+        };
+        locator::scan_wireless_ports(
+            ip,
+            prefer,
+            WIRELESS_SCAN_BUDGET_S,
+            &locator::tcp_open,
+            &probe,
+        )
     }
 
     /// 自动重定位节拍：watcher 每 500ms 调一次，方法内部自己限速。
@@ -1955,15 +2048,29 @@ impl Engine {
             }
         }
         let config = self.config_clone();
-        if !config.device.auto_connect {
-            return;
-        }
         let serial = config.device.serial.trim().to_string();
-        if !is_wireless_serial(&serial) {
+        if serial.is_empty() {
             return;
         }
         *lock(&self.relocate_at) = Some(Instant::now());
-        let (online, moved) = self.relocate_wireless(1.2, 1.0);
+        let usb_online = if is_wireless_serial(&serial) {
+            false
+        } else {
+            match self.adb.as_ref() {
+                Some(adb) => adb_live_serials(adb)
+                    .iter()
+                    .any(|item| item.eq_ignore_ascii_case(&serial)),
+                None => false,
+            }
+        };
+        if !should_auto_relocate(&serial, config.device.auto_connect, usb_online) {
+            self.relocate_misses.store(0, Ordering::SeqCst);
+            return;
+        }
+        // 端口扫描限流：USB 刚掉线时立刻扫一次，之后每分钟补扫一次
+        // （mDNS 被防火墙挡住时，只扫一次会让用户永远发现不了已经打开的无线调试）。
+        let allow_scan = allow_wireless_scan(self.relocate_misses.load(Ordering::SeqCst));
+        let (online, moved) = self.relocate_wireless_with(1.2, 1.0, allow_scan);
         if !moved.is_empty() {
             self.relocate_misses.store(0, Ordering::SeqCst);
             self.publish_devices(&[], "");
@@ -2114,6 +2221,183 @@ impl Engine {
             "logs": self.snapshot_logs(),
         })
     }
+}
+
+/// 一次自动发现的目标：注册表里的一台设备（无线端点，或只剩 USB 端点的记录）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DiscoveryTarget {
+    /// 记录 id（判断"是不是当前配置的那台设备"）。
+    record_id: String,
+    /// 这次要更新的端点地址（无线端点，或 USB 序列号）。
+    serial: String,
+    /// `serial` 本身是不是无线端点。
+    wireless: bool,
+    /// 这条记录里的 USB 端点（用来保持"USB 在就用 USB"）。
+    usb_serial: String,
+    mac: String,
+    hardware_serial: String,
+    model: String,
+    /// 这台设备历史上用过的无线 IP（注册表 + 自己 MAC 的 ARP），绝不来自网段扫描。
+    known_ips: Vec<String>,
+    /// 这台设备历史上用过的无线端口（优先探测）。
+    known_ports: Vec<u16>,
+}
+
+/// 从注册表整理出自动发现目标。
+///
+/// 关键点（2.5.7）：只有 USB 端点的记录也要有目标——用户在平板上关掉 USB 调试
+/// 之后，注册表里就只剩 USB 端点；旧实现只遍历无线端点，于是永远不会再去发现
+/// 这台设备的无线地址，只能手动 devices.locate / devices.add。
+fn discovery_targets(
+    registry: &registry::Registry,
+    arp: &BTreeMap<String, String>,
+) -> Vec<DiscoveryTarget> {
+    let mut targets: Vec<DiscoveryTarget> = Vec::new();
+    for record in &registry.devices {
+        let mac = record.macs.first().cloned().unwrap_or_default();
+        let usb_serial = record
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.transport == "usb")
+            .map(|endpoint| endpoint.serial.clone())
+            .unwrap_or_default();
+        let mut known_ips: Vec<String> = Vec::new();
+        let mut known_ports: Vec<u16> = Vec::new();
+        for endpoint in &record.endpoints {
+            if endpoint.transport != "wifi" {
+                continue;
+            }
+            if !endpoint.host.is_empty() && !known_ips.contains(&endpoint.host) {
+                known_ips.push(endpoint.host.clone());
+            }
+            if endpoint.port > 0
+                && endpoint.port != locator::WIRELESS_LEGACY_PORT
+                && !known_ports.contains(&endpoint.port)
+            {
+                known_ports.push(endpoint.port);
+            }
+        }
+        if !mac.is_empty() {
+            let ip = locator::find_ip_by_mac(&mac, arp);
+            if !ip.is_empty() && !known_ips.contains(&ip) {
+                known_ips.push(ip);
+            }
+        }
+        let wireless_endpoints: Vec<&registry::Endpoint> = record
+            .endpoints
+            .iter()
+            .filter(|endpoint| endpoint.transport == "wifi")
+            .collect();
+        let mut push = |serial: &str, wireless: bool| {
+            targets.push(DiscoveryTarget {
+                record_id: record.id.clone(),
+                serial: serial.to_string(),
+                wireless,
+                usb_serial: usb_serial.clone(),
+                mac: mac.clone(),
+                hardware_serial: record.hardware_serial.clone(),
+                model: record.model.clone(),
+                known_ips: known_ips.clone(),
+                known_ports: known_ports.clone(),
+            });
+        };
+        if wireless_endpoints.is_empty() {
+            if !usb_serial.is_empty() {
+                push(&usb_serial, false);
+            }
+        } else {
+            for endpoint in wireless_endpoints {
+                push(&endpoint.serial, true);
+            }
+        }
+    }
+    targets.truncate(registry::MAX_ENDPOINTS);
+    targets
+}
+
+/// 给一个发现目标做定位：无线端点按旧地址找，USB 端点没有地址时按硬件序列号找。
+fn locate_discovery_target(
+    target: &DiscoveryTarget,
+    services: &[MdnsService],
+    arp: &BTreeMap<String, String>,
+    timeout: f64,
+    tcp: &dyn Fn(&str, u16, f64) -> bool,
+) -> locator::Located {
+    let lookup = || services.to_vec();
+    let arp_lookup = || arp.clone();
+    if target.wireless {
+        return locator::locate_with(
+            &target.serial,
+            &target.mac,
+            &target.hardware_serial,
+            None,
+            Some(&lookup),
+            Some(&arp_lookup),
+            timeout,
+            tcp,
+        );
+    }
+    if target.known_ips.is_empty() {
+        return locator::locate_by_hardware(&target.hardware_serial, Some(&lookup), timeout, tcp);
+    }
+    // 只有 USB 端点、但有历史无线地址：拿旧地址当锚点，同 IP 换端口 / 同 MAC 换 IP 都能命中。
+    let anchor = locator::format_address(
+        &target.known_ips[0],
+        target
+            .known_ports
+            .first()
+            .copied()
+            .unwrap_or(locator::WIRELESS_LEGACY_PORT),
+    );
+    locator::locate_with(
+        &anchor,
+        &target.mac,
+        &target.hardware_serial,
+        None,
+        Some(&lookup),
+        Some(&arp_lookup),
+        timeout,
+        tcp,
+    )
+}
+
+/// adb 当前在线的端点（state=device）。
+fn adb_live_serials(adb: &Arc<dyn AdbApi>) -> Vec<String> {
+    adb.devices()
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter(|entry| entry.online())
+                .map(|entry| entry.serial.trim().to_string())
+                .filter(|serial| !serial.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 自动重定位落空到第几轮时值得再做一次端口扫描（每轮 10 秒 ≈ 一分钟一次）。
+const AUTO_RELOCATE_SCAN_EVERY: u32 = 6;
+
+/// 落空计数决定这一轮要不要做端口扫描兜底：第一次（USB 刚掉线）必扫，
+/// 之后按 [AUTO_RELOCATE_SCAN_EVERY] 节流，避免平板关机后每 10 秒扫一遍。
+fn allow_wireless_scan(misses: u32) -> bool {
+    misses == 0 || misses % AUTO_RELOCATE_SCAN_EVERY == 0
+}
+
+/// 本轮自动重定位是否该执行。
+///
+/// 无线端点沿用"打开软件自动连接上次的设备"开关；USB 端点不看这个开关——
+/// 用户在平板上关掉 USB 调试之后只能靠自动发现无线端点接回去，否则就必须手动
+/// devices.locate / devices.add（2.5.7 修的回归）。USB 还在线时当然继续用 USB。
+fn should_auto_relocate(serial: &str, auto_connect: bool, usb_online: bool) -> bool {
+    let serial = serial.trim();
+    if serial.is_empty() {
+        return false;
+    }
+    if is_wireless_serial(serial) {
+        return auto_connect;
+    }
+    !usb_online
 }
 
 /// 在 `located` 表里找某条记录对应的结论（端点 serial/别名）。
@@ -2504,5 +2788,153 @@ mod tests {
         // 看门狗不等窗口：立刻清掉。
         assert_eq!(buttons.heal_with(0), 0);
         assert_eq!(buttons.value(), 0);
+    }
+
+    // ---- USB 拔掉后按硬件序列号补上无线端点（回归：USB 连过一次就再也不发现） ----
+
+    fn discovery_registry(name: &str) -> registry::Registry {
+        let mut path = std::env::temp_dir();
+        path.push(format!("padlend-discovery-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&path);
+        registry::Registry::new(path.join("devices.json"))
+    }
+
+    #[test]
+    fn auto_relocate_runs_when_the_usb_endpoint_goes_away() {
+        // USB 还在 → 保持 USB 优先，不去找无线。
+        assert!(!should_auto_relocate("9YSGY21726000032", false, true));
+        // USB 拔掉 → 即使 auto_connect=false 也要补无线端点（回归点）。
+        assert!(should_auto_relocate("9YSGY21726000032", false, false));
+        // 无线端点沿用启动语义：auto_connect=false 时不主动挪。
+        assert!(!should_auto_relocate("192.168.66.73:44835", false, false));
+        assert!(should_auto_relocate("192.168.66.73:44835", true, false));
+        assert!(!should_auto_relocate("", true, false));
+    }
+
+    #[test]
+    fn port_scan_is_throttled_to_the_first_and_every_sixth_miss() {
+        // USB 刚掉线（misses=0）立刻扫；之后每 6 次（≈1 分钟）补扫一次。
+        assert!(allow_wireless_scan(0));
+        for misses in 1..6 {
+            assert!(!allow_wireless_scan(misses), "misses={misses} 不该扫");
+        }
+        assert!(allow_wireless_scan(6));
+        assert!(!allow_wireless_scan(7));
+        assert!(allow_wireless_scan(12));
+    }
+
+    #[test]
+    fn usb_only_record_still_gets_a_discovery_target() {
+        let mut registry = discovery_registry("usb-only");
+        registry.upsert(
+            "9YSGY21726000032",
+            "9YSGY21726000032",
+            "LIO-AN00",
+            "",
+            "",
+            "connect",
+        );
+        let targets = discovery_targets(&registry, &BTreeMap::new());
+        assert_eq!(targets.len(), 1, "USB 记录必须也能成为发现目标");
+        assert_eq!(targets[0].serial, "9YSGY21726000032");
+        assert_eq!(targets[0].usb_serial, "9YSGY21726000032");
+        assert_eq!(targets[0].hardware_serial, "9YSGY21726000032");
+        assert!(!targets[0].wireless);
+        assert!(targets[0].known_ips.is_empty());
+    }
+
+    #[test]
+    fn usb_record_uses_arp_ip_as_the_scan_anchor() {
+        let mut registry = discovery_registry("arp");
+        registry.upsert(
+            "9YSGY21726000032",
+            "9YSGY21726000032",
+            "LIO-AN00",
+            "88:a4:79:1a:2b:3c",
+            "",
+            "connect",
+        );
+        let mut arp = BTreeMap::new();
+        arp.insert("88:a4:79:1a:2b:3c".to_string(), "192.168.66.73".to_string());
+        let targets = discovery_targets(&registry, &arp);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].known_ips, vec!["192.168.66.73".to_string()]);
+        // 没有无线端口历史 → 端口扫描从 5555 开始，但仍会兜底扫区间。
+        assert!(targets[0].known_ports.is_empty());
+    }
+
+    #[test]
+    fn mixed_record_discovers_wireless_but_skips_the_usb_endpoint() {
+        let mut registry = discovery_registry("mixed");
+        registry.upsert(
+            "AM4NBB5C23001691",
+            "AM4NBB5C23001691",
+            "CGA-W00",
+            "88:a4:79:1a:2b:3c",
+            "",
+            "connect",
+        );
+        registry.upsert(
+            "192.168.66.73:44835",
+            "AM4NBB5C23001691",
+            "CGA-W00",
+            "",
+            "",
+            "connect",
+        );
+        let targets = discovery_targets(&registry, &BTreeMap::new());
+        assert_eq!(targets.len(), 1, "只该按无线端点生成目标");
+        assert!(targets[0].wireless);
+        assert_eq!(targets[0].serial, "192.168.66.73:44835");
+        assert_eq!(targets[0].hardware_serial, "AM4NBB5C23001691");
+        assert!(targets[0].known_ips.contains(&"192.168.66.73".to_string()));
+        assert!(targets[0].known_ports.contains(&44835));
+        assert!(!targets[0].known_ports.contains(&5555));
+        assert_eq!(targets[0].mac, "88:a4:79:1a:2b:3c");
+    }
+
+    #[test]
+    fn usb_record_matches_the_wireless_service_by_hardware_serial() {
+        let mut registry = discovery_registry("mdns");
+        registry.upsert(
+            "9YSGY21726000032",
+            "9YSGY21726000032",
+            "LIO-AN00",
+            "",
+            "",
+            "connect",
+        );
+        let targets = discovery_targets(&registry, &BTreeMap::new());
+        let service = MdnsService {
+            ip: "192.168.66.73".to_string(),
+            port: 44835,
+            name: "adb-9YSGY21726000032-xn14x2._adb-tls-connect._tcp".to_string(),
+            target: "CGA-W00.local".to_string(),
+            serial: "9YSGY21726000032".to_string(),
+            model: "LIO-AN00".to_string(),
+        };
+        let located = locate_discovery_target(
+            &targets[0],
+            std::slice::from_ref(&service),
+            &BTreeMap::new(),
+            0.2,
+            &|_, _, _| true,
+        );
+        assert_eq!(located.address, "192.168.66.73:44835");
+        assert!(located.reachable(), "按序列号命中要当成已找到");
+        // 序列号对不上的广播不能乱连。
+        let stranger = MdnsService {
+            serial: "OTHER-SERIAL".to_string(),
+            name: "adb-OTHER-SERIAL-xn14x2._adb-tls-connect._tcp".to_string(),
+            ..service
+        };
+        let blank = locate_discovery_target(
+            &targets[0],
+            &[stranger],
+            &BTreeMap::new(),
+            0.2,
+            &|_, _, _| true,
+        );
+        assert!(blank.address.is_empty());
     }
 }

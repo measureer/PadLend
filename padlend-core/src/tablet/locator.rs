@@ -17,7 +17,9 @@
 
 use std::collections::BTreeMap;
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::tablet::mdns::{self, MdnsService};
 
@@ -34,6 +36,14 @@ pub const STATUS_OFFLINE: &str = "offline";
 const ADB_CONNECT_SERVICE: &str = "_adb-tls-connect._tcp";
 /// ARP 查询的命令超时（秒）。
 const ARP_TIMEOUT_S: f64 = 5.0;
+/// adb over TCP 的老默认端口（`adb tcpip 5555`）。
+pub const WIRELESS_LEGACY_PORT: u16 = 5555;
+/// Android 无线调试的端口由系统临时端口分配（Linux ephemeral range）。
+pub const WIRELESS_PORT_RANGE: (u16, u16) = (32_768, 60_999);
+/// 端口扫描的并发线程数：单个 IP 的整个端口段要在一两秒内扫完。
+const SCAN_WORKERS: usize = 256;
+/// 端口扫描时单次 TCP 连接的超时（秒）；局域网内基本是 RST，几十毫秒足够。
+const SCAN_TCP_TIMEOUT: f64 = 0.04;
 
 /// 查找结论的状态（对应 Python 的四个 STATUS_* 字符串常量）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -711,6 +721,183 @@ pub fn locate_with(
     }
 }
 
+/// mDNS 广播是不是这台平板：先比 TXT 里的硬件序列号，再退回服务实例名。
+///
+/// Android 11+ 的实例名形如 `adb-<硬件序列号>-<随机后缀>._adb-tls-connect._tcp`；
+/// 少数固件不发 TXT serial，但实例名里仍然带着序列号，所以两种都要认。
+pub fn service_matches_hardware(service: &MdnsService, hardware_serial: &str) -> bool {
+    let wanted = hardware_serial.trim().to_lowercase();
+    if wanted.is_empty() {
+        return false;
+    }
+    if service.serial.trim().to_lowercase() == wanted {
+        return true;
+    }
+    let name = service.name.trim().to_lowercase();
+    let needle = format!("adb-{wanted}");
+    // 实例名是 adb-<序列号>-<随机后缀>；要求序列号后面紧跟分隔符，
+    // 否则 9YSGY... 会把 9YSGY...1 当成同一台设备。
+    match name.find(&needle) {
+        Some(index) => {
+            let rest = &name[index + needle.len()..];
+            rest.is_empty() || rest.starts_with('-') || rest.starts_with('.')
+        }
+        None => false,
+    }
+}
+
+/// 没有可用的历史无线地址时，只按硬件序列号在 mDNS 里找这台平板的无线端点。
+///
+/// 这是"只用 USB 连过一次、随后拔掉 USB"的场景：注册表里只有 USB 序列号，
+/// 但硬件序列号在 mDNS 广播里不变，可以据此把新无线端点对回同一台设备。
+pub fn locate_by_hardware(
+    hardware_serial: &str,
+    mdns_lookup: Option<&dyn Fn() -> Vec<MdnsService>>,
+    timeout: f64,
+    tcp: &dyn Fn(&str, u16, f64) -> bool,
+) -> Located {
+    let wanted = hardware_serial.trim().to_lowercase();
+    let mut located = Located {
+        status: Some(LocateStatus::Offline),
+        detail: if wanted.is_empty() {
+            "没有硬件序列号，无法按序列号发现无线端点".to_string()
+        } else {
+            "局域网里没有这台平板的 mDNS 广播".to_string()
+        },
+        ..Located::default()
+    };
+    if wanted.is_empty() {
+        return located;
+    }
+    let services = mdns_lookup.map(|query| query()).unwrap_or_default();
+    for item in &services {
+        if item.port == 0 || item.ip.is_empty() || !service_matches_hardware(item, &wanted) {
+            continue;
+        }
+        if !tcp(&item.ip, item.port, timeout) {
+            continue;
+        }
+        located.status = Some(LocateStatus::Moved);
+        located.address = format_address(&item.ip, item.port);
+        located.ip = item.ip.clone();
+        located.port = item.port;
+        located.detail = format!("按硬件序列号在 mDNS 找到 {}", located.address);
+        return located;
+    }
+    located
+}
+
+/// 对一台设备已知的 IP 做无线调试端口扫描（只扫这台设备的地址，不扫网段）。
+///
+/// 顺序：先试历史端口与 5555（一次 TCP + 一次 adb 握手），都没有再并发扫
+/// Android 的临时端口段；`probe` 负责真正的 adb 握手，避免把随便一个开着的
+/// 端口当成无线调试。总耗时受 `budget` 限制。
+pub fn scan_wireless_ports(
+    ip: &str,
+    prefer: &[u16],
+    budget: f64,
+    tcp: &(dyn Fn(&str, u16, f64) -> bool + Sync),
+    probe: &(dyn Fn(&str, u16) -> bool + Sync),
+) -> Option<u16> {
+    scan_ports_with(
+        ip,
+        prefer,
+        WIRELESS_PORT_RANGE,
+        budget,
+        SCAN_WORKERS,
+        SCAN_TCP_TIMEOUT,
+        tcp,
+        probe,
+    )
+}
+
+/// [scan_wireless_ports] 的可注入版本：范围、并发数、超时都能在单测里收小。
+#[allow(clippy::too_many_arguments)]
+pub fn scan_ports_with(
+    ip: &str,
+    prefer: &[u16],
+    range: (u16, u16),
+    budget: f64,
+    workers: usize,
+    tcp_timeout: f64,
+    tcp: &(dyn Fn(&str, u16, f64) -> bool + Sync),
+    probe: &(dyn Fn(&str, u16) -> bool + Sync),
+) -> Option<u16> {
+    if ip.trim().is_empty() {
+        return None;
+    }
+    let budget = if budget > 0.0 { budget } else { 0.001 };
+    let deadline = Instant::now() + Duration::from_secs_f64(budget);
+    let timeout = if tcp_timeout > 0.0 { tcp_timeout } else { 0.01 };
+
+    // 第一层：历史端口 + 5555，命中就不必扫端口段。
+    let mut tried: Vec<u16> = Vec::new();
+    for port in prefer
+        .iter()
+        .copied()
+        .chain(std::iter::once(WIRELESS_LEGACY_PORT))
+    {
+        if port == 0 || tried.contains(&port) {
+            continue;
+        }
+        tried.push(port);
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if tcp(ip, port, timeout.min(0.3)) && probe(ip, port) {
+            return Some(port);
+        }
+    }
+
+    let (start, end) = range;
+    if start == 0 || end < start {
+        return None;
+    }
+    let cursor = AtomicU32::new(u32::from(start));
+    let stop = u32::from(end) + 1;
+    let found: Mutex<Option<u16>> = Mutex::new(None);
+    // adb 握手串行执行：同一次扫描最多只有一条 adb connect 在跑，别把 adb server 打满。
+    let handshake = Mutex::new(());
+    let workers = workers.clamp(1, 512);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if found
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .is_some()
+                {
+                    break;
+                }
+                let value = cursor.fetch_add(1, Ordering::Relaxed);
+                if value >= stop {
+                    break;
+                }
+                let port = value as u16;
+                if tried.contains(&port) || !tcp(ip, port, timeout) {
+                    continue;
+                }
+                let _guard = handshake.lock().unwrap_or_else(|error| error.into_inner());
+                if found
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .is_some()
+                {
+                    break;
+                }
+                if probe(ip, port) {
+                    *found.lock().unwrap_or_else(|error| error.into_inner()) = Some(port);
+                    break;
+                }
+            });
+        }
+    });
+    found.into_inner().unwrap_or_else(|error| error.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1101,5 +1288,147 @@ mod tests {
     fn tcp_open_localhost_closed_port_is_false() {
         // 1 端口基本不会有服务；只验证不 panic 且返回 bool。
         let _ = tcp_open("127.0.0.1", 1, 0.2);
+    }
+
+    fn service(ip: &str, port: u16, serial: &str, name: &str) -> MdnsService {
+        MdnsService {
+            ip: ip.to_string(),
+            port,
+            serial: serial.to_string(),
+            name: name.to_string(),
+            ..MdnsService::default()
+        }
+    }
+
+    #[test]
+    fn service_matches_hardware_by_txt_serial_and_instance_name() {
+        let with_txt = service(
+            "192.168.66.73",
+            44835,
+            "AM4NBB5C23001691",
+            "adb-am4nbb5c23001691-xn14x2._adb-tls-connect._tcp",
+        );
+        assert!(service_matches_hardware(&with_txt, "am4nbb5c23001691"));
+        assert!(!service_matches_hardware(&with_txt, "9ysgy21726000032"));
+        // 不发 TXT（serial 为空）的固件：实例名里仍然带硬件序列号。
+        let without_txt = service(
+            "10.0.0.5",
+            37825,
+            "",
+            "adb-9YSGY21726000032-abc._adb-tls-connect._tcp",
+        );
+        assert!(service_matches_hardware(&without_txt, "9ysgy21726000032"));
+        assert!(!service_matches_hardware(&without_txt, ""));
+        // 序列号只是别人的前缀时不能误认（9YSGY… 不是 9YSGY…1）。
+        assert!(!service_matches_hardware(&without_txt, "9ysgy2172600003"));
+    }
+
+    #[test]
+    fn locate_by_hardware_finds_the_wireless_endpoint() {
+        let lookup = || {
+            vec![service(
+                "192.168.66.73",
+                44835,
+                "AM4NBB5C23001691",
+                "adb-am4nbb5c23001691-xn14x2._adb-tls-connect._tcp",
+            )]
+        };
+        let tcp = |ip: &str, port: u16, _timeout: f64| (ip, port) == ("192.168.66.73", 44835);
+        let found = locate_by_hardware("AM4NBB5C23001691", Some(&lookup), 1.0, &tcp);
+        assert_eq!(found.status, Some(LocateStatus::Moved));
+        assert_eq!(found.address, "192.168.66.73:44835");
+        assert!(found.detail.contains("按硬件序列号在 mDNS 找到"));
+        // 端口在 mDNS 里出现了，但 TCP 连不上：不能当成找到了。
+        let closed = |_ip: &str, _port: u16, _timeout: f64| false;
+        let missing = locate_by_hardware("AM4NBB5C23001691", Some(&lookup), 1.0, &closed);
+        assert_eq!(missing.status, Some(LocateStatus::Offline));
+        assert!(locate_by_hardware("", Some(&lookup), 1.0, &tcp).address.is_empty());
+    }
+
+    #[test]
+    fn scan_ports_tries_history_before_the_range() {
+        let tcp = |_ip: &str, port: u16, _timeout: f64| port == 44835;
+        let probe = |_ip: &str, port: u16| port == 44835;
+        let found = scan_ports_with(
+            "192.168.66.73",
+            &[44835],
+            (20, 30),
+            2.0,
+            4,
+            0.05,
+            &tcp,
+            &probe,
+        );
+        assert_eq!(found, Some(44835));
+    }
+
+    #[test]
+    fn scan_ports_finds_a_port_inside_the_range_and_probes_it() {
+        let open: Vec<u16> = vec![25];
+        let tcp = move |_ip: &str, port: u16, _timeout: f64| open.contains(&port);
+        let probed = Mutex::new(Vec::<u16>::new());
+        let probe = |_ip: &str, port: u16| {
+            probed.lock().unwrap().push(port);
+            port == 25
+        };
+        let found = scan_ports_with(
+            "192.168.66.73",
+            &[9000],
+            (20, 30),
+            2.0,
+            8,
+            0.05,
+            &tcp,
+            &probe,
+        );
+        assert_eq!(found, Some(25));
+        // 只有 TCP 能连上的端口才值得做 adb 握手。
+        assert_eq!(probed.into_inner().unwrap(), vec![25]);
+    }
+
+    #[test]
+    fn scan_ports_returns_none_when_the_probe_rejects_everything() {
+        let tcp = |_ip: &str, port: u16, _timeout: f64| (20..=30).contains(&port);
+        let probe = |_ip: &str, _port: u16| false;
+        let found = scan_ports_with(
+            "192.168.66.73",
+            &[],
+            (20, 30),
+            2.0,
+            4,
+            0.05,
+            &tcp,
+            &probe,
+        );
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn scan_ports_respects_the_time_budget() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let tcp = |_ip: &str, _port: u16, _timeout: f64| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(1));
+            false
+        };
+        let probe = |_ip: &str, _port: u16| false;
+        let started = Instant::now();
+        let found = scan_ports_with(
+            "192.168.66.73",
+            &[],
+            (10_000, 60_000),
+            0.05,
+            4,
+            0.05,
+            &tcp,
+            &probe,
+        );
+        assert_eq!(found, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "扫描没有按预算停止：{:?}",
+            started.elapsed()
+        );
+        assert!(calls.load(Ordering::Relaxed) < 50_000, "几乎扫完了整个端口段");
     }
 }
