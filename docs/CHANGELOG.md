@@ -2,6 +2,18 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.6.5] — 2026-12-02
+
+### 修复
+
+- **横屏刚进入平板时落点偏移**：2.6.4 之后用户反馈横屏穿屏的第一下落点不对。根因是 `SessionCore::apply_pointer_truth` 只在 `orientation=0` 时接受 `dumpsys input` 的 `hoveringPointers`，横屏直接丢弃 —— 真值通道看起来可用，实际入口永远拿不到真值，退回 230 条 home_pin 扫角；入口纠偏、出口真值和比例学习在横屏也全部失效。修法：`hoveringPointers` 本来就是**面板坐标**（PITFALLS 38），按朝向转成逻辑显示坐标后再交给估计器：0° 原样、90° 换轴、180° 双轴镜像、270° 反向换轴；转屏时立即作废旧样本，避免下一个入口拿另一坐标系的坐标去 `sync_to`。报文方向不变（相对位移仍按原样发，PITFALLS 38 已确认不需要按旋转取反）。
+
+### 验证
+
+- `cargo test`（padlend-core）：620 passed、10 ignored。新增 `panel_to_logical_handles_all_four_orientations`、`pointer_truth_is_transformed_from_panel_space_in_landscape`（面板 (1167.82,3199) → 逻辑 (3199,967.18)）、`orientation_change_drops_stale_pointer_truth`。
+- npm test：95 passed / 16 files；cargo check（src-tauri）通过。
+- **真机回归（CGA-W00，横屏）**：PC 光标在 y=755 压左侧边穿入，平板真值 logical (3199,1025.2)，按足迹算出的目标 (3199,1021.5)，误差 3.7px；修复前同一条路径 y 偏约 375px。入口不再退回 230 条 home_pin 扫角。
+
 ## [2.6.4] — 2026-12-02
 
 ### 变更

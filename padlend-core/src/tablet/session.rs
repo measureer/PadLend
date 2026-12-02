@@ -307,7 +307,7 @@ pub fn parse_orientation(text: &str) -> i32 {
 }
 
 
-/// 从 `dumpsys input` 输出里取 PadLend 鼠标的指针坐标（逻辑显示坐标）。
+/// 从 `dumpsys input` 输出里取 PadLend 鼠标的指针坐标（面板坐标，调用方负责转逻辑）。
 ///
 /// 2.6.0：入口 warp 不再靠"大计数顶边再回走"。实测 HONOR CGA-W00 会把
 /// 127 计数/条的长串截断到六条左右（顶边的前提不成立，模型与真实指针脱节，
@@ -375,6 +375,25 @@ fn parse_at_point(text: &str) -> Option<(f64, f64)> {
         Some((x, y))
     } else {
         None
+    }
+}
+
+/// 把 dumpsys 的 hoveringPointers（面板坐标）转成逻辑显示坐标。
+///
+/// Android 的指针控制器保存的是面板坐标：CGA-W00 在 orientation=1 时
+/// 面板 (1167.82, 3199.0) 对应屏幕右下角 (3199, 967.2)，即
+/// `(x, y) -> (panel_y, panel_width - 1 - panel_x)`；orientation=2 是
+/// 两轴镜像（PITFALLS 38 实测），orientation=3 是另一个方向的换轴。
+/// 入口/出口的估计器与几何全在逻辑坐标里，所以读回真值后必须先转，
+/// 否则横屏下真值会被误当成越界坐标（y 大于逻辑高度）而整段丢弃。
+fn panel_to_logical(x: f64, y: f64, orientation: i32, panel_w: f64, panel_h: f64) -> (f64, f64) {
+    let last_x = (panel_w - 1.0).max(0.0);
+    let last_y = (panel_h - 1.0).max(0.0);
+    match orientation & 3 {
+        1 => (y, last_x - x),
+        2 => (last_x - x, last_y - y),
+        3 => (last_y - y, x),
+        _ => (x, y),
     }
 }
 
@@ -1673,18 +1692,32 @@ impl SessionCore {
         // （HarmonyOS 整段都不 dump，HONOR 即使没有悬停光标也会打印头部）。
         self.pointer_truth_capable
             .store(text.contains("CursorStatesByDisplay"), Ordering::SeqCst);
-        // 只有正立（orientation=0）时 hoveringPointers 才是用户看到的屏幕坐标；
-        // 倒置时它是面板坐标（PITFALLS 38：180° 下用户看到的是 (W-1-x, H-1-y)），
-        // 横向是换轴。这些情况宁可不用真值，走交付里验证过的归零路径。
-        if parse_orientation(text) != 0 {
-            return;
-        }
-        let Some((x, y)) = parse_pointer_position(text, C::HID_MOUSE_DEVICE_NAME) else {
+        // hoveringPointers 是面板坐标；转成逻辑显示坐标后再交给估计器。
+        // 横屏（orientation=1/3）是换轴，180° 是两轴镜像，0 才是原样。
+        let orientation = parse_orientation(text) & 3;
+        let Some(facts) = self.facts_clone() else {
             return;
         };
+        if facts.width <= 0 || facts.height <= 0 || facts.orientation & 3 != orientation {
+            return;
+        }
+        let Some((panel_x, panel_y)) = parse_pointer_position(text, C::HID_MOUSE_DEVICE_NAME) else {
+            return;
+        };
+        let (panel_w, panel_h) = if orientation & 1 == 1 {
+            (facts.height as f64, facts.width as f64)
+        } else {
+            (facts.width as f64, facts.height as f64)
+        };
+        let (x, y) = panel_to_logical(panel_x, panel_y, orientation, panel_w, panel_h);
+        let max_x = facts.width as f64 - 1.0;
+        let max_y = facts.height as f64 - 1.0;
+        if max_x < 0.0 || max_y < 0.0 || !x.is_finite() || !y.is_finite() {
+            return;
+        }
         let sample = PointerTruth {
-            x,
-            y,
+            x: x.clamp(0.0, max_x),
+            y: y.clamp(0.0, max_y),
             at: Instant::now(),
         };
         if let Ok(mut guard) = self.pointer_truth.lock() {
@@ -3476,6 +3509,11 @@ impl SessionCore {
             return;
         }
         self.set_facts(Some(new_facts.clone()));
+        // 转屏后旧样本是另一个坐标系下的坐标，必须先作废；否则入口在
+        // 下一次 dumpsys 返回前会拿旧值 sync_to，横屏第一下就会偏。
+        if let Ok(mut guard) = self.pointer_truth.lock() {
+            *guard = None;
+        }
         eprintln!(
             "[tablet.session] 设备朝向变化: {}x{} orientation={}",
             new_facts.width, new_facts.height, new_facts.orientation
@@ -4553,6 +4591,53 @@ mod tests {
         assert_eq!(oriented_size(1600, 2560, 1), (2560, 1600));
         assert_eq!(oriented_size(1600, 2560, 2), (1600, 2560));
         assert_eq!(oriented_size(1600, 2560, 3), (2560, 1600));
+    }
+
+    /// 2.6.5：dumpsys 的 hover 坐标是面板坐标，四个朝向都要转成逻辑坐标。
+    #[test]
+    fn panel_to_logical_handles_all_four_orientations() {
+        // 自然面板 2136x3200（CGA-W00）。
+        let (panel_w, panel_h) = (2136.0, 3200.0);
+        assert_eq!(panel_to_logical(120.0, 240.0, 0, panel_w, panel_h), (120.0, 240.0));
+        assert_eq!(panel_to_logical(120.0, 240.0, 1, panel_w, panel_h), (240.0, 2015.0));
+        assert_eq!(panel_to_logical(120.0, 240.0, 2, panel_w, panel_h), (2015.0, 2959.0));
+        assert_eq!(panel_to_logical(120.0, 240.0, 3, panel_w, panel_h), (2959.0, 120.0));
+        // 真机横屏实测点：面板右下角附近 ↔ 逻辑右下角。
+        let (x, y) = panel_to_logical(1167.82, 3199.0, 1, panel_w, panel_h);
+        assert!((x - 3199.0).abs() < 0.01, "x={x}");
+        assert!((y - 967.18).abs() < 0.01, "y={y}");
+    }
+
+    /// 2.6.5：横屏下真值不能整段丢弃，否则入口又退回 home_pin 扫角。
+    #[test]
+    fn pointer_truth_is_transformed_from_panel_space_in_landscape() {
+        let harness = harness();
+        let core = harness.session.core.as_ref();
+        core.started.store(true, Ordering::SeqCst);
+        core.set_facts(Some(DeviceFacts::new("S1", "Pad 7", 3200, 2136, 1, 1.312, 0)));
+        let text = "  Viewport INTERNAL: displayId=0, orientation=1\n  Device 737: PadLend Mouse\n  CursorStatesByDisplay:\n    DeviceId(737):[touchingPointers=[], hoveringPointers=[Pointer(id=0, MOUSE) at (1167.82, 3199.0)]]\n";
+
+        core.apply_pointer_truth(text);
+
+        let (x, y) = core.fresh_pointer_truth(60.0).expect("横屏应当有真值");
+        assert!((x - 3199.0).abs() < 0.01, "x={x}");
+        assert!((y - 967.18).abs() < 0.01, "y={y}");
+    }
+
+    /// 2.6.5：转屏后旧样本属于另一个坐标系，必须立即作废。
+    #[test]
+    fn orientation_change_drops_stale_pointer_truth() {
+        let harness = harness();
+        let core = harness.session.core.as_ref();
+        core.started.store(true, Ordering::SeqCst);
+        core.set_facts(Some(DeviceFacts::new("S1", "Pad 7", 2136, 3200, 0, 1.0, 0)));
+        let upright = "  Viewport INTERNAL: displayId=0, orientation=0\n  Device 737: PadLend Mouse\n  CursorStatesByDisplay:\n    DeviceId(737):[touchingPointers=[], hoveringPointers=[Pointer(id=0, MOUSE) at (100.0, 200.0)]]\n";
+        core.apply_pointer_truth(upright);
+        assert_eq!(core.fresh_pointer_truth(60.0), Some((100.0, 200.0)));
+
+        core.apply_orientation("  Viewport INTERNAL: displayId=0, orientation=1\n");
+
+        assert_eq!(core.fresh_pointer_truth(60.0), None, "转屏后不能复用旧坐标");
     }
 
     #[test]

@@ -1728,3 +1728,16 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 如何验证 / 回归 | cargo test 617 passed / 10 ignored；npm test 95 passed；老 config.yaml（含 warp_gain）加载不报错，保存后的 motion 段不再有该键；入口日志从 warp_gain=... configured=... 变为只打印实际用的 warp_gain 和 ratio。 |
 | 版本 | 2.6.4 |
 | 教训 | **一个可测量的量一旦有了测量路径，手工旋钮就应该退场**。留着手工值不仅多一个配置面，还会让用户误以为系统没在学；兜底只需要一个常量，不需要一个设置项。判断「这层能不能删」的标准不是它历史上有没有用，而是它今天是否还承担**别的路径无法承担**的职责：2.5.1/2.5.2/2.6.0/2.6.1 都还在为无真值设备、硬件线性区、第一次入口服务，所以保留；只有 warp_gain 的职责被实测+落盘完全接管。 |
+
+## 47. 2.6.5：横屏刚进入平板落点偏（真值被按「非正立」整段丢弃）（2026-12-02）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 2.6.4 修完竖屏后，用户反馈平板横屏时**刚穿进去**的落点不对；进入后跟手，只是第一下偏。 |
+| 触发条件 | 平板 orientation=1/3（横屏）时任意一次入口；竖屏 orientation=0 正常，所以只在横屏复现。CGA-W00 实测入口落点 logical≈(3013.85,699.22)，目标右边沿 x=3199、y≈1074，偏差约 (-185,-375)。 |
+| 相关文件 | padlend-core/src/tablet/session.rs（apply_pointer_truth 约 1690、panel_to_logical 约 381、apply_orientation_value_with 约 3470）、padlend-core/src/logic/router.rs（enter_captured / warp_to_calibrated / maybe_fix_entry / fresh_exit_truth） |
+| 根因 | `apply_pointer_truth` 在 `parse_orientation(text) != 0` 时直接 return，注释认为「倒置是面板坐标、横向换轴，宁可不用真值走归零路径」。但 `pointer_truth_capable` 仍为 true（dump 里有 CursorStatesByDisplay），于是横屏下：真值通道被判定可用、样本却永远是 None —— 入口退回 230 条 home_pin 扫角，EntryFix 每轮读不到真值空转，出口 fresh_exit_truth 也 None，横屏永远学不到 warp_ratio。根子是坐标系契约：hoveringPointers 是**面板坐标**，而估计器、几何、入口目标全在**逻辑显示坐标**里；不转换就只能丢弃，丢弃又让上层误以为「设备没有真值」。 |
+| 修法 | 新增 `panel_to_logical`：0° 原样、90° `(panel_y, panel_w-1-panel_x)`、180° 双轴镜像、270° `(panel_h-1-panel_y, panel_x)`，last 取 dim-1；`apply_pointer_truth` 先按 `facts.orientation` 校验朝向，再用自然面板尺寸转换并 clamp 到逻辑宽高。转屏时在 `apply_orientation_value_with` 里清空旧样本，避免下一个入口拿另一坐标系的坐标去 `sync_to`。发送侧不动：相对位移仍原样发（PITFALLS 38 已确认不需要按旋转取反）。 |
+| 如何验证 / 回归 | 真机 CGA-W00 横屏：捕获后发 +100,+100 计数，`hoveringPointers` 从 (1435.78,3013.85) 变到 (1167.82,3199)，截图光标红点在 (3195,970)，验证 orientation=1 公式为 `(panel_y, 2135-panel_x)`。单测：`panel_to_logical_handles_all_four_orientations`、`pointer_truth_is_transformed_from_panel_space_in_landscape`（面板 (1167.82,3199) → 逻辑 (3199,967.18)）、`orientation_change_drops_stale_pointer_truth`；cargo test 620 passed / 10 ignored，npm test 95 passed。真机 CGA-W00 横屏回归：PC 光标 y=755 压左侧边穿入，真值 logical (3199,1025.2)，目标 (3199,1021.5)，误差 3.7px（修复前 y 偏约 375px），入口不再走 230 条 home_pin 扫角。 |
+| 版本 | 2.6.5 |
+| 教训 | **能力标志（有 CursorStatesByDisplay）不等于数据可用（样本被坐标系检查丢掉）**。只要上游还按「有真值」分流，任何丢弃样本的分支都必须同时把能力判为 false，否则就会走进「以为有真值、实际一直空转」的最坏路径。另一个老教训再次出现：dumpsys 的坐标是面板坐标，估计器是逻辑坐标，两者之间的转换必须在一个地方显式完成；不能用「朝向不对就整段不要」来回避转换。 |
