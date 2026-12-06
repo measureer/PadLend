@@ -2,6 +2,26 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.6.6] — 2026-12-06
+
+### 修复
+
+- **手速一快，穿屏就卡顿/乱跳、指针从贴边那条边瞬移到平板底部**：入口在 Raw Input 线程同步跑 `dumpsys input`。`facts_at` 原来只在设备事实**变化**时由 `set_facts` 更新，而 `apply_orientation_value_with` 在朝向不变时直接 return —— 朝向稳定时时间戳停在连接那一刻，`fresh_entry_facts` 几乎每次都判缓存过期、同步补查一次（慢速手速下贴边预热已把结果送到，快速时没有）。这几十到几百毫秒卡在输入线程上，Windows 把手的位移排队，恢复后一次性补发，用户看到的就是卡顿 + 入口后的瞬时高速。修法：新增 `SessionCore::touch_facts`，朝向轮询、`refresh_orientation_blocking` 成功后都刷新时间戳；`enter_captured` 不再同步补查，只用会话缓存的事实（`session.facts()` + `apply_facts`），删掉同步 `prime_pointer` nudge。
+- **入口指针先甩到平板底部再 warp 回入口点**：拿不到指针真值时，入口走 230 条 `home_pin` 对角扫角把指针顶到 panel (0,0)；横屏 orientation=1 下 `panel_to_logical` 把 panel (0,0) 映射成逻辑 (0,2135)，也就是**平板底部** —— 指针先瞬移到底部，再 warp 回入口点。修法：删掉扫角。真值分支之外，模型已经对齐过就直接拿模型当起点（`cap.entry model-anchor`），没对齐才走沿边轴重同步（127 计数/条、约 2 倍轴长）。
+- **平板→PC 还没贴到边缘就交还（调大 `motion.exit_overflow_px` 只缓解）**：出口的 `at_edge`/`overflow` 全读估计器，而估计器用的是配置的 `px_per_count`（默认 1.0，这类平板实测约 2.4–2.9）—— 真实指针先撞到对侧被 PointerController 夹住、那段计数丢了，模型还在屏内累加；回程时模型先回到入口边。修法：新增**出口门控** `ExitGate`。模型到边且 overflow 达阈值后先暂停转发位移（按键/滚轮照常放行），队列排空并静置 `EXIT_GATE_SETTLE_S`(0.12s) 后读一份**覆盖了最后一条位移报文**的真值：真值在入口边 ±2px 内才交还；不在边上就把模型钉到真值、补发攒下的位移、继续接管；`EXIT_GATE_TIMEOUT_S`(0.45s) 等不到真值才按模型交还。没有真值通道的机型（HarmonyOS）直接走旧路径。
+- **快速移动时发送队列无上限增长（像素越落越后、手停后追赶）**：1000Hz 鼠标每秒 1000 个 Raw Input，`drain` 每帧最多 2 条普通移动（250Hz 下 500 条/s），队列原来只丢心跳。修法：`queue_mouse` 把同向、同类、同按键、无滚轮的连续位移合并进队尾一条（单条不超过 `HID_CLAMP`），总位移不丢。
+
+### 新增
+
+- 常数 `EXIT_GATE_TIMEOUT_S`(0.45)、`EXIT_GATE_SETTLE_S`(0.12)、`EXIT_GATE_EDGE_TOL_PX`(2.0)、`EXIT_GATE_RETRY_S`(0.08)。
+- Router 调试日志（`PADLEND_ROUTER_DEBUG=1`）新增 `cap.entry model-anchor` / `cap.entry resync` / `cap.exit gate start|truth|retry|timeout|cancel`。
+
+### 验证
+
+- `cargo test`（padlend-core）：624 passed、10 ignored。新增/改写：`entering_capture_uses_cached_facts_without_adb`、`entry_without_truth_resyncs_along_the_entry_edge`、`entry_never_sends_the_home_pin_sweep`、`queue_mouse_coalesces_and_drain_limits_movement`、`exit_gate_keeps_capture_when_truth_is_inside_the_tablet`、`exit_gate_times_out_without_truth`、`exit_gate_cancels_on_button_press`、`touch_facts_keeps_the_cached_facts_usable`。
+- npm test：95 passed / 16 files；cargo check（src-tauri）通过。
+- **真机回归待做**（本次未连接平板）：快速穿屏的落点、回程是否还提前交还、快速甩动是否还卡顿；看 `cap.entry` 与 `cap.exit gate` 日志。
+
 ## [2.6.5] — 2026-12-02
 
 ### 修复
