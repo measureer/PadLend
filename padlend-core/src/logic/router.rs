@@ -720,16 +720,6 @@ const THREAD_PANIC_LOG_INTERVAL: Duration = Duration::from_millis(1000);
 /// arm_px 时结果通常已经回来了。会话侧按 ORIENTATION_REFRESH_MIN_GAP_S 节流。
 const ORIENTATION_PREWARM_PX: i32 = 320;
 
-/// 入口前允许沿用的设备事实最大年龄（秒）。
-///
-/// 2.5.6：贴边预热只给 100–200ms 的提前量，用户转屏后 1–2s 内压线时结果还没回来。
-/// 进入 CAPTURED 前再按这个阈值判断一次：比它旧就同步补查（最多 0.4s），
-/// 够新就直接用缓存 —— 常见路径（刚查过）不付任何 adb 代价。
-const ORIENTATION_ENTRY_MAX_AGE_S: f64 = 1.5;
-
-/// 入口前同步补查的超时（秒）。拿不到就按旧事实继续，绝不长时间卡住输入线程。
-const ORIENTATION_ENTRY_SYNC_S: f64 = 0.4;
-
 /// 后台线程单轮体的 panic 护栅（P0-4）。
 ///
 /// 返回 `true` 表示本轮正常结束；`false` 表示捕获了 panic（已按
@@ -3193,18 +3183,16 @@ impl Router {
         // 2.6.3：第一次穿屏时 UHID 鼠标还没有移动过，Android 侧没有光标 sprite，
         // dumpsys 里也没有 hoveringPointers —— 入口只能靠 230 条归零扫屏。先发
         // 1 个计数把指针建出来，紧接着的补查就能读到真值，入口从真值直接 warp。
-        if reason != "manual"
-            && self.session.pointer_truth_capable()
-            && self.session.pointer_truth(C::POINTER_FACT_MAX_AGE_S).is_none()
-            && self.session.prime_pointer()
-        {
-            rdebug!("cap.entry prime");
-        }
-        if let Some(facts) = self
-            .session
-            .fresh_entry_facts(ORIENTATION_ENTRY_MAX_AGE_S, ORIENTATION_ENTRY_SYNC_S)
-        {
-            // 会话侧补查时故意不回调（这里持着 Inner 锁，回调会重入死锁），
+        // 2.6.6：入口不再在 Raw Input 线程上同步跑 adb。
+        //
+        // 2.5.6–2.6.5 在这里 fresh_entry_facts（有界 0.4s 的 dumpsys）。慢速手速
+        // 下贴边预热来得及把结果送回；快速手速下预热还没回来就压线，于是入口在
+        // 输入线程上阻塞几十到几百毫秒，Windows 把手的位移排队，恢复后一次性补发
+        // —— 用户看到的就是「快速穿屏卡顿 + 指针瞬移」。下面的朝向/真值都有异步
+        // 来源：朝向轮询 5s 一次、转屏回调、空闲期的 sync_pointer_truth；入口直接
+        // 用缓存，真值缺失时按模型/短重同步处理，不再为它停住输入线程。
+        if let Some(facts) = self.session.facts() {
+            // 会话侧异步补查故意不回调（这里持着 Inner 锁，回调会重入死锁），
             // 所以朝向事件由这边补发，与 on_session_facts 的处理保持一致。
             if self.apply_facts(inner, events, facts.clone()) {
                 events.push(RouterEvent::Orientation(facts));
@@ -3278,7 +3266,6 @@ impl Router {
             // 不再"大计数顶边"。原因是实测（HONOR CGA-W00）：127 计数/条的长串会被
             // Android 截断到 ~6 条，顶边根本不成立 —— 模型以为指针在边上、真实指针
             // 还在中间，warp 于是落到随机位置，用户看到"先出现在中间、再跳到最下面"。
-            let truth_capable = self.session.pointer_truth_capable();
             let home = if let Some((truth_x, truth_y)) =
                 self.session.pointer_truth(C::POINTER_FACT_MAX_AGE_S)
             {
@@ -3289,28 +3276,18 @@ impl Router {
                     inner.warp_ratio
                 );
                 Vec::new()
-            } else if truth_capable {
-                // 拿不到真值（刚连上、或者刚发过 burst）：小计数归零。7 计数/条的
-                // 串完整落地，顶到 (0,0) 之后起点按构造已知，模型可以直接对齐。
-                // 这比旧的"127 计数顶到最近的边"慢一点，但结果是确定的。
-                let home = Self::home_pin_reports(&estimator);
-                estimator.sync_to(0.0, 0.0);
-                // 2.6.3：不把 (0,0) 当成可学的 anchor —— 扫角那 230 条不在 warp
-                // 计数里，只有扫角"完整落地"时 (0,0) 才成立；报文丢了就会把比例学歪。
-                // 比例交给出口学（真值已静止），第一次入口靠落盘的比例兜底。
-                rdebug!(
-                    "cap.entry home pin={} target=({entry_x},{entry_y})",
-                    home.len()
-                );
-                home
+            } else if estimator.synced {
+                // 2.6.6：空闲期 sync_pointer_truth 已经把模型钉在真值上，直接用
+                // 它当起点。以前这里会发 230 条 (0,0) 归零扫角；横屏下 panel
+                // (0,0) 经 panel_to_logical 正好是平板底部，用户看到的就是入口
+                // 边上的指针「瞬间跳到平板底部」。
+                rdebug!("cap.entry model-anchor target=({entry_x},{entry_y})");
+                Vec::new()
             } else {
-                // 2.6.1：设备根本没有光标状态可读（HarmonyOS 连
-                // CursorStatesByDisplay 都不 dump）。归零扫屏是给"有真值、
-                // 只是暂时没有"的设备准备的：它靠一长串 7 计数报文把指针
-                // 对角拖到左上角，没有真值兜底时用户每次穿屏都看到指针先甩到
-                // 角落再回来（LIO-AN00 实测就是"乱跳"）。这类设备回到 2.5.x
-                // 的沿边轴重同步：127 计数/条、约 2 倍轴长，把模型认为的最近边
-                // 顶到，剩下的距离交给 warp，报文数少一个数量级。
+                // 没有可用真值、模型也还没对齐过（刚连上或刚 rebuild）：
+                // 用短程的沿边轴重同步把模型认为的最近边顶到，剩下的交给 warp。
+                // 这条路只有 127 计数/条、约 2 倍轴长，比 230 条对角扫角短一个
+                // 数量级，也不会把指针先甩到另一个角。
                 let along_target = if entry_edge.is_vertical() {
                     entry_y
                 } else {
@@ -6855,13 +6832,14 @@ mod tests {
         assert_eq!(estimator.xscale(), 2.0, "旋转不能覆盖校准比例");
     }
 
-    /// 2.6.0：拿不到指针真值时，入口先用**小计数**归零，再 warp 到入口点。
+    /// 2.6.6：拿不到指针真值、模型也还没对齐过时，入口用**沿边轴重同步**归位：
+    /// 整条 127 计数、约 2 倍轴长，而不是 230 条 7 计数对角扫屏。
     ///
-    /// 旧实现（2.5.1）用 127 计数/条把沿边轴顶到最近的边；实测 CGA-W00 会把
-    /// 这种长串截断到六条左右，"顶到边"的前提不成立 —— 模型以为在边上、真实
-    /// 指针还在中间，warp 落点随机（用户看到指针先出现在中间、再跳到最下面）。
+    /// 扫屏在横屏下把 panel (0,0) 经 panel_to_logical 映射到平板底部 —— 用户
+    /// 看到的就是入口边上的指针「瞬间跳到平板底部」。重同步只顶一条轴，报文数
+    /// 少一个数量级，也不会先把指针甩到另一个角。
     #[test]
-    fn entry_without_truth_pins_small_steps_to_the_corner() {
+    fn entry_without_truth_resyncs_along_the_entry_edge() {
         for (cursor_y, entry_y) in [(500, 1240), (1000, 1740)] {
             let rig = make_rig(test_config());
             rig.desktop.set_cursor(Some((1919, cursor_y)));
@@ -6876,23 +6854,25 @@ mod tests {
                 .map(|report| (report.1, report.2))
                 .filter(|(dx, dy)| *dx != 0 || *dy != 0)
                 .collect();
-            let step = C::CALIBRATION_PIN_STEP;
-            assert_eq!(
-                moves.first().copied(),
-                Some((-step, -step)),
-                "cursor_y={cursor_y} 入口应先小计数归零: {moves:?}"
+            let first = moves.first().copied().expect("入口 burst 应有位移");
+            assert!(
+                first.0 == 0 && first.1.abs() == C::HID_CLAMP,
+                "cursor_y={cursor_y} 入口应先走沿边轴满幅重同步: {first:?}"
             );
             assert!(
-                moves.iter().all(|(dx, dy)| dx.abs() <= step && dy.abs() <= step),
-                "cursor_y={cursor_y} 入口报文必须都是小计数: {moves:?}"
+                moves
+                    .iter()
+                    .all(|(dx, dy)| dx.abs() <= C::HID_CLAMP && dy.abs() <= C::HID_CLAMP),
+                "cursor_y={cursor_y} 入口报文不能超过 HID 上限: {moves:?}"
             );
+            let diagonal = moves.iter().filter(|(dx, dy)| *dx != 0 && *dy != 0).count();
+            assert_eq!(diagonal, 0, "沿边轴重同步不该同时走两条轴");
             let estimator = rig.router.estimator().expect("应有估计器");
             assert!(
                 (estimator.y - f64::from(entry_y)).abs() < 1e-9,
                 "cursor_y={cursor_y} 入口 y 应为 {entry_y}，实得 {}",
                 estimator.y
             );
-            assert!(estimator.synced(), "归零后模型应标记为已对齐");
         }
     }
 
@@ -6990,41 +6970,32 @@ mod tests {
     ///
     /// 实测 CGA-W00 会把 127 计数/条的长串截断到六条左右，顶边的前提不成立；
     /// 旧实现于是把模型送到"以为在边上、真实还在屏幕中间"的状态，warp 落点
-    /// 随机（用户看到指针先出现在中间、再跳到最下面）。这里用"真值在入口上方"
-    /// 与"没有真值（先向上归零）"两种情况区分：前者第一段沿边位移朝下（走向
-    /// 入口 1740），后者先朝上。
+    /// 随机（用户看到指针先出现在中间、再跳到最下面）。真值在入口上方时第一段
+    /// 沿边位移朝下（走向入口 1740），且模型以真值为起点、不再扫角。
     #[test]
     fn entry_uses_pointer_truth_instead_of_home_pin() {
-        for (truth, expect_first_positive) in [(Some((500.0, 200.0)), true), (None, false)] {
-            let rig = make_rig(test_config());
-            if let Some((x, y)) = truth {
-                rig.session.set_pointer_truth(Some((x, y)));
-            }
-            rig.desktop.set_cursor(Some((1919, 1000)));
-            rig.raw(5, 0);
-            assert_eq!(rig.router.state(), State::Arming, "应先进入 ARMING");
-            rig.raw(200, 0);
-            assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
-            rig.settle();
-            let reports = rig.reports();
-            let first_dy = reports
-                .iter()
-                .map(|report| report.2)
-                .find(|dy| *dy != 0)
-                .expect("入口 burst 应有沿边位移");
-            assert_eq!(
-                first_dy > 0,
-                expect_first_positive,
-                "truth={truth:?} 的第一段沿边位移方向不对: {first_dy}"
-            );
-            let estimator = rig.router.estimator().expect("应有估计器");
-            assert!(
-                (estimator.y - 1740.0).abs() < 1e-9,
-                "truth={truth:?} 入口 y 应为 1740，实得 {}",
-                estimator.y
-            );
-            assert!(estimator.synced(), "入口之后模型应标记为已对齐");
-        }
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((500.0, 200.0)));
+        rig.desktop.set_cursor(Some((1919, 1000)));
+        rig.raw(5, 0);
+        assert_eq!(rig.router.state(), State::Arming, "应先进入 ARMING");
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        let reports = rig.reports();
+        let first_dy = reports
+            .iter()
+            .map(|report| report.2)
+            .find(|dy| *dy != 0)
+            .expect("入口 burst 应有沿边位移");
+        assert!(first_dy > 0, "真值在入口上方，第一段应向下走: {first_dy}");
+        let estimator = rig.router.estimator().expect("应有估计器");
+        assert!(
+            (estimator.y - 1740.0).abs() < 1e-9,
+            "入口 y 应为 1740，实得 {}",
+            estimator.y
+        );
+        assert!(estimator.synced(), "从真值出发后模型应标记为已对齐");
     }
 
     /// 没有真值通道的设备（HarmonyOS）不能走"归零扫屏"：那串 7 计数报文会把
@@ -7282,9 +7253,13 @@ mod tests {
         );
     }
 
-    /// 2.6.3：nudge 建立指针之后，入口直接从真值 warp，不再 230 条归零扫角。
+    /// 2.6.6：入口不再发 230 条 7 计数对角扫屏，也不再等会话的 prime nudge。
+    ///
+    /// 扫屏在横屏下会把指针先甩到平板底部（panel (0,0) 的映射），而且要在入口同步
+    /// 路径上多发两百多条报文。现在只有"真值可用 → 直接 warp"和"无真值 →
+    /// 沿边轴重同步"两条路。
     #[test]
-    fn prime_pointer_skips_home_pin_sweep() {
+    fn entry_never_sends_the_home_pin_sweep() {
         let rig = make_rig(test_config());
         rig.session.set_prime((500.0, 1450.0));
         rig.desktop.set_cursor(Some((1919, 500)));
@@ -7294,10 +7269,17 @@ mod tests {
         assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
         rig.settle();
         let reports = rig.reports();
-        // 归零扫角是 230 条 7 计数报文；从真值 warp 只有几十条。
+        let corner = reports
+            .iter()
+            .filter(|report| {
+                report.1.abs() == C::CALIBRATION_PIN_STEP
+                    && report.2.abs() == C::CALIBRATION_PIN_STEP
+            })
+            .count();
+        assert_eq!(corner, 0, "不该再有对角小计数扫屏，实得 {corner} 条");
         assert!(
-            reports.len() < 100,
-            "prime 之后不该再发 230 条扫角，实得 {} 条报文",
+            reports.len() < 200,
+            "入口 burst 应只有重同步 + warp，实得 {} 条报文",
             reports.len()
         );
     }
@@ -7763,12 +7745,15 @@ mod tests {
         assert_eq!(calls(), 0, "无关移动不该叫醒朝向线程");
     }
 
-    /// 2.5.6：进入 CAPTURED 之前按新鲜度补一次事实，新宽高要立刻用于入口几何。
+    /// 2.6.6：进入 CAPTURED 不再同步跑 dumpsys —— 设备事实直接用会话缓存。
     ///
-    /// 贴边预热只给 100–200ms 提前量；转屏后 1–2s 内压线时结果还没回来，入口
-    /// 仍会按旧宽高算。这里模拟“会话能同步给出转屏后的 2560x1600”。
+    /// 旧实现在这里 fresh_entry_facts（最多 0.4s 的阻塞补查）。慢速手速下贴边预热
+    /// 来得及把结果送回；快速手速下预热还没回来就压线，入口于是卡在 Raw Input
+    /// 线程上几十到几百毫秒，Windows 把手的位移排队、恢复后一次性补发 —— 用户
+    /// 看到的「快速穿屏卡顿 + 指针瞬移」。转屏仍由异步来源更新：朝向轮询、转屏
+    /// 回调、以及贴边预热。
     #[test]
-    fn entering_capture_refreshes_stale_facts_before_the_burst() {
+    fn entering_capture_uses_cached_facts_without_adb() {
         let rig = make_rig(test_config());
         *lock_mutex(&rig.session.fresh_facts_result) = Some(DeviceFacts::new(
             "FAKE0001", "FAKE", 2560, 1600, 1, 1.312, 0,
@@ -7777,14 +7762,14 @@ mod tests {
         rig.settle();
         assert_eq!(
             rig.session.fresh_facts_calls.load(Ordering::SeqCst),
-            1,
-            "进 CAPTURED 前要补查一次事实"
+            0,
+            "入口不能再同步跑 dumpsys"
         );
         let estimator = rig.router.estimator().expect("应当有估计器");
         assert_eq!(
             (estimator.width(), estimator.height()),
-            (2560, 1600),
-            "补查到的新宽高要立刻生效"
+            (1600, 2560),
+            "入口使用会话缓存的宽高，不再等阻塞补查的新事实"
         );
     }
 

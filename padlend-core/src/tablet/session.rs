@@ -1557,6 +1557,24 @@ impl SessionCore {
         self.facts.lock().ok().and_then(|guard| guard.clone())
     }
 
+    /// 2.6.6：记下"最近一次成功查询到设备事实的时刻"。
+    ///
+    /// `facts_at` 原来只在事实**变化**时由 `set_facts` 更新，而
+    /// `apply_orientation_value_with` 在朝向不变时直接 return —— 朝向稳定时时间戳
+    /// 永久停在连接那一刻，`facts_age_s()` 一直"过期"。入口的 `fresh_entry_facts`
+    /// 因此几乎每次都判定缓存不能用、同步跑一次 `dumpsys input`；快速穿屏时这
+    /// 几十到几百毫秒直接卡在 Raw Input 线程上（Windows 把手的位移排队，恢复后
+    /// 一次性补发 —— 用户看到的卡顿/瞬移）。朝向轮询/补查成功后戳一下，缓存就
+    /// 能如实反映"刚查过、内容没变"。
+    fn touch_facts(&self) {
+        if self.facts.lock().map(|guard| guard.is_none()).unwrap_or(true) {
+            return;
+        }
+        if let Ok(mut guard) = self.facts_at.lock() {
+            *guard = Some(Instant::now());
+        }
+    }
+
     fn set_last_error(&self, detail: &str) {
         if let Ok(mut guard) = self.last_error.lock() {
             *guard = detail.to_string();
@@ -1775,6 +1793,8 @@ impl SessionCore {
             if text.contains("orientation=") {
                 self.apply_orientation_quiet(&text);
             }
+            // 2.6.6：这次 dump 成功 = 事实就是刚查到的，刷新时间戳。
+            self.touch_facts();
             // 2.6.0：同一次 dump 顺带刷新指针真值（入口对齐估计器用）。
             self.apply_pointer_truth(&text);
         }
@@ -3446,6 +3466,8 @@ impl SessionCore {
             match device.shell(&["dumpsys", "input"], ORIENTATION_QUERY_TIMEOUT_S) {
                 Ok(text) if text.contains("orientation=") => {
                     self.apply_orientation(&text);
+                    // 2.6.6：内容没变也要刷新"最近一次查到"的时刻，否则入口缓存永远过期。
+                    self.touch_facts();
                     // 2.6.0：朝向轮询每轮都会跑整份 dumpsys input，指针真值顺带记下。
                     self.apply_pointer_truth(&text);
                     interval = orientation_interval(self.capturing.load(Ordering::SeqCst));
@@ -4544,6 +4566,33 @@ mod tests {
         core.pointer_truth_capable.store(false, Ordering::SeqCst);
         assert_eq!(core.fresh_exit_truth(1.0), None);
         assert_eq!(dumps(), 2, "无真值通道时不该跑 adb");
+    }
+
+    /// 2.6.6：朝向没变也要把"最近一次成功查询"的时刻往后推。
+    ///
+    /// `facts_at` 原来只在事实**变化**时由 `set_facts` 更新，而
+    /// `apply_orientation_value_with` 在朝向不变时直接 return —— 朝向稳定时时间戳
+    /// 停在连接那一刻，入口的 `fresh_entry_facts` 每次都判缓存过期、同步跑一遍
+    /// dumpsys。朝向轮询/补查成功后戳一下，缓存就能如实反映"刚查过、内容没变"。
+    #[test]
+    fn touch_facts_keeps_the_cached_facts_usable() {
+        let harness = harness();
+        let core = harness.session.core.as_ref();
+        core.set_facts(Some(DeviceFacts::new("S1", "Pad 7", 1600, 2560, 0, 2.0, 0)));
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            core.facts_age_s().expect("应有时间戳") >= 0.05,
+            "构造前提：时间戳已经变旧"
+        );
+        core.touch_facts();
+        assert!(
+            core.facts_age_s().expect("应有时间戳") < 0.05,
+            "查询成功后时间戳必须刷新"
+        );
+        // 没有事实时不该凭空造时间戳。
+        core.set_facts(None);
+        core.touch_facts();
+        assert!(core.facts_age_s().is_none(), "没有事实就没有时间戳");
     }
 
     /// 2.5.6：入口前的同步补查不能回调 —— 它跑在 Router 持有 Inner 锁的路径上，
