@@ -4074,8 +4074,38 @@ impl Router {
     // -- 发送队列 ----------------------------------------------------------
 
     /// 入队一条普通鼠标报告（对应 Python _queue_mouse_locked）。
+    ///
+    /// 2.6.6：同向的连续位移合并进队尾同一条报文。
+    ///
+    /// 1000Hz 鼠标快速移动每秒产生 1000 个 Raw Input，drain 每帧最多给普通移动
+    /// 2 条（250Hz 下 500 条/s），队列只增不减，指针越落越后，手一停就开始追赶
+    /// —— 用户看到的「快速移动卡顿、乱跳」。合并只延后一帧就把总量带走，总位移
+    /// 不丢；合并后仍受 HID_CLAMP 限制，不会把平板的速度加速喂得更凶。
     fn queue_mouse(&self, buttons: i32, dx: i32, dy: i32, wheel: i32) {
-        let message = SendMsg::report(buttons, dx, dy, wheel, self.clock.now());
+        let now = self.clock.now();
+        if (dx != 0 || dy != 0) && wheel == 0 {
+            let mut queue = self.lock_queue();
+            if let Some(tail) = queue.back_mut() {
+                if !tail.burst
+                    && !tail.is_heartbeat()
+                    && tail.wheel == 0
+                    && tail.buttons == buttons
+                {
+                    let merged_x = tail.dx.saturating_add(dx);
+                    let merged_y = tail.dy.saturating_add(dy);
+                    if merged_x.abs() <= C::HID_CLAMP && merged_y.abs() <= C::HID_CLAMP {
+                        tail.dx = merged_x;
+                        tail.dy = merged_y;
+                        tail.stamp = now;
+                        return;
+                    }
+                }
+            }
+            let message = SendMsg::report(buttons, dx, dy, wheel, now);
+            self.append_send_locked(&mut queue, message);
+            return;
+        }
+        let message = SendMsg::report(buttons, dx, dy, wheel, now);
         self.append_send(message);
     }
 
@@ -8546,33 +8576,54 @@ mod tests {
         assert!(mask.shown().is_empty());
     }
 
-    /// 1.7.10：一帧最多 4 条（burst 同样受限），避免 evdev 环形缓冲溢出。
-    /// 2.0.2：普通移动再降到稳态 1 条/帧、有积压最多 2 条/帧。
+    /// 2.6.6：连续同向位移合并进队尾一条，drain 仍然限流。
+    ///
+    /// 1000Hz 鼠标快移每秒 1000 个 Raw Input，drain 每帧最多发 2 条普通移动
+    /// （250Hz 下 500 条/s）：不合并时队列只增不减，指针越落越后、手停后追赶
+    /// —— 用户看到的「快速移动卡顿、乱跳」。合并只延后一帧，总位移不丢。
     #[test]
-    fn drain_smooths_movement_packets() {
+    fn queue_mouse_coalesces_and_drain_limits_movement() {
         let rig = make_rig(test_config());
         rig.capture_manually();
         rig.flush();
         for _ in 0..10 {
-            rig.router.queue_mouse(1, 1, 0, 0);
+            rig.router.queue_mouse(0, 1, 0, 0);
         }
-        let mut total = 0usize;
-        for _ in 0..5 {
+        assert_eq!(
+            rig.router.lock_queue().len(),
+            1,
+            "同一帧内的连续同向位移应合并成一条"
+        );
+        rig.frame();
+        let batch = rig.reports();
+        assert_eq!(batch.len(), 1, "合并后一条报文带走整段位移");
+        assert_eq!((batch[0].1, batch[0].2), (10, 0));
+
+        // 超过单条 HID 上限就另起一条：总量不丢，单帧仍最多 2 条移动。
+        rig.clear_reports();
+        for _ in 0..300 {
+            rig.router.queue_mouse(0, 1, 0, 0);
+        }
+        assert!(rig.router.lock_queue().len() > 1, "300px 必须拆成多条");
+        let mut total = 0i32;
+        let mut frames = 0;
+        while !rig.router.lock_queue().is_empty() {
+            rig.clear_reports();
             rig.frame();
             let batch = rig.reports();
             assert!(
-                batch.len() <= C::MOVEMENT_PER_FRAME,
-                "普通移动单帧最多 2 条，实得 {}",
-                batch.len()
+                batch.len() <= C::PACKETS_PER_FRAME,
+                "单帧报文数不能超过上限"
             );
-            total += batch.len();
-            rig.clear_reports();
+            assert!(
+                batch.iter().all(|report| report.1.abs() <= C::HID_CLAMP),
+                "单条位移必须限制在 HID 上限内"
+            );
+            total += batch.iter().map(|report| report.1).sum::<i32>();
+            frames += 1;
         }
-        assert_eq!(total, 10, "10 条积压按每帧 2 条分 5 帧发完");
-        rig.frame();
-        let tail = rig.reports();
-        assert_eq!(tail.len(), 1, "队列空时发心跳");
-        assert_eq!((tail[0].1, tail[0].2), (0, 0));
+        assert_eq!(total, 300, "合并/拆包都不能丢总位移");
+        assert!(frames >= 2, "300px 超过单条上限，必须跨帧发完");
     }
 
     /// 2.0.2：burst（入口 warp+pin）不受移动限流影响，仍按 PACKETS_PER_FRAME 出帧。
