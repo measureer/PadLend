@@ -1252,6 +1252,30 @@ struct EntryWarp {
     along_vertical: bool,
 }
 
+/// 2.6.6：一次出口门控。
+///
+/// 模型判定到边后不立刻交还：先停发移动，等会话补一份真值。真值仍在屏幕内
+/// 说明模型跑快了（真实指针被夹边丢了计数），把模型钉到真值继续接管；真值
+/// 确实在入口边上才交还。门控期间用户的位移先累计起来，判定失败后一次性补发
+/// （按 HID 上限拆包），不丢总位移。
+#[derive(Debug, Clone, Copy)]
+struct ExitGate {
+    /// 发起时刻（clock）。
+    started_at: f64,
+    /// 超过这个时刻还没有真值就退回模型判定。
+    deadline: f64,
+    /// 发送队列第一次排空的时刻（之后才开始等静置）。
+    quiet_since: Option<f64>,
+    /// 上次请求补查的时刻。
+    last_request_at: f64,
+    /// 已经请求过几次补查。
+    requests: u8,
+    /// 门控期间累计的用户位移（原始 PC 像素）。
+    held: (i64, i64),
+    /// 累计位移发生时的按键位图（补发时用）。
+    held_buttons: i32,
+}
+
 /// 全部可变状态（对应 Python Router 的实例字段，除发送队列/线程/回调）。
 struct Inner {
     /// start 是否调用过。
@@ -1315,6 +1339,11 @@ struct Inner {
     /// 实测比例下开环落点已经够准，用户一动就直接取消纠偏：不再等 0.3s
     /// 宽限，否则用户在宽限期内移动时纠偏会把指针拉回入口点（"回拽"）。
     entry_fix_trusted: bool,
+    /// 2.6.6：出口门控（模型到边后等真值再决定是否交还）。
+    exit_gate: Option<ExitGate>,
+    /// 2.6.6：本次连接是否成功读到过指针真值。第一次穿屏、还没采到样本时
+    /// 门控没有意义（等也等不到），直接走模型判定。
+    truth_seen: bool,
     /// 2.6.0：入口 burst 的实测放大倍率（1.0 = 与模型一致）。
     ///
     /// 平板把"挤在一帧里的连续报文"当成一次高速甩动，实际位移是模型的 1.5–2 倍
@@ -1414,6 +1443,8 @@ impl Inner {
             entry_user_model: (0.0, 0.0),
             entry_fix_synced: false,
             entry_fix_trusted: false,
+            exit_gate: None,
+            truth_seen: false,
             burst_factor: 1.0,
             warp_ratio: None,
             last_connect_failure: None,
@@ -1755,6 +1786,12 @@ impl Router {
     #[cfg(test)]
     fn warp_ratio_for_test(&self) -> Option<f64> {
         self.lock_inner().warp_ratio
+    }
+
+    /// 2.6.6：出口门控是否还开着（测试用）。
+    #[cfg(test)]
+    fn exit_gate_for_test(&self) -> bool {
+        self.lock_inner().exit_gate.is_some()
     }
 
     /// 当前设备事实；未连接时为 None。
@@ -2229,7 +2266,7 @@ impl Router {
                 return;
             }
             if inner.state == State::Captured {
-                self.begin_return(&mut inner, &mut events, "panic", false);
+                self.begin_return(&mut inner, &mut events, "panic", false, None);
             }
             if inner.state != State::Idle {
                 self.change_state(&mut inner, &mut events, State::Idle, "panic");
@@ -2298,7 +2335,7 @@ impl Router {
             State::Returning => return Ok(()),
             State::Captured => {
                 inner.manual = false;
-                self.begin_return(inner, events, "manual", true);
+                self.begin_return(inner, events, "manual", true, None);
                 return Ok(());
             }
             State::Fault => {
@@ -3104,7 +3141,7 @@ impl Router {
     fn abort_capture(&self, inner: &mut Inner, events: &mut Vec<RouterEvent>, reason: &str) {
         match inner.state {
             State::Captured => {
-                self.begin_return(inner, events, reason, false);
+                self.begin_return(inner, events, reason, false, None);
             }
             State::Idle => {}
             _ => {
@@ -3271,6 +3308,7 @@ impl Router {
             {
                 estimator.sync_to(truth_x, truth_y);
                 entry_truth = Some((truth_x, truth_y));
+                inner.truth_seen = true;
                 rdebug!(
                     "cap.entry truth=({truth_x:.1},{truth_y:.1}) target=({entry_x},{entry_y}) warp_gain={warp_gain:.2} ratio={:?}",
                     inner.warp_ratio
@@ -3590,6 +3628,11 @@ impl Router {
         events: &mut Vec<RouterEvent>,
         ev: &RawDelta,
     ) -> Result<(), RouterError> {
+        // 2.6.6：出口门控期间先不转发位移（门控要等一份不被自己报文作废的真值），
+        // 按键/滚轮照常放行。
+        if inner.exit_gate.is_some() {
+            return self.handle_captured_gated(inner, ev);
+        }
         let mut estimator = match inner.estimator {
             Some(estimator) => estimator,
             None => {
@@ -3673,7 +3716,7 @@ impl Router {
         let threshold = self.cfg().motion.exit_overflow_px.max(1) as f64;
         if inner.overflow >= threshold {
             rdebug!("cap.exit overflow={:.0}", inner.overflow);
-            self.begin_return(inner, events, "exit", true);
+            self.start_exit_gate(inner, events);
         }
         Ok(())
     }
@@ -3695,17 +3738,19 @@ impl Router {
         events: &mut Vec<RouterEvent>,
         reason: &str,
         debounce: bool,
+        exit_truth: Option<(f64, f64)>,
     ) {
         if inner.state != State::Captured {
             return;
         }
+        inner.exit_gate = None;
         // 交还即结束指针校准的计数窗口（结果保留，前端读得到）。
         inner.calib_active = false;
-        // 2.6.2：出口的 along 用模型算，但接管期间模型读不到真值 —— 推出边的
-        // 那一帧刚发过位移报文，缓存真值必然被自己作废。所以这一下同步补查一次
-        // （有界 `EXIT_TRUTH_SYNC_S`），先把模型钉到真实指针，再算落点；设备不
-        // 提供真值通道或补查失败就保持原模型。
-        let exit_truth = self.session.fresh_exit_truth(C::EXIT_TRUTH_SYNC_S);
+        // 2.6.6：交还前不再同步跑 dumpsys。正常出口由 sender 线程上的门控
+        // 先取到真值再调这里；手动/看护/故障路径用缓存（非阻塞）。缓存没有
+        // 或已被自己的位移作废就保持原模型，行为不比 2.6.5 差。
+        let exit_truth =
+            exit_truth.or_else(|| self.session.pointer_truth(C::POINTER_FACT_MAX_AGE_S));
         if let Some((truth_x, truth_y)) = exit_truth {
             if let Some(estimator) = inner.estimator {
                 // 2.6.3：先趁模型还没被真值覆盖，学这次入口 warp 的比例。
@@ -3786,6 +3831,244 @@ impl Router {
             debounce_ms,
             inner.buttons
         );
+    }
+
+    /// 2.6.6：出口门控期间的鼠标事件。
+    ///
+    /// 不转发位移：门控要等的那份真值一旦被自己的位移报文作废就永远等不到
+    /// （session 的 note_pointer_moved 只看 dx/dy 非零的报文）。位移先按原始
+    /// 像素累计（有上限，见 replay_gate_movement），按键/滚轮照常放行 —— 用户
+    /// 按下按键说明他要在平板上操作，立即取消门控、把攒下的位移补发出去。
+    fn handle_captured_gated(
+        &self,
+        inner: &mut Inner,
+        ev: &RawDelta,
+    ) -> Result<(), RouterError> {
+        let wheel = inner.take_wheel(ev.wheel);
+        if inner.buttons != 0 {
+            if let Some(gate) = inner.exit_gate.take() {
+                let held = (
+                    gate.held.0.saturating_add(i64::from(ev.dx)),
+                    gate.held.1.saturating_add(i64::from(ev.dy)),
+                );
+                inner.overflow = 0.0;
+                rdebug!(
+                    "cap.exit gate cancel buttons=0x{:02x} held=({},{})",
+                    inner.buttons,
+                    held.0,
+                    held.1
+                );
+                self.replay_gate_movement(inner, held, 0);
+            }
+            let buttons = inner.effective_buttons();
+            self.queue_mouse(buttons, 0, 0, wheel);
+            return Ok(());
+        }
+        if let Some(gate) = inner.exit_gate.as_mut() {
+            gate.held.0 = gate.held.0.saturating_add(i64::from(ev.dx));
+            gate.held.1 = gate.held.1.saturating_add(i64::from(ev.dy));
+            gate.held_buttons = inner.buttons;
+        }
+        if wheel != 0 {
+            // 滚轮不推进指针、也不作废真值样本，照常转发。
+            let buttons = inner.effective_buttons();
+            self.queue_mouse(buttons, 0, 0, wheel);
+        }
+        Ok(())
+    }
+
+    /// 2.6.6：把门控期间攒下的位移补发出去（按 HID 上限拆包，经同一估计器记账）。
+    ///
+    /// 门控期间模型没动，这里仍要从**当前**模型位置出发把位移补走，否则用户手
+    /// 已经移动了、模型还停在原处，下一次判定会整段偏掉。总位移不丢，只是分成
+    /// 多条 ≤ HID_CLAMP 的报文发出。
+    fn replay_gate_movement(&self, inner: &mut Inner, held: (i64, i64), buttons: i32) {
+        if held.0 == 0 && held.1 == 0 {
+            return;
+        }
+        let Some(mut estimator) = inner.estimator else {
+            return;
+        };
+        let gain = self.cfg().motion.gain;
+        let clamp = self.cfg().motion.hid_clamp.clamp(1, i64::from(C::HID_CLAMP)) as i32;
+        let limit = i64::from(clamp);
+        let before = estimator.position();
+        let mut rest_x = held.0;
+        let mut rest_y = held.1;
+        let mut counts = (0i64, 0i64);
+        while rest_x != 0 || rest_y != 0 {
+            let cx = rest_x.clamp(-limit, limit) as i32;
+            let cy = rest_y.clamp(-limit, limit) as i32;
+            let (sx, sy) = estimator.feed(f64::from(cx), f64::from(cy), gain, clamp);
+            if sx != 0 || sy != 0 {
+                self.queue_mouse(buttons, sx, sy, 0);
+            }
+            counts.0 += i64::from(cx.abs());
+            counts.1 += i64::from(cy.abs());
+            rest_x -= i64::from(cx);
+            rest_y -= i64::from(cy);
+        }
+        let after = estimator.position();
+        inner.entry_user_model.0 += after.0 - before.0;
+        inner.entry_user_model.1 += after.1 - before.1;
+        inner.entry_user_counts.0 += counts.0;
+        inner.entry_user_counts.1 += counts.1;
+        inner.estimator = Some(estimator);
+    }
+
+    /// 2.6.6：模型判定到边 —— 先别交还，等一份真值再决定。
+    ///
+    /// 出口的 at_edge/overflow 全读估计器，而估计器用的是配置的 px/计数。用户
+    /// 这台配置 1.0、平板真实约 2.7：真实指针先撞到远边被 PointerController 夹住、
+    /// 丢掉的那段计数模型还在累加，回程时模型先回到入口边 —— 用户看到的「还没
+    /// 贴到边就回电脑」。门控把「到边」从**模型断言**改成**真值确认**：真值确实
+    /// 在入口边上才交还，否则把模型钉到真值继续接管。
+    fn start_exit_gate(&self, inner: &mut Inner, events: &mut Vec<RouterEvent>) {
+        if inner.exit_gate.is_some() {
+            return;
+        }
+        // 还没采到过真值、或设备不提供真值通道：等也等不到，保持 2.6.5 的行为。
+        if !inner.truth_seen || !self.session.pointer_truth_capable() {
+            self.begin_return(inner, events, "exit", true, None);
+            return;
+        }
+        let now = self.clock.now();
+        inner.entry_fix = None;
+        inner.exit_gate = Some(ExitGate {
+            started_at: now,
+            deadline: now + C::EXIT_GATE_TIMEOUT_S,
+            quiet_since: None,
+            last_request_at: now - C::EXIT_GATE_RETRY_S,
+            requests: 0,
+            held: (0, 0),
+            held_buttons: 0,
+        });
+        inner.overflow = 0.0;
+        rdebug!("cap.exit gate start");
+    }
+
+    /// 2.6.6：真值是否真的贴在入口边上。
+    fn truth_at_edge(edge: Edge, truth: (f64, f64), width: i32, height: i32, tolerance: f64) -> bool {
+        match edge {
+            Edge::Left => truth.0 <= tolerance,
+            Edge::Right => truth.0 >= f64::from(width) - 1.0 - tolerance,
+            Edge::Top => truth.1 <= tolerance,
+            Edge::Bottom => truth.1 >= f64::from(height) - 1.0 - tolerance,
+        }
+    }
+
+    /// 2.6.6：出口门控收口（sender 线程每帧一次）。
+    ///
+    /// 只读会话缓存、绝不跑 adb；队列排空且静置 EXIT_GATE_SETTLE_S 后才读真值，
+    /// 保证样本覆盖门控前最后一条位移报文。等不到真值就按模型交还（deadline
+    /// 0.45s），不会让用户卡在「已经推过边了但没反应」。
+    fn maybe_finish_exit_gate(&self) {
+        if self.lock_inner().exit_gate.is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        let queue_empty = self.lock_queue().is_empty();
+        let mut events: Vec<RouterEvent> = Vec::new();
+        {
+            let mut inner = self.lock_inner();
+            if inner.state != State::Captured {
+                inner.exit_gate = None;
+                return;
+            }
+            let Some(mut gate) = inner.exit_gate.take() else {
+                return;
+            };
+            if queue_empty {
+                if gate.quiet_since.is_none() {
+                    gate.quiet_since = Some(now);
+                }
+            } else {
+                gate.quiet_since = None;
+            }
+            let settled = gate
+                .quiet_since
+                .map(|since| now - since >= C::EXIT_GATE_SETTLE_S)
+                .unwrap_or(false);
+            if settled {
+                if let Some(truth) = self.session.pointer_truth(C::POINTER_FACT_MAX_AGE_S) {
+                    if let Some(estimator) = inner.estimator {
+                        let edge = inner
+                            .entry_edge
+                            .or_else(|| inner.arm_segment.map(|segment| segment.edge.opposite()));
+                        let at_edge = edge
+                            .map(|edge| {
+                                Self::truth_at_edge(
+                                    edge,
+                                    truth,
+                                    estimator.width(),
+                                    estimator.height(),
+                                    C::EXIT_GATE_EDGE_TOL_PX,
+                                )
+                            })
+                            .unwrap_or(false);
+                        if at_edge {
+                            rdebug!(
+                                "cap.exit gate truth=({:.1},{:.1}) age={:.2}s held=({},{})",
+                                truth.0,
+                                truth.1,
+                                now - gate.started_at,
+                                gate.held.0,
+                                gate.held.1
+                            );
+                            self.begin_return(
+                                &mut inner,
+                                &mut events,
+                                "exit",
+                                true,
+                                Some(truth),
+                            );
+                            drop(inner);
+                            self.dispatch(events);
+                            return;
+                        }
+                        // 真值在屏内：模型跑快了。钉到真值，把攒下的位移补发，继续接管。
+                        let mut estimator = estimator;
+                        estimator.sync_to(truth.0, truth.1);
+                        inner.estimator = Some(estimator);
+                        inner.overflow = 0.0;
+                        rdebug!(
+                            "cap.exit gate retry truth=({:.1},{:.1}) held=({},{})",
+                            truth.0,
+                            truth.1,
+                            gate.held.0,
+                            gate.held.1
+                        );
+                        let held = gate.held;
+                        self.replay_gate_movement(&mut inner, held, 0);
+                        drop(inner);
+                        return;
+                    }
+                }
+            }
+            if now >= gate.deadline {
+                rdebug!(
+                    "cap.exit gate timeout age={:.2}s held=({},{})",
+                    now - gate.started_at,
+                    gate.held.0,
+                    gate.held.1
+                );
+                let held = gate.held;
+                self.replay_gate_movement(&mut inner, held, 0);
+                self.begin_return(&mut inner, &mut events, "exit", true, None);
+                drop(inner);
+                self.dispatch(events);
+                return;
+            }
+            if now - gate.last_request_at >= C::EXIT_GATE_RETRY_S && gate.requests < 8 {
+                gate.last_request_at = now;
+                gate.requests += 1;
+                inner.exit_gate = Some(gate);
+                drop(inner);
+                let _ = self.session.request_pointer_refresh();
+                return;
+            }
+            inner.exit_gate = Some(gate);
+        }
     }
 
     // -- 发送队列 ----------------------------------------------------------
@@ -3898,6 +4181,7 @@ impl Router {
         let (old_x, old_y) = (estimator.x, estimator.y);
         estimator.sync_to(truth_x, truth_y);
         inner.estimator = Some(estimator);
+        inner.truth_seen = true;
         if !was_synced || (old_x - truth_x).abs() > 8.0 || (old_y - truth_y).abs() > 8.0 {
             rdebug!(
                 "cap.truth synced=({truth_x:.1},{truth_y:.1}) model=({old_x:.1},{old_y:.1}) first={}",
@@ -4320,6 +4604,8 @@ impl Router {
             }
             // 2.6.3：模型被真值钉过，出口误差不再是纯 warp 误差。
             inner.entry_fix_synced = true;
+            // 2.6.6：采到过真值，出口门控才有意义。
+            inner.truth_seen = true;
         }
         // 2.6.2：学入口 warp 的真实 px/计数（只学没被用户移动污染的那一次）。
         self.learn_warp_ratio(&fix, (truth_x, truth_y));
@@ -4435,6 +4721,8 @@ impl Router {
         self.metrics.set_backlog(depth as i64);
         // 2.6.0：入口落点闭环纠偏（只在 burst 排空后推进，最多几轮）。
         self.maybe_fix_entry();
+        // 2.6.6：出口门控收口（等真值确认确实贴边了才交还）。
+        self.maybe_finish_exit_gate();
     }
 
     /// 发心跳（必须带当前按键位图，PITFALLS 2.2）。
@@ -4890,7 +5178,7 @@ impl Router {
             signature.len()
         );
         if inner.state == State::Captured {
-            self.begin_return(inner, events, "display", true);
+            self.begin_return(inner, events, "display", true, None);
         }
         self.validate_placement(inner);
     }
@@ -5731,6 +6019,12 @@ mod tests {
         /// 2.6.3：prime_pointer 是否生效，以及建指针时报告的坐标。
         prime_enabled: AtomicBool,
         prime_truth: Mutex<(f64, f64)>,
+        /// 2.6.6：真值样本的时间栅栏，模拟 session.rs 的 note_pointer_moved 语义：
+        /// 采样之后只要再发过带位移的报文，这份样本就不再等于真实指针。
+        move_fence: Mutex<u64>,
+        truth_fence: Mutex<u64>,
+        /// 2.6.6：下一次 request_pointer_refresh 会"查到"的新样本。
+        refresh_truth: Mutex<Option<(f64, f64)>>,
     }
 
     impl FakeSession {
@@ -5777,9 +6071,19 @@ mod tests {
             *lock_mutex(&self.facts) = facts;
         }
 
-        /// 设置指针真值（None = 不知道）。
+        /// 设置指针真值（None = 不知道）。Some 相当于"刚跑完一次 dumpsys"。
         fn set_pointer_truth(&self, truth: Option<(f64, f64)>) {
+            if truth.is_some() {
+                let fence = *lock_mutex(&self.move_fence);
+                *lock_mutex(&self.truth_fence) = fence;
+            }
             *lock_mutex(&self.pointer_truth) = truth;
+        }
+
+        /// 2.6.6：模拟"下一次补查会拿到这份真值"（相当于朝向线程在门控期间
+        /// 跑完一次 dumpsys；真实会话就是 request_pointer_refresh 之后的行为）。
+        fn deliver_truth_on_refresh(&self, truth: (f64, f64)) {
+            *lock_mutex(&self.refresh_truth) = Some(truth);
         }
 
         /// 模拟上次运行落盘的比例（重启后入口应读到）。
@@ -5857,7 +6161,9 @@ mod tests {
             // 心跳的零位移报文不作废。测试替身保持同样语义，否则入口纠偏会拿着
             // "入口前"的旧样本反复纠。
             if dx != 0 || dy != 0 {
-                *lock_mutex(&self.pointer_truth) = None;
+                // 只推进栅栏，不清掉样本本身：真实会话保留样本、靠时间戳判过期，
+                // 下一次 dumpsys 回来后样本重新有效（出口门控就等这一次）。
+                *lock_mutex(&self.move_fence) += 1;
             }
             lock_mutex(&self.mouse_reports).push((buttons, dx, dy, wheel));
             Ok(())
@@ -5889,8 +6195,25 @@ mod tests {
         }
 
         /// 2.6.0：入口 warp 的真值通道（测试里直接给坐标）。
+        ///
+        /// 2.6.6：采样之后发过位移报文就判过期，与 session.rs 的
+        /// `note_pointer_moved` / `last_pointer_move` 一致。
         fn pointer_truth(&self, _max_age_s: f64) -> Option<(f64, f64)> {
-            *lock_mutex(&self.pointer_truth)
+            let sample = (*lock_mutex(&self.pointer_truth))?;
+            let moved = *lock_mutex(&self.move_fence);
+            let sampled = *lock_mutex(&self.truth_fence);
+            (sampled >= moved).then_some(sample)
+        }
+
+        /// 2.6.6：门控期间请求补查 —— 有排队的样本就当作这次查到了。
+        fn request_pointer_refresh(&self) -> bool {
+            match lock_mutex(&self.refresh_truth).take() {
+                Some(truth) => {
+                    self.set_pointer_truth(Some(truth));
+                    true
+                }
+                None => false,
+            }
         }
 
         /// 2.6.1：设备是否有 CursorStatesByDisplay（HarmonyOS 没有）。
@@ -7161,7 +7484,13 @@ mod tests {
         let simulated = 1450.0 + dy as f64 * 4.96;
         assert!(simulated > 1.0 && simulated < 3198.0);
         rig.session.set_pointer_truth(Some((target.0, simulated)));
+        // 2.6.6：出口先过门控 —— 交还前要一份"覆盖了最后一条位移报文"的真值。
+        // 这里模拟朝向线程在门控期间补查回来（request_pointer_refresh 的产物）。
+        rig.session.deliver_truth_on_refresh((target.0, simulated));
         rig.raw(-200, 0);
+        for _ in 0..6 {
+            rig.frame_after(0.05);
+        }
         assert_ne!(
             rig.router.state(),
             State::Captured,
@@ -7201,7 +7530,13 @@ mod tests {
         let simulated = 1450.0 + dy as f64 * 4.96 + 20.0;
         assert!(simulated > 1.0 && simulated < 3198.0);
         rig.session.set_pointer_truth(Some((target.0, simulated)));
+        // 2.6.6：出口先过门控 —— 交还前要一份"覆盖了最后一条位移报文"的真值。
+        // 这里模拟朝向线程在门控期间补查回来（request_pointer_refresh 的产物）。
+        rig.session.deliver_truth_on_refresh((target.0, simulated));
         rig.raw(-200, 0);
+        for _ in 0..6 {
+            rig.frame_after(0.05);
+        }
         assert_ne!(
             rig.router.state(),
             State::Captured,
@@ -7212,6 +7547,84 @@ mod tests {
             (ratio - 4.96).abs() < 0.6,
             "减掉用户位移后比例应≈4.96，实得 {ratio}"
         );
+    }
+
+    /// 2.6.6：模型判定到边、真值却还在平板中间 —— 不能交还。
+    ///
+    /// 这正是用户报的「还没贴到平板的边缘，鼠标就回到电脑了」：配置的
+    /// px/计数（1.0）远小于平板真实值（~2.7），模型先撞上入口边并继续累计
+    /// overflow，真实指针其实还在屏内。门控用真值否掉这次交还，把模型钉到
+    /// 真值、补发攒下的位移，继续接管。
+    #[test]
+    fn exit_gate_keeps_capture_when_truth_is_inside_the_tablet() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((500.0, 1450.0)));
+        rig.desktop.set_cursor(Some((1919, 500)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        // 门控期间补查回来的真值：还在屏内（x=900，离左边缘 900px）。
+        rig.session.deliver_truth_on_refresh((900.0, 1500.0));
+        rig.raw(-200, 0);
+        for _ in 0..6 {
+            rig.frame_after(0.05);
+        }
+        assert_eq!(
+            rig.router.state(),
+            State::Captured,
+            "真值还在屏内时不能交还"
+        );
+        assert!(!rig.router.exit_gate_for_test(), "门控应当已收口");
+        let estimator = rig.router.estimator().expect("应有估计器");
+        let (x, _y) = estimator.position();
+        assert!(
+            (x - 900.0).abs() < 1e-9,
+            "模型应钉到真值 900 继续接管，实得 {x}"
+        );
+    }
+
+    /// 2.6.6：等不到真值时按模型交还，不能让用户卡在"推过边了但没反应"。
+    #[test]
+    fn exit_gate_times_out_without_truth() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((500.0, 1450.0)));
+        rig.desktop.set_cursor(Some((1919, 500)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        rig.session.set_pointer_truth(None);
+        rig.raw(-200, 0);
+        for _ in 0..12 {
+            rig.frame_after(0.05);
+        }
+        assert_ne!(
+            rig.router.state(),
+            State::Captured,
+            "超时后应按模型交还（RETURNING 或 IDLE）"
+        );
+        assert!(
+            rig.router.warp_ratio_for_test().is_none(),
+            "没有真值就不该学比例"
+        );
+    }
+
+    /// 2.6.6：门控期间按下按键 —— 用户要在平板上操作，立刻取消门控并补发位移。
+    #[test]
+    fn exit_gate_cancels_on_button_press() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((500.0, 1450.0)));
+        rig.desktop.set_cursor(Some((1919, 500)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        rig.raw(-200, 0);
+        assert!(rig.router.exit_gate_for_test(), "推过入口边应立即开始门控");
+        rig.raw_buttons(0, 0, 1);
+        assert_eq!(rig.router.state(), State::Captured, "按键按下应留在平板上");
+        assert!(!rig.router.exit_gate_for_test(), "按键按下要取消门控");
     }
 
     /// 2.6.3：重启后第一次入口直接用上次落盘的比例，不再用配置值猜。
