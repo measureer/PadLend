@@ -2,8 +2,7 @@
 //!
 //! 两种设备、两种定长报告：
 //!
-//! * **鼠标**：6 字节 `[buttons, dx_lo, dx_hi, dy_lo, dy_hi, wheel]`，位移有符号
-//!   `-32767..32767`（16 位相对轴，见 2.6.7），滚轮有符号 `-127..127`。
+//! * **鼠标**：4 字节 `[buttons, dx, dy, wheel]`，位移/滚轮有符号 `-127..127`。
 //! * **键盘**：8 字节 `[modifier, 0x00, k1..k6]`，**全量状态**而不是增量。
 //!
 //! 键盘报告必须是"当前所有按下的键 + 修饰位"的快照，否则平板侧会粘键（6.7.2）。
@@ -18,21 +17,14 @@
 // HID 报告布局（Python: constants.py 9.3 / 9.4）
 // ---------------------------------------------------------------------------
 
-/// 鼠标报告字节数（9.3；2.6.7 起 X/Y 为 16 位，报告 6 字节）。
-pub const MOUSE_REPORT_SIZE: usize = 6;
+/// 鼠标报告字节数（9.3）。
+pub const MOUSE_REPORT_SIZE: usize = 4;
 /// 键盘报告字节数（9.3）。
 pub const KEYBOARD_REPORT_SIZE: usize = 8;
 /// 6KRO 报告最多容纳的键数（修饰键走位图，不占槽位）。
 pub const KEYBOARD_KRO: usize = 6;
-/// 普通移动的单报文位移上限（附录 A.2）。
-///
-/// 2.6.7 起描述符的 X/Y 是 16 位相对轴（逻辑范围 -32768..32767），这个 127 只
-/// 约束**普通移动**（`feed`/`queue_mouse` 合并），避免把稳态手速喂成高速甩动；
-/// 入口 warp 的 burst 报文可以远大于它。
+/// 描述符 Logical Max = 127，单报文位移上限（附录 A.2）。
 pub const HID_CLAMP: i32 = 127;
-
-/// 16 位相对轴的单报文位移上限（Logical Max = 32767）。
-pub const HID_WIDE_CLAMP: i32 = 32767;
 
 /// 键盘报告字节 0：左 Ctrl（6.7.2）。
 pub const MOD_LEFT_CTRL: u8 = 0x01;
@@ -80,25 +72,15 @@ fn clamp_signed(value: i32, limit: i32) -> i32 {
     }
 }
 
-/// 6 字节鼠标报告（9.3；2.6.7 起 X/Y 为 16 位）。
+/// 4 字节鼠标报告（9.3）。
 ///
-/// `dx`/`dy` 先夹到 `±HID_WIDE_CLAMP`（描述符 Logical Max = 32767）再按小端
-/// 补码编码；`wheel` 仍是 8 位、夹到 `±HID_CLAMP`。按键位图只保留低 5 位。
-///
-/// 普通移动路径在估计器/队列里已经夹到 `HID_CLAMP`，这里放宽到 16 位是为了让
-/// 入口 warp 能把整段位移塞进 1–3 条报文（2.6.7 前拆成 7 计数/条、几十条报文，
-/// 平板的 PointerVelocityControl 把这串当成高速甩动，入口落点被放大到极大）。
+/// `dx`/`dy`/`wheel` 先夹到 `±HID_CLAMP`（描述符 Logical Max = 127），
+/// 再按补码编码（`value & 0xFF`）。按键位图只保留低 5 位。
 pub fn mouse_report(buttons: i32, dx: i32, dy: i32, wheel: i32) -> [u8; MOUSE_REPORT_SIZE] {
-    let x = clamp_signed(dx, HID_WIDE_CLAMP) as i16;
-    let y = clamp_signed(dy, HID_WIDE_CLAMP) as i16;
-    let [x_lo, x_hi] = x.to_le_bytes();
-    let [y_lo, y_hi] = y.to_le_bytes();
     [
         (buttons & 0x1F) as u8,
-        x_lo,
-        x_hi,
-        y_lo,
-        y_hi,
+        (clamp_signed(dx, HID_CLAMP) & 0xFF) as u8,
+        (clamp_signed(dy, HID_CLAMP) & 0xFF) as u8,
         (clamp_signed(wheel, HID_CLAMP) & 0xFF) as u8,
     ]
 }
@@ -292,16 +274,12 @@ pub const HID_MOUSE_NAME: &[u8] = b"PadLend Mouse";
 /// UHID_CREATE 里的键盘设备名（16 字节，不含 NUL）。
 pub const HID_KEYBOARD_NAME: &[u8] = b"PadLend Keyboard";
 
-/// 5 键 + 16 位相对 X/Y + 8 位滚轮（附录 A.2；2.6.7 起 X/Y 16 位）。
-///
-/// 16 位相对轴让入口 warp 能把整段位移放进 1–3 条报文：以前 8 位轴被
-/// `HID_CLAMP` 限到 127 计数/条，2100px 的入口要发 55 条、110ms，平板的
-/// 速度控制把这串当成高速甩动，落点被放大成「瞬移」。
+/// 5 键 + 相对 X/Y + 滚轮（附录 A.2）。长度以实际字节为准，不写死 0x34。
 pub const HID_MOUSE_DESCRIPTOR: &[u8] = &[
     0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
     0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
-    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02,
-    0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06,
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
 ];
 
 /// 6KRO 键盘（附录 A.3）。长度以实际字节为准，不写死 0x2D。
@@ -322,42 +300,35 @@ mod tests {
     // -- 鼠标报告 ----------------------------------------------------------
 
     #[test]
-    fn mouse_report_is_six_bytes() {
-        assert_eq!(mouse_report(0, 0, 0, 0), [0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    fn mouse_report_is_four_bytes() {
+        assert_eq!(mouse_report(0, 0, 0, 0), [0x00, 0x00, 0x00, 0x00]);
         assert_eq!(mouse_report(0, 0, 0, 0).len(), MOUSE_REPORT_SIZE);
     }
 
     #[test]
     fn mouse_report_encodes_signed_values_as_twos_complement() {
-        // 16 位小端补码：-1 = 0xFFFF -> ff ff
-        assert_eq!(mouse_report(0x01, -1, 0, 0), [0x01, 0xff, 0xff, 0x00, 0x00, 0x00]);
-        assert_eq!(mouse_report(0, 0, -1, 0), [0x00, 0x00, 0x00, 0xff, 0xff, 0x00]);
-        // 滚轮仍是 8 位
-        assert_eq!(mouse_report(0, 0, 0, -1), [0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
+        // -1 按补码编码成 0xFF
+        assert_eq!(mouse_report(0x01, -1, 0, 0), [0x01, 0xff, 0x00, 0x00]);
+        assert_eq!(mouse_report(0, 0, -1, 0), [0x00, 0x00, 0xff, 0x00]);
+        assert_eq!(mouse_report(0, 0, 0, -1), [0x00, 0x00, 0x00, 0xff]);
     }
 
     #[test]
-    fn mouse_report_spans_both_bytes_of_the_16_bit_axis() {
-        assert_eq!(mouse_report(0, 200, 0, 0), [0x00, 0xc8, 0x00, 0x00, 0x00, 0x00]);
-        assert_eq!(mouse_report(0, -200, 0, 0), [0x00, 0x38, 0xff, 0x00, 0x00, 0x00]);
-        assert_eq!(mouse_report(0, 300, -300, 0), [0x00, 0x2c, 0x01, 0xd4, 0xfe, 0x00]);
-        assert_eq!(mouse_report(0, HID_CLAMP, HID_CLAMP, 0), [0x00, 0x7f, 0x00, 0x7f, 0x00, 0x00]);
-    }
-
-    #[test]
-    fn mouse_report_clamps_to_hid_ranges() {
-        assert_eq!(mouse_report(0, 40000, 0, 0), [0x00, 0xff, 0x7f, 0x00, 0x00, 0x00]);
-        assert_eq!(mouse_report(0, -40000, 0, 0), [0x00, 0x01, 0x80, 0x00, 0x00, 0x00]);
+    fn mouse_report_clamps_to_hid_range() {
+        assert_eq!(mouse_report(0, 200, 0, 0), [0x00, 0x7f, 0x00, 0x00]);
+        assert_eq!(mouse_report(0, -200, 0, 0), [0x00, 0x81, 0x00, 0x00]);
         assert_eq!(
-            mouse_report(0, HID_WIDE_CLAMP, -HID_WIDE_CLAMP, HID_CLAMP),
-            [0x00, 0xff, 0x7f, 0x01, 0x80, 0x7f]
+            mouse_report(0, HID_CLAMP, HID_CLAMP, HID_CLAMP),
+            [0x00, 0x7f, 0x7f, 0x7f]
         );
+        // 边界：正好 -127，不被夹但按补码是 0x81
+        assert_eq!(mouse_report(0, -HID_CLAMP, 0, 0), [0x00, 0x81, 0x00, 0x00]);
     }
 
     #[test]
     fn mouse_report_keeps_only_low_five_button_bits() {
         // 9.3：按键位只保留低 5 位
-        assert_eq!(mouse_report(0xFF, 0, 0, 0), [0x1f, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(mouse_report(0xFF, 0, 0, 0), [0x1f, 0x00, 0x00, 0x00]);
         // tests/test_session_mouse.py：Raw Input 的高位标志不得漏进报告
         assert_eq!(mouse_report(0x0400, 0, 0, 0)[0], 0);
         assert_eq!(mouse_report(0x01, 0, 0, 0)[0], 0x01);
@@ -508,14 +479,14 @@ mod tests {
     #[test]
     fn descriptors_and_names_match_python_lengths() {
         // 附录 A：UHID_CREATE 的 descLen 是 u16，长度断言锁住逐字节搬运
-        assert_eq!(HID_MOUSE_DESCRIPTOR.len(), 64);
+        assert_eq!(HID_MOUSE_DESCRIPTOR.len(), 62);
         assert_eq!(HID_KEYBOARD_DESCRIPTOR.len(), 45);
         assert_eq!(HID_MOUSE_NAME.len(), 13);
         assert_eq!(HID_KEYBOARD_NAME.len(), 16);
         assert_eq!(HID_MOUSE_NAME, b"PadLend Mouse");
         assert_eq!(HID_KEYBOARD_NAME, b"PadLend Keyboard");
         // 鼠标描述符尾部两个 C0（collection end）不能少
-        assert_eq!(&HID_MOUSE_DESCRIPTOR[62..], &[0xC0, 0xC0]);
+        assert_eq!(&HID_MOUSE_DESCRIPTOR[60..], &[0xC0, 0xC0]);
         assert_eq!(HID_KEYBOARD_DESCRIPTOR[44], 0xC0);
     }
 }

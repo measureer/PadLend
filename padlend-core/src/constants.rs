@@ -337,17 +337,17 @@ pub const HID_MOUSE_DEVICE_NAME: &str = "PadLend Mouse";
 /// 键盘设备名。
 pub const HID_KEYBOARD_NAME: &[u8] = b"PadLend Keyboard";
 
-/// 5 键 + 16 位相对 X/Y + 8 位滚轮（附录 A.2；2.6.7 起 X/Y 是 16 位轴）。
-///
-/// 这份是**运行时真正下发 UHID_CREATE 的**（session::create_uhid 走它），必须与
-/// `tablet::uhid::HID_MOUSE_DESCRIPTOR` 逐字节一致：报告长度由描述符决定，
-/// 两份不一致时平板会按 4 字节解析 6 字节报告，指针直接不动。
-/// 单测 `descriptor_copies_stay_in_sync` 钉住这条。
+/// 5 键 + 相对 X/Y + 滚轮（附录 A.2）。长度以实际字节为准，不写死 0x34。
 pub const HID_MOUSE_DESCRIPTOR: &[u8] = &[
-    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
-    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
-    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x16, 0x00, 0x80, 0x26, 0xFF, 0x7F, 0x75, 0x10, 0x95, 0x02,
-    0x81, 0x06, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
+    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00,
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x05, 0x15, 0x00, 0x25, 0x01,
+    0x95, 0x05, 0x75, 0x01, 0x81, 0x02,
+    0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
+    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F,
+    0x75, 0x08, 0x95, 0x02, 0x81, 0x06,
+    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01,
+    0x81, 0x06,
+    0xC0, 0xC0,
 ];
 
 /// 6KRO 键盘（附录 A.3）。
@@ -573,14 +573,6 @@ pub const EXIT_GATE_EDGE_TOL_PX: f64 = 2.0;
 /// 门控期间两次补查请求的最小间隔。
 pub const EXIT_GATE_RETRY_S: f64 = 0.08;
 
-/// 2.6.7：入口 burst 之后，用户位移压后发送的冷却时长（秒）。
-///
-/// Android 的 PointerVelocityControl 按报文间隔估计速度：burst 与紧跟的手动位移
-/// 只隔 2–4ms，速度被估到很高，手动位移再被放大 1.5–2 倍。以前入口 warp 是
-/// 几十条 7 计数报文、持续 100ms 以上，这段「高速甩动」还会把落点一路放大，
-/// 表现就是「指针从贴边边直接跳到平板底部」。位移只是延迟（不丢），40ms 后照常发。
-pub const ENTRY_SETTLE_S: f64 = 0.04;
-
 /// 2.6.0：请求朝向线程补查真值的最小间隔（秒）。
 ///
 /// 朝向补查本身有 2.5s 节流（贴边预热用），纠偏每轮 ~350ms 就要一个新样本，
@@ -729,32 +721,11 @@ mod tests {
         assert_eq!(UHID_KEYBOARD_ID, 0x0002);
 
         assert!(HID_MOUSE_DESCRIPTOR.starts_with(&[0x05, 0x01, 0x09, 0x02, 0xA1, 0x01]));
-        assert_eq!(HID_MOUSE_DESCRIPTOR.len(), 64, "16 位轴后鼠标描述符是 64 字节");
         assert_eq!(HID_MOUSE_DESCRIPTOR.last().copied(), Some(0xC0));
         assert_eq!(HID_KEYBOARD_DESCRIPTOR.starts_with(&[0x05, 0x01, 0x09, 0x06, 0xA1, 0x01]), true);
         assert_eq!(HID_KEYBOARD_DESCRIPTOR.last().copied(), Some(0xC0));
         assert_eq!(HID_MOUSE_NAME, b"PadLend Mouse");
         assert_eq!(HID_KEYBOARD_NAME, b"PadLend Keyboard");
-    }
-
-    /// 2.6.7：运行时下发的描述符（本模块）与协议侧的副本必须逐字节一致。
-    ///
-    /// 报告长度由描述符决定：两边不一致时平板按 4 字节解析 6 字节报告，指针
-    /// 完全不动，而且不会报错 —— 只能靠这条测试在提交前拦住。
-    #[test]
-    fn descriptor_copies_stay_in_sync() {
-        assert_eq!(
-            HID_MOUSE_DESCRIPTOR,
-            crate::tablet::uhid::HID_MOUSE_DESCRIPTOR,
-            "constants 与 tablet::uhid 的鼠标描述符必须一致"
-        );
-        assert_eq!(
-            HID_KEYBOARD_DESCRIPTOR,
-            crate::tablet::uhid::HID_KEYBOARD_DESCRIPTOR,
-            "constants 与 tablet::uhid 的键盘描述符必须一致"
-        );
-        // 描述符里的位宽决定报告长度：3(按键) + 16 + 16 + 8 = 43 bit → 6 字节。
-        assert_eq!(crate::tablet::uhid::MOUSE_REPORT_SIZE, 6);
     }
 
     #[test]

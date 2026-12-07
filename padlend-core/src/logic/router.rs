@@ -980,11 +980,8 @@ impl CursorEstimator {
     ///
     /// 实测（LIO-AN00 1176×2400，xscale=2，4 包/帧）：1 count/包实际只走
     /// 0.71 倍、2 count 约 1.12 倍、3 count 及以上稳定在 1.5 倍；旧的
-    /// 127 count 大包会把 68px 的入口打成 452px。
-    ///
-    /// 2.6.7：描述符的 X/Y 改成 16 位相对轴后，整段位移可以塞进 1–3 条报文。
-    /// 以前 7 count/条 × 几十条、每条间隔 2ms，等于持续 100ms 的高速甩动，
-    /// 平板把这串的落点放大成「从贴边边跳到平板底部」。
+    /// 127 count 大包会把 68px 的入口打成 452px。这里用 7 count/包保证饱和，
+    /// 再按 1.5 倍换算，避免“实际走 1.5 倍、模型只记 1 倍”的累计偏差。
     pub fn warp_to_calibrated(
         &mut self,
         target_x: f64,
@@ -999,31 +996,25 @@ impl CursorEstimator {
         // 每帧 4 条挤着发时实测 1.8~2.6 倍，慢发才是 1.0 倍 —— 倍率随发送
         // 模式漂，2.6.4 起由 Router 实测并落盘（warp_ratio），这里只收一个
         // 已经折算好的增益；还没测到时用固定中位数兜底。
+        const WARP_STEP_LIMIT: i32 = 7;
+        let step_limit = WARP_STEP_LIMIT;
         let warp_gain = if warp_gain.is_finite() && warp_gain >= C::WARP_GAIN_MIN {
             warp_gain
         } else {
             C::WARP_GAIN_DEFAULT
         };
         let effective_scale = self.scale * warp_gain;
-        let total_cx = trunc_i32((tx - self.x) / effective_scale);
-        let total_cy = trunc_i32((ty - self.y) / effective_scale);
-        // 20% / 40% / 40%：第一条小计数先把速度估计抬起来，后两条走完剩下的。
-        // 不再按 7 count/条细分 —— 那条路要几十条报文、持续 100ms 以上。
-        let mut sent_cx = 0i32;
-        let mut sent_cy = 0i32;
-        for share in [0.2_f64, 0.4_f64] {
-            let cx = trunc_i32(f64::from(total_cx) * share);
-            let cy = trunc_i32(f64::from(total_cy) * share);
-            sent_cx += cx;
-            sent_cy += cy;
-            if cx != 0 || cy != 0 {
-                out.push((cx, cy));
+        let mut remaining_cx = trunc_i32((tx - self.x) / effective_scale);
+        let mut remaining_cy = trunc_i32((ty - self.y) / effective_scale);
+        for _ in 0..4096 {
+            if remaining_cx == 0 && remaining_cy == 0 {
+                break;
             }
-        }
-        let last_cx = total_cx - sent_cx;
-        let last_cy = total_cy - sent_cy;
-        if last_cx != 0 || last_cy != 0 {
-            out.push((last_cx, last_cy));
+            let cx = remaining_cx.clamp(-step_limit, step_limit);
+            let cy = remaining_cy.clamp(-step_limit, step_limit);
+            remaining_cx -= cx;
+            remaining_cy -= cy;
+            out.push((cx, cy));
         }
         self.x = tx;
         self.y = ty;
@@ -1059,12 +1050,6 @@ pub struct SendMsg {
     pub heartbeat: bool,
     /// 入队时刻（clock()）；写出成功后用它算 DESIGN 7.4 的 rtt_ms。
     pub stamp: f64,
-    /// 2.6.7：最早可以发出的时刻（clock()）；0 = 不延迟。
-    ///
-    /// 入口 burst 之后的一段冷却窗口里，用户的位移报文照常入队、照常更新
-    /// 模型，但先不落到平板 —— 让 burst 与第一条手动位移之间拉开距离，
-    /// 平板的 PointerVelocityControl 就不会按 2ms 间隔把速度估成「高速甩动」。
-    pub not_before: f64,
 }
 
 impl SendMsg {
@@ -1078,28 +1063,6 @@ impl SendMsg {
             burst: false,
             heartbeat: false,
             stamp,
-            not_before: 0.0,
-        }
-    }
-
-    /// 普通报告，延迟到 `not_before` 之后才允许发出。
-    fn report_delayed(
-        buttons: i32,
-        dx: i32,
-        dy: i32,
-        wheel: i32,
-        stamp: f64,
-        not_before: f64,
-    ) -> Self {
-        Self {
-            buttons,
-            dx,
-            dy,
-            wheel,
-            burst: false,
-            heartbeat: false,
-            stamp,
-            not_before,
         }
     }
 
@@ -1113,7 +1076,6 @@ impl SendMsg {
             burst: true,
             heartbeat: false,
             stamp,
-            not_before: 0.0,
         }
     }
 
@@ -1127,7 +1089,6 @@ impl SendMsg {
             burst: false,
             heartbeat: true,
             stamp: 0.0,
-            not_before: 0.0,
         }
     }
 
@@ -1351,8 +1312,6 @@ struct Inner {
     entry_edge: Option<Edge>,
     /// 出口溢出累计。
     overflow: f64,
-    /// 2.6.7：入口 burst 后用户位移的放行时刻（clock()）；之前入队但不发送。
-    entry_settle_until: f64,
     /// 入口前已按住的键：保持中性直到物理松键。
     neutral_until_release: bool,
     /// 是否已记录 cap.hit。
@@ -1474,7 +1433,6 @@ impl Inner {
             arm_monitor: None,
             entry_edge: None,
             overflow: 0.0,
-            entry_settle_until: 0.0,
             neutral_until_release: false,
             hit_logged: false,
             return_deadline: 0.0,
@@ -3421,18 +3379,6 @@ impl Router {
         let report_count = reports.len();
         reports.extend(pin);
         self.enqueue_burst(&reports);
-        // 2.6.7：贴边入口 burst 之后 40ms 内的用户位移压后发送（不丢）。
-        // burst 与手动位移只隔 2–4ms 时，Android 的速度估计会把手动位移
-        // 当成高速甩动放大 1.5–2 倍 —— 用户感觉「一进平板就很飘」。
-        // 手动接管不压：那次 warp 只有几个像素，没有"burst 加热"可言，
-        // 而用户按下快捷键后立刻点/拖，任何延迟都会变成可感知的卡顿。
-        if reason != "manual" {
-            // 冷却从"最后一条 burst 落地"算起，不是从入队算起：flusher 一条
-            // 2ms（MAX_BATCH=1 + SEND_PACE_S），重同步那种几十条的 burst 本身
-            // 就要排 100ms 左右；只等 40ms 的话用户位移会插进这条长串里。
-            let burst_s = reports.len() as f64 * C::SEND_PACE_S;
-            inner.entry_settle_until = self.clock.now() + burst_s + C::ENTRY_SETTLE_S;
-        }
         rdebug!("cap.burst queued={} pin={}", self.lock_queue().len(), pin_count);
         eprintln!(
             "[router] cap.start edge={} manual={} reports={} resync={} pin={} point=({:.0},{:.0}) buttons=0x{:02x}",
@@ -3744,24 +3690,7 @@ impl Router {
                 }
             }
         }
-        // 2.6.7：入口冷却窗口内的自由移动压后发送（不丢）；按键/滚轮不延迟 ——
-        // 点击、拖拽的第一下必须立刻到平板，不能为了速度估计牺牲时序。
-        let now = self.clock.now();
-        let hold = if buttons == 0 && inner.entry_settle_until > now {
-            inner.entry_settle_until
-        } else {
-            0.0
-        };
-        if buttons != 0 || wheel != 0 {
-            // 按键/滚轮要用队列顺序，不能排在被压住的位移后面 —— 先把冷却中
-            // 的位移放行，点击才不会被入口吸收掉几十毫秒。
-            self.release_held_movement();
-        }
-        if dx != 0 || dy != 0 {
-            self.queue_mouse_delayed(buttons, dx, dy, wheel, hold);
-        } else {
-            self.queue_mouse(buttons, dx, dy, wheel);
-        }
+        self.queue_mouse(buttons, dx, dy, wheel);
         let entry = match inner.entry_edge {
             Some(edge) => edge,
             None => {
@@ -4153,23 +4082,6 @@ impl Router {
     /// —— 用户看到的「快速移动卡顿、乱跳」。合并只延后一帧就把总量带走，总位移
     /// 不丢；合并后仍受 HID_CLAMP 限制，不会把平板的速度加速喂得更凶。
     fn queue_mouse(&self, buttons: i32, dx: i32, dy: i32, wheel: i32) {
-        self.queue_mouse_delayed(buttons, dx, dy, wheel, 0.0);
-    }
-
-    /// 同 queue_mouse，但位移报文要等到 `not_before` 之后才允许发出。
-    ///
-    /// 2.6.7：入口接管后的 40ms 冷却窗口用它把手动位移压后（不丢）。burst 与
-    /// 第一条手动位移只隔 2–4ms 时，Android 的 PointerVelocityControl 会按这个
-    /// 间隔把手动位移估成高速甩动、放大 1.5–2 倍，用户看到「一进平板就飘」。
-    /// 按键/滚轮分支不延迟：断点、点按的时序不该被入口吸收。
-    fn queue_mouse_delayed(
-        &self,
-        buttons: i32,
-        dx: i32,
-        dy: i32,
-        wheel: i32,
-        not_before: f64,
-    ) {
         let now = self.clock.now();
         if (dx != 0 || dy != 0) && wheel == 0 {
             let mut queue = self.lock_queue();
@@ -4178,7 +4090,6 @@ impl Router {
                     && !tail.is_heartbeat()
                     && tail.wheel == 0
                     && tail.buttons == buttons
-                    && tail.not_before == not_before
                 {
                     let merged_x = tail.dx.saturating_add(dx);
                     let merged_y = tail.dy.saturating_add(dy);
@@ -4190,22 +4101,12 @@ impl Router {
                     }
                 }
             }
-            let message = SendMsg::report_delayed(buttons, dx, dy, wheel, now, not_before);
+            let message = SendMsg::report(buttons, dx, dy, wheel, now);
             self.append_send_locked(&mut queue, message);
             return;
         }
         let message = SendMsg::report(buttons, dx, dy, wheel, now);
         self.append_send(message);
-    }
-
-    /// 2.6.7：把冷却窗口里的位移立刻放行（按键/滚轮要先到平板时用）。
-    fn release_held_movement(&self) {
-        let mut queue = self.lock_queue();
-        for message in queue.iter_mut() {
-            if message.not_before > 0.0 {
-                message.not_before = 0.0;
-            }
-        }
     }
 
     /// 入队一批 burst 报告（对应 Python _enqueue_burst_locked）。
@@ -4254,15 +4155,7 @@ impl Router {
         // 一帧把 4 条积压全发出去，等于把卡顿后的追赶压缩成一次连发，平板的
         // 指针加速会把它当成更快的手势，落点一跳一跳。
         let mut movement = 0usize;
-        let now = self.clock.now();
         while out.len() < C::PACKETS_PER_FRAME {
-            // 2.6.7：入口冷却窗口里的位移还没到放行时刻 —— 停在队头等它，
-            // 不能越过它先发后面的报文（顺序反过来指针会先跳后回）。
-            if let Some(head) = queue.front() {
-                if head.not_before > now {
-                    break;
-                }
-            }
             let head_is_burst = queue.front().map(|message| message.burst).unwrap_or(false);
             if !head_is_burst && movement >= C::MOVEMENT_PER_FRAME {
                 break;
@@ -6960,10 +6853,6 @@ mod tests {
                 if self.router.lock_queue().is_empty() {
                     break;
                 }
-                // 2.6.7：入口冷却窗口里的位移要等假时钟走过 not_before。按 250Hz
-                // 的一帧（4ms）推进，和真机帧周期一致（原来 settle 不动时钟，
-                // 被压后的位移永远发不出去，循环会空转 1024 次）。
-                self.clock.advance_ms(4);
                 self.frame();
             }
         }
@@ -7323,28 +7212,14 @@ mod tests {
                 first.0 == 0 && first.1.abs() == C::HID_CLAMP,
                 "cursor_y={cursor_y} 入口应先走沿边轴满幅重同步: {first:?}"
             );
-            // 2.6.7：重同步仍是满幅单轴报文；其后的 warp 走 16 位轴，允许超过
-            // HID_CLAMP（127）—— 所以只要求"满幅报文必须单轴"，不要求整段都 ≤127。
-            let full = moves
-                .iter()
-                .filter(|(dx, dy)| dx.abs() == C::HID_CLAMP || dy.abs() == C::HID_CLAMP)
-                .count();
             assert!(
-                full >= 10,
-                "cursor_y={cursor_y} 入口应有沿边轴满幅重同步，实得 {full} 条: {moves:?}"
-            );
-            assert!(
-                moves.iter().all(|(dx, dy)| dx.abs() != C::HID_CLAMP
-                    || dy.abs() != C::HID_CLAMP),
-                "cursor_y={cursor_y} 满幅重同步不能同时走两条轴: {moves:?}"
+                moves
+                    .iter()
+                    .all(|(dx, dy)| dx.abs() <= C::HID_CLAMP && dy.abs() <= C::HID_CLAMP),
+                "cursor_y={cursor_y} 入口报文不能超过 HID 上限: {moves:?}"
             );
             let diagonal = moves.iter().filter(|(dx, dy)| *dx != 0 && *dy != 0).count();
-            assert_eq!(diagonal, 0, "沿边轴重同步不该同时走两条轴: {moves:?}");
-            assert!(
-                moves.len() <= 80,
-                "cursor_y={cursor_y} 入口只该是重同步 + warp + pin，实得 {} 条",
-                moves.len()
-            );
+            assert_eq!(diagonal, 0, "沿边轴重同步不该同时走两条轴");
             let estimator = rig.router.estimator().expect("应有估计器");
             assert!(
                 (estimator.y - f64::from(entry_y)).abs() < 1e-9,
@@ -7396,11 +7271,9 @@ mod tests {
 
     /// 自动入口 warp 必须按 Android 加速饱和后的真实比例落点，而不是按 2px/count。
     ///
-    /// 模拟 LIO-AN00：xscale=2，饱和后真实位移是模型换算的 1.5 倍。
-    ///
-    /// 2.6.7：16 位相对轴下 warp 压进 1–3 条报文（旧的 7 count/条要几十条、
-    /// 持续 100ms，平板会把落点放大成「从贴边边跳到屏幕底部」）。整段计数
-    /// 走完就应落在入口，误差只来自 trunc 的取整。
+    /// 模拟 LIO-AN00：xscale=2，饱和后真实位移是模型换算的 1.5 倍。旧版 127
+    /// count/包会把短距离放大得面目全非；这里 7 count/包时真实落点应与目标
+    /// 相差不超过一个 chunk（3px * 7）。
     #[test]
     fn calibrated_entry_warp_matches_android_saturated_ratio() {
         let mut estimator = CursorEstimator::new(1176, 2400, 2.0).expect("合法尺寸");
@@ -7408,12 +7281,8 @@ mod tests {
         let reports = estimator.warp_to_calibrated(0.0, 1091.0, C::WARP_GAIN_DEFAULT);
 
         assert!(
-            reports.len() <= 3 && !reports.is_empty(),
-            "2.6.7：入口 warp 必须压进 1–3 条报文: {reports:?}"
-        );
-        assert!(
-            reports.iter().any(|(dx, dy)| *dx != 0 || *dy != 0),
-            "warp 必须真的发出位移: {reports:?}"
+            reports.iter().all(|(dx, dy)| dx.abs() <= 7 && dy.abs() <= 7),
+            "warp 报文必须限制在饱和 chunk 内: {reports:?}"
         );
         assert_eq!(estimator.x, 0.0, "模型 x 必须直接落到入口");
         assert_eq!(estimator.y, 1091.0, "模型 y 必须直接落到入口");
@@ -7879,41 +7748,6 @@ mod tests {
         assert!(
             (factor - 1.0).abs() < 0.3,
             "自洽模型应学出 ≈1.0，实得 {factor}"
-        );
-    }
-
-    /// 2.6.7：贴边入口 burst 之后的一小段里，自由移动压后发送（不丢、模型照常
-    /// 前进），但点击不能被冷却吞掉 —— 按键到达时先放行挡在前面的位移。
-    #[test]
-    fn entry_cools_movement_but_never_delays_clicks() {
-        let rig = make_rig(test_config());
-        rig.session.set_pointer_truth(Some((500.0, 600.0)));
-        rig.desktop.set_cursor(Some((1919, 500)));
-        rig.raw(5, 0);
-        rig.raw(200, 0);
-        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
-        rig.settle();
-        rig.clear_reports();
-        let before = rig.router.estimator().expect("应有估计器").position();
-        rig.raw(40, 0);
-        rig.frame();
-        // 心跳可以照发（全零、不带位移），但位移必须压住。
-        assert!(
-            !rig.reports().iter().any(|report| report.1 != 0 || report.2 != 0),
-            "冷却窗口内不该发位移: {:?}",
-            rig.reports()
-        );
-        let after = rig.router.estimator().expect("应有估计器").position();
-        assert!(after.0 > before.0, "模型必须照常前进: {before:?} -> {after:?}");
-        rig.raw_buttons(0, 0, 1);
-        for _ in 0..2 {
-            rig.frame();
-        }
-        assert_eq!(
-            rig.reports().last().copied(),
-            Some((1, 0, 0, 0)),
-            "点击不能被入口冷却推迟: {:?}",
-            rig.reports()
         );
     }
 
