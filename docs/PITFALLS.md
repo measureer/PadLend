@@ -1767,3 +1767,15 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 如何验证 / 回归 | 单测（cargo test 627 passed / 10 ignored）：`mouse_report_is_six_bytes`、`mouse_report_spans_both_bytes_of_the_16_bit_axis`（200 → `c8 00`、-200 → `38 ff`）、`mouse_report_clamps_to_hid_ranges`、`descriptor_copies_stay_in_sync`、`calibrated_entry_warp_matches_android_saturated_ratio`（≤3 条且落点 21px 内）、`entry_without_truth_resyncs_along_the_entry_edge`（沿边重同步仍单轴、无对角报文）、`entry_cools_movement_but_never_delays_clicks`（冷却内位移不发但模型前进；点击 2 帧内到平板）。真机：进入平板的落点、进入后连续移动是否还飘、点击是否跟手；`PADLEND_ROUTER_DEBUG=1` 看 `cap.entry` 与报文条数。 |
 | 版本 | 2.6.7 |
 | 教训 | **协议位宽也是一种「拆包策略」**：8 位轴不只是精度问题，它决定了 warp 要被拆成多少条报文，而条数×间隔正是平板估速的输入。改协议时**所有副本一起改**（描述符有两份），并且用一个断言钉住位宽与报告长度，否则失败形态是「不报错、指针不动」。**延迟要能反悔**：按住位移但按键/滚轮到达时立刻放行，才不会把「不飘」换成「点击迟」。 |
+## 50. 2.6.8：2.6.7 的「16 位轴 + 三包入口 warp + 40ms 冷却」真机比 2.6.6 更差，整体回退（2026-12-07）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 2.6.7 装到真机后用户反馈**体验比 2.6.6 更差**，要求回退。2.6.6 已经解决的入口卡顿/回程提前交还仍在，但入口手感没有变好，反而更难受（具体是「落点更飘」「进入后发钝」还是「点击不跟手」，回退时用户未逐项描述）。 |
+| 触发条件 | 从 Windows 进入平板（手快）。 |
+| 相关文件 | padlend-core/src/tablet/uhid.rs；padlend-core/src/constants.rs（`HID_MOUSE_DESCRIPTOR`、`ENTRY_SETTLE_S`、`HID_WIDE_CLAMP`）；padlend-core/src/logic/router.rs（`warp_to_calibrated`、`SendMsg.not_before`、`entry_settle_until`、`release_held_movement`、`drain`）；padlend-core/src/tablet/session.rs（`create_uhid`）。 |
+| 根因 | 未定位到单一机制 —— 这版是**一次改了三件互相耦合的事**（报告位宽、warp 拆包策略、入口后的位移延迟），真机变差时无法判断是哪一件。已知的候选：① 单条报文带 200+ 计数时，Android 的速度估计看到的是「单事件巨大位移」，放大可能比「7 计数×多包」更狠，落点直接被甩出去；② 40ms 冷却让进入平板后的第一段手动位移**看不到**，手感从「飘」变成「发钝/拖」，主观上更烦；③ 三包 warp 的 20%/40%/40% 份额是按模型比例算的，比例本身是 2.6.6 那套 7 计数拆包学出来的，换策略后开环误差变大，入口纠偏要补的残差更多。 |
+| 修法 | 整体回退：`git revert` 掉 955a736 与 2d1a25c（16 位轴、三包 warp、`not_before`/`ENTRY_SETTLE_S`、描述符同步测试全部撤回），`MOUSE_REPORT_SIZE` 回到 4，`warp_to_calibrated` 回到 7 计数拆包；只保留 `ports.rs` 的显示器无关测试断言（与手感无关）。版本走 2.6.8（比已装的 2.6.7 高，避免降级安装），2.6.7 从未发过 GitHub Release。 |
+| 如何验证 / 回归 | `git diff 955a736^ -- padlend-core` 应只剩 `ports.rs` 与版本号；`cargo test`（padlend-core）624 passed / 10 ignored、`src-tauri` 9/2、npm 95/16。真机应回到 2.6.6 的手感。 |
+| 版本 | 2.6.8（回退 2.6.7） |
+| 教训 | **一次改三件耦合的事，真机一差就只能整体回退**：报告位宽、拆包策略、入口延迟应该分三次发测试包，各自单独验证。**「延迟发送」在输入路径上是高风险的**：用户对「迟钝」的容忍度低于对「飘」的容忍度，任何入口抑制都要先确认手感。**学习出来的比例是绑定在那套发送策略上的**（7 计数拆包 × 2ms），换拆包策略等于让旧比例失效，必须同时失效重学。 |

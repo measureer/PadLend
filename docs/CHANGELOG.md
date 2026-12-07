@@ -2,6 +2,17 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.6.8] — 2026-12-07
+
+### 回退
+
+- **2.6.7 的入口改动整体回退**（16 位相对轴、入口 warp 压到 ≤3 条、入口后 40ms 位移冷却）：真机装上 2.6.7 后体验**比 2.6.6 更差**，用户要求回退。代码按 `git revert` 回到 2.6.6 的引擎行为（`MOUSE_REPORT_SIZE` 回到 4、`warp_to_calibrated` 回到 7 计数拆包、去掉 `SendMsg.not_before` / `ENTRY_SETTLE_S` / 入口冷却），只保留与手感无关的测试稳健性修复（`ports.rs` 的桌面刷新断言不再依赖显示器数量）。
+- 2.6.7 未曾发布到 GitHub Release，只有本机测试包；`docs/PLAN-2.6.7-mouse-speed.md` 随回退删除，结论记入 PITFALLS 50，下一轮换思路再试。
+
+### 验证
+
+- `cargo test`（padlend-core）：624 passed、10 ignored（与 2.6.6 一致）；`cargo test`（src-tauri）：9 passed、2 ignored；npm test：95 passed / 16 files。
+- 引擎源码与 2.6.6 逐行一致（`git diff 955a736^ -- padlend-core` 只剩 `ports.rs` 那一处测试断言与版本号）。
 ## [2.6.7] — 2026-12-07
 
 ### 修复
