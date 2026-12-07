@@ -2,6 +2,24 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.6.7] — 2026-12-07
+
+### 修复
+
+- **手速一快，进入平板的那一下指针还是「飘」**：2.6.6 去掉了入口的同步 adb 和 230 条扫角，但入口 warp 本身没变 —— 2100px 要拆成约 55 条 `±7` 计数的报文，发送线程一条 2ms，等于持续 110ms 的高速串。平板的速度估计被这串加热（PointerVelocityControl 按报文间隔估速，看到的是「每 2ms 7 计数」的狂甩），紧随其后的用户位移再被放大 1.5–2 倍，落点就冲到贴边那条边的尽头。修法：HID 描述符的 X/Y 从 8 位改成 **16 位相对轴**（报告 4 → 6 字节，`HID_CLAMP` 127 只约束普通移动），入口 warp 按 20%/40%/40% 压进**最多 3 条**报文；burst 之后再压住用户位移「排空时间 + `ENTRY_SETTLE_S`(40ms)」，只延迟不丢（模型照常前进），按键/滚轮一到就先放行被压的位移，点击时序不变。
+- **描述符有两份，改一份等于没改**：`create_uhid` 真正下发的是 `constants::HID_MOUSE_DESCRIPTOR`，`tablet::uhid` 里还有一份协议侧副本。只把后者改成 16 位时，平板仍按 4 字节解析 6 字节报告 —— 不报错，指针完全不动。两份已同步，并新增 `descriptor_copies_stay_in_sync` 钉住逐字节一致（含 `MOUSE_REPORT_SIZE` 与描述符位宽对得上）。
+
+### 变更
+
+- `MOUSE_REPORT_SIZE` 4 → 6；新增 `HID_WIDE_CLAMP`(32767)，`HID_CLAMP`(127) 只用于普通移动。
+- 常数 `ENTRY_SETTLE_S`(0.04)。
+- `SendMsg` 新增 `not_before`；`drain` 遇到未到期的队头就停（不越过、不乱序），`release_held_movement` 在有按键/滚轮时整体放行。
+
+### 验证
+
+- `cargo test`（padlend-core）：627 passed、10 ignored。新增/改写：`mouse_report_is_six_bytes`、`mouse_report_spans_both_bytes_of_the_16_bit_axis`、`mouse_report_clamps_to_hid_ranges`、`descriptor_copies_stay_in_sync`、`calibrated_entry_warp_matches_android_saturated_ratio`（warp ≤3 条且落点仍落在 21px 内）、`entry_cools_movement_but_never_delays_clicks`。
+- npm test：95 passed / 16 files；`cargo check`（padlend-core、src-tauri）无警告。
+- **真机回归待做**（本次未连接平板）：先确认 16 位报告被 Android 接受（最坏情况是设备建不起来、指针完全不动，回滚 2.6.6 即可）；重点看快速穿屏的落点、进入平板后是否还「飘」、点击是否跟手。
 ## [2.6.6] — 2026-12-06
 
 ### 修复

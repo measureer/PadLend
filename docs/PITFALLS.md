@@ -1755,3 +1755,15 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 版本 | 2.6.6 |
 | 教训 | **入口路径上任何同步 adb 都是卡顿源**：Raw Input 回调里持锁阻塞，等于让整个桌面输入的位移排队。**"缓存"必须按"最近一次成功查询"计时，而不是按"内容有没有变"** —— 否则每次都要重新查一遍。**出口是唯一不可逆的决策，必须拿真值确认**；只信模型的比例误差会在"真实指针先撞边被夹住"时变成方向性的提前交还，调大阈值只能部分抵消。**输入速率和发送速率要显式对齐**（合并且保序），否则就是落后+追赶。 |
 
+## 49. 2.6.7：入口已经不再同步查 adb，快速穿屏的指针还是「飘」（8 位相对轴把一次 warp 拆成 110ms 的高速串，平板把它当甩动放大）（2026-12-07）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 2.6.6 之后平板→PC 的提前交还、入口卡顿都没了，但**从 Windows 进平板**那一下仍然「鼠标过快」：指针落点比入口点更远，手快时直接冲到贴边那条边的尽头（横屏竖放时看着就是「瞬间跳到下面」）；慢速压线进去则几乎正常。两台设备之间的加速度手感也还是不一样。 |
+| 触发条件 | 穿屏位移大（入口点离边远，例如 2100px）× 手速快；穿屏后立刻继续移动鼠标。手速慢时同一路径位移小，warp 串短，放大不明显。 |
+| 相关文件 | padlend-core/src/tablet/uhid.rs（`MOUSE_REPORT_SIZE`、`HID_MOUSE_DESCRIPTOR`、`mouse_report`）；padlend-core/src/constants.rs（`HID_MOUSE_DESCRIPTOR` 副本、`HID_CLAMP`、`ENTRY_SETTLE_S`）；padlend-core/src/tablet/session.rs（`create_uhid`、flusher `MAX_BATCH`/`SEND_PACE_S`）；padlend-core/src/logic/router.rs（`CursorEstimator::warp_to_calibrated`、`enter_captured`、`handle_captured`、`queue_mouse_delayed`、`release_held_movement`、`drain`）。 |
+| 根因 | 入口 warp 的位移量由几何决定（PC 光标沿边坐标绝对映射到平板对应边，`tablet_entry_point`），而 UHID 只能发**相对**计数。8 位相对轴的上限是 ±127，`warp_to_calibrated` 原来按 `WARP_STEP_LIMIT=7` 拆包 → 2100px ÷(1.0×5.4556)≈385 计数 ÷7 ≈ 55 条，`drain` 每帧最多 4 条、flusher 一条 2ms，实测量级 ≈500 条/s、总时长 ≈110ms。Android 的 `PointerVelocityControl` 按**报文间隔**估速：看到「每 2ms 7 计数」就是满速甩动，输出被放大到 1.5–2 倍；这串报文还让紧随其后的用户位移继续吃放大，落点越走越偏。换句话说：**warp 是开环的绝对落点，却被强制拆成了平板会当成甩动的高速串**。另外 2.6.6 修的入口卡顿让手快时队列一次补发更多位移，进一步把这段串喂得更热。 |
+| 修法 | ① HID 鼠标报告改 16 位相对轴（buttons + X(i16) + Y(i16) + wheel = 6 字节），描述符 X/Y 段改成 `16 00 80 26 FF 7F 75 10 95 02 81 06`；`HID_CLAMP`(127) 只保留给普通移动，warp 可用 `HID_WIDE_CLAMP`(32767)。② `warp_to_calibrated` 不再按 7 计数拆包：总计数按 20%/40%/40% 份额发 ≤3 条（全零的跳过），末尾仍把模型钉到目标、清残差。③ burst 之后压住用户位移：`entry_settle_until = now + reports.len()×SEND_PACE_S + ENTRY_SETTLE_S`，报文带 `not_before`，`drain` 见未到期就停；位移只延迟不丢（模型照常前进），有按键/滚轮时 `release_held_movement` 整体放行，保证点击时序。④ 两份描述符必须同步：`create_uhid` 用的是 `constants::HID_MOUSE_DESCRIPTOR`，只改 `tablet::uhid` 那份 → 平板按 4 字节解析 6 字节报告，指针完全不动且不报错；新增 `descriptor_copies_stay_in_sync` 钉住。 |
+| 如何验证 / 回归 | 单测（cargo test 627 passed / 10 ignored）：`mouse_report_is_six_bytes`、`mouse_report_spans_both_bytes_of_the_16_bit_axis`（200 → `c8 00`、-200 → `38 ff`）、`mouse_report_clamps_to_hid_ranges`、`descriptor_copies_stay_in_sync`、`calibrated_entry_warp_matches_android_saturated_ratio`（≤3 条且落点 21px 内）、`entry_without_truth_resyncs_along_the_entry_edge`（沿边重同步仍单轴、无对角报文）、`entry_cools_movement_but_never_delays_clicks`（冷却内位移不发但模型前进；点击 2 帧内到平板）。真机：进入平板的落点、进入后连续移动是否还飘、点击是否跟手；`PADLEND_ROUTER_DEBUG=1` 看 `cap.entry` 与报文条数。 |
+| 版本 | 2.6.7 |
+| 教训 | **协议位宽也是一种「拆包策略」**：8 位轴不只是精度问题，它决定了 warp 要被拆成多少条报文，而条数×间隔正是平板估速的输入。改协议时**所有副本一起改**（描述符有两份），并且用一个断言钉住位宽与报告长度，否则失败形态是「不报错、指针不动」。**延迟要能反悔**：按住位移但按键/滚轮到达时立刻放行，才不会把「不飘」换成「点击迟」。 |
