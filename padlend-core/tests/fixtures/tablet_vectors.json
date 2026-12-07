@@ -5,42 +5,56 @@
    "dx": 0,
    "dy": 0,
    "wheel": 0,
-   "hex": "00000000"
+   "hex": "000000000000"
   },
   {
    "buttons": 1,
    "dx": 7,
    "dy": 3,
    "wheel": 0,
-   "hex": "01070300"
+   "hex": "010700030000"
   },
   {
    "buttons": 0,
    "dx": -12,
    "dy": -9,
    "wheel": 0,
-   "hex": "00f4f700"
+   "hex": "00f4fff7ff00"
   },
   {
    "buttons": 5,
    "dx": 200,
    "dy": -200,
    "wheel": 3,
-   "hex": "057f8103"
+   "hex": "05c80038ff03"
   },
   {
    "buttons": 31,
    "dx": 127,
    "dy": -127,
    "wheel": 1,
-   "hex": "1f7f8101"
+   "hex": "1f7f0081ff01"
   },
   {
    "buttons": 31,
    "dx": -128,
    "dy": 128,
    "wheel": -1,
-   "hex": "1f817fff"
+   "hex": "1f80ff8000ff"
+  },
+  {
+   "buttons": 1,
+   "dx": 300,
+   "dy": -300,
+   "wheel": 0,
+   "hex": "012c01d4fe00"
+  },
+  {
+   "buttons": 1,
+   "dx": 5,
+   "dy": 7,
+   "wheel": 0,
+   "hex": "010500070000"
   }
  ],
  "uhid_keyboard": [

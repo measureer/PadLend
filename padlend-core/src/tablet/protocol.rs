@@ -655,10 +655,10 @@ mod tests {
             &[0x0C, 0x00, 0x01, 0x1D, 0x6B, 0x00, 0x01, 0x0D][..]
         );
         assert_eq!(&packet[8..21], b"PadLend Mouse");
-        assert_eq!(&packet[21..23], &[0x00, 0x3e][..]); // descLen u16 = 62
+        assert_eq!(&packet[21..23], &[0x00, 0x40][..]); // descLen u16 = 64（16 位轴）
         assert_eq!(&packet[23..], HID_MOUSE_DESCRIPTOR);
-        assert_eq!(HID_MOUSE_DESCRIPTOR.len(), 62);
-        assert_eq!(packet.len(), 1 + 2 + 2 + 2 + 1 + 13 + 2 + 62);
+        assert_eq!(HID_MOUSE_DESCRIPTOR.len(), 64);
+        assert_eq!(packet.len(), 1 + 2 + 2 + 2 + 1 + 13 + 2 + 64);
     }
 
     #[test]
@@ -688,7 +688,7 @@ mod tests {
         let packet = uhid_input(i64::from(UHID_MOUSE_ID), &report).unwrap();
         assert_eq!(
             packet,
-            vec![0x0D, 0x00, 0x01, 0x00, 0x04, 0x00, 0x01, 0x00, 0x00]
+            vec![0x0D, 0x00, 0x01, 0x00, 0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]
         );
         // uhid_report 就是 uhid_input 的别名
         assert_eq!(uhid_report(i64::from(UHID_MOUSE_ID), &report).unwrap(), packet);

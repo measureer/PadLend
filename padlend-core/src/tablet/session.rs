@@ -4861,8 +4861,8 @@ mod tests {
         let written = harness.session.sender_frame().expect("应当写出");
         assert_eq!(written, C::MAX_BATCH);
         assert_eq!(harness.session.pending_len(), 10 - C::MAX_BATCH);
-        // 每条鼠标报告是 UHID_INPUT：1 + 2 + 2 + 4 = 9 字节。
-        assert_eq!(socket.written().len(), 9 * C::MAX_BATCH);
+        // 每条鼠标报告是 UHID_INPUT：1 + 2 + 2 + 6 = 11 字节（2.6.7 起 16 位轴）。
+        assert_eq!(socket.written().len(), 11 * C::MAX_BATCH);
     }
 
     #[test]
@@ -4975,8 +4975,8 @@ mod tests {
         let written = harness.session.sender_frame().expect("应当写出");
         assert_eq!(written, 1);
         assert_eq!(socket.write_calls() - before, 1, "一条报文一次 write_all");
-        // 每条鼠标报告是 UHID_INPUT：1 + 2 + 2 + 4 = 9 字节。
-        assert_eq!(socket.written().len(), 9);
+        // 每条鼠标报告是 UHID_INPUT：1 + 2 + 2 + 6 = 11 字节（2.6.7 起 16 位轴）。
+        assert_eq!(socket.written().len(), 11);
         assert_eq!(harness.session.pending_len(), 2);
     }
     #[test]
