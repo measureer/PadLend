@@ -192,7 +192,12 @@ mod tests {
     #[test]
     fn desktop_adapter_refresh_is_idempotent_on_static_topology() {
         let adapter = DesktopAdapter::new(map_with_one_monitor());
+        // refresh 会枚举真实桌面（本机可能挂着多台显示器/虚拟屏），不能假设只有
+        // 一台：只断言「幂等」—— 连续刷新结果一致，且至少有一台。
         assert!(adapter.refresh().is_ok());
-        assert_eq!(adapter.monitors().len(), 1);
+        let first = adapter.monitors().len();
+        assert!(first >= 1, "刷新后至少要有一台显示器");
+        assert!(adapter.refresh().is_ok());
+        assert_eq!(adapter.monitors().len(), first, "静态拓扑下重复刷新应幂等");
     }
 }
