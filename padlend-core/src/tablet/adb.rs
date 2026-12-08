@@ -465,28 +465,29 @@ pub fn adb_server_port() -> u16 {
         .unwrap_or(PADLEND_ADB_SERVER_PORT)
 }
 
-/// 只有 adb 进程需要 `ADB_SERVER_SOCKET`：同一个 runner 也用来起 scrcpy-server 之类的
-/// 长驻进程，不能顺手改掉它们的网络行为。
-pub fn adb_server_socket_for(program: &str) -> Option<String> {
-    let stem = Path::new(program).file_stem()?.to_str()?.to_ascii_lowercase();
-    if stem != "adb" {
-        return None;
-    }
-    Some(format!("tcp:127.0.0.1:{}", adb_server_port()))
+/// 这个可执行文件是不是 adb（同一个 runner 也起 scrcpy-server 之类的长驻进程，
+/// 不能顺手给它们加 adb 的参数）。
+pub fn is_adb_program(program: &str) -> bool {
+    Path::new(program)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("adb"))
 }
 
 /// 给 Windows 子进程加上 CREATE_NO_WINDOW，避免弹出黑框。
 fn prepare_command(program: &str, args: &[String]) -> Command {
     let mut command = Command::new(program);
+    // 2.7.1：adb 一律用 `-P` 打自己的 server 端口（没有 server 时 adb 会在该端口
+    // 自动拉起），否则默认 5037 就会读到机器上别的 adb 的设备表。只靠
+    // `ADB_SERVER_SOCKET` 不够：adb 拒绝在非默认 socket 上自动起 server
+    // （"cannot start server on remote host"，2026-12-08 实测）。
+    // 用户显式设了 ADB_SERVER_SOCKET 就尊重用户，不再插 -P。
+    if std::env::var_os("ADB_SERVER_SOCKET").is_none() && is_adb_program(program) {
+        command.arg("-P");
+        command.arg(adb_server_port().to_string());
+    }
     command.args(args);
     command.env("MSYS_NO_PATHCONV", "1");
-    // 2.7.1：adb 一律连 PadLend 自己的 server，不读别人的设备表。用户显式设了
-    // ADB_SERVER_SOCKET 就尊重用户的选择。
-    if std::env::var_os("ADB_SERVER_SOCKET").is_none() {
-        if let Some(socket) = adb_server_socket_for(program) {
-            command.env("ADB_SERVER_SOCKET", socket);
-        }
-    }
     if std::env::var_os("PYTHONIOENCODING").is_none() {
         command.env("PYTHONIOENCODING", "utf-8");
     }
@@ -2141,38 +2142,38 @@ adb-AM4NBB5C23001691-xn14x2 (2)._adb-tls-connect._tcp device product:CGA-W00 mod
         force_server_ownership(None);
     }
 
-    /// 2.7.1：只有 adb 进程注入专用 server 端口，别的子进程不受影响。
+    /// 2.7.1：只有 adb 程序会被当成 adb，别的子进程不能被加 adb 参数。
     #[test]
-    fn only_adb_processes_get_the_dedicated_server_socket() {
-        let socket = adb_server_socket_for(
-            r"C:\Users\demo\AppData\Local\PadLend\vendor\adb\platform-tools\adb.exe",
-        )
-        .expect("adb.exe 必须注入 ADB_SERVER_SOCKET");
-        assert_eq!(socket, format!("tcp:127.0.0.1:{}", adb_server_port()));
-        let port = socket.rsplit(':').next().and_then(|text| text.parse::<u16>().ok());
-        assert_eq!(port, Some(adb_server_port()), "端口必须是专用端口");
-        assert!(adb_server_socket_for("adb").is_some(), "非 Windows 的 adb 也要注入");
-        assert!(adb_server_socket_for(r"C:\Windows\System32\cmd.exe").is_none());
-        assert!(adb_server_socket_for("scrcpy.exe").is_none());
+    fn only_adb_programs_are_detected() {
+        assert!(is_adb_program(
+            r"C:\Users\demo\AppData\Local\PadLend\vendor\adb\platform-tools\adb.exe"
+        ));
+        assert!(is_adb_program("adb"));
+        assert!(!is_adb_program(r"C:\Windows\System32\cmd.exe"));
+        assert!(!is_adb_program("scrcpy.exe"));
     }
 
-    /// 2.7.1：prepare_command 只给 adb 子进程加环境变量（用户显式指定时尊重用户）。
+    /// 2.7.1：prepare_command 给 adb 子进程插入 `-P <专用端口>`（用户显式指定时尊重用户）。
     #[test]
-    fn prepare_command_injects_the_socket_only_for_adb() {
+    fn prepare_command_pins_adb_to_the_dedicated_port() {
         if std::env::var_os("ADB_SERVER_SOCKET").is_some() {
             return;
         }
-        let key = std::ffi::OsStr::new("ADB_SERVER_SOCKET");
-        let adb = prepare_command("adb.exe", &[]);
-        assert!(
-            adb.get_envs().any(|(name, value)| name == key && value.is_some()),
-            "adb 子进程必须带上专用 server 端口"
-        );
-        let other = prepare_command("cmd.exe", &[]);
-        assert!(
-            !other.get_envs().any(|(name, _)| name == key),
-            "非 adb 子进程不该被改环境"
-        );
+        let adb = prepare_command("adb.exe", &["devices".to_string()]);
+        let args: Vec<String> = adb
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let port = adb_server_port().to_string();
+        assert_eq!(args.first().map(String::as_str), Some("-P"));
+        assert_eq!(args.get(1).map(String::as_str), Some(port.as_str()));
+        assert_eq!(args.get(2).map(String::as_str), Some("devices"));
+        let other = prepare_command("cmd.exe", &["/c".to_string()]);
+        let other_args: Vec<String> = other
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(!other_args.iter().any(|arg| arg == "-P"), "非 adb 子进程不该加 -P");
     }
 
     #[test]
