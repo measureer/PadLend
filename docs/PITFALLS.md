@@ -1805,3 +1805,16 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 如何验证 / 回归 | `cargo test --lib`（padlend-core）：629 passed / 10 ignored。新增 `foreign_offline_transports_are_hidden_from_the_list`（两条陌生 offline 不进列表、在线与 unauthorized 保留）、`remembered_offline_device_stays_in_the_list`（注册表记录 + offline entry 仍在且 `remembered=true`）。手工：`adb disconnect` 清掉三条残留后 `adb devices -l` 为空；用临时配置起引擎跑 `devices.scan` 返回空表；把平板正常连上后列表只出现它自己。 |
 | 版本 | 2.7.1（未发布） |
 | 教训 | **共享 daemon 里的隐式状态比任何文件都难删**：用户的「删数据」预期覆盖不到别人进程的内存表。清洗点应该放在**展示口**（scan 结果先问「这条是我们认识的吗」），而不是卸载脚本；直接铺界面等于把别人的运行时状态当自己的数据。**换架构前先算代价**：隔离 server 是更彻底的 acquire 面修复，但它把「终端 `adb shell` 能不能看到设备」也一并改掉，未验证的 USB 双 server 抢句柄风险更不值得为一个显示问题承担。 |
+
+## 53. 2.7.1：卸载清数据后快速穿屏「指针先冲到底部、再自己回拽到上边」（锚定入口误走纠偏宽限）（2026-12-08）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 2.7.0/2.7.1 升级时勾了「删除所有数据」之后：鼠标快速穿进平板，指针先被甩到屏幕底部，停手约 0.3 秒后又自己「拽」回上边沿的登记落点。慢速穿入无此现象。 |
+| 触发条件 | warp_ratio_state.json 缺失（卸载清数据 / 新装机）+ 2.7.0 沿边锚定生效 + 快速穿屏（手势 <0.3s 结束，尾巴位移落在 `ENTRY_FIX_ARM_GRACE_S` 宽限内，取消不了纠偏）。 |
+| 相关文件 | padlend-core/src/logic/router.rs（`enter_captured` 的 S1 snap 分支、`entry_fix_trusted` 赋值、`handle_captured` 的收手判定）；padlend-core/src/tablet/session.rs（`warp_ratio_state.json` 按 serial 落盘） |
+| 根因 | 回拽 = EntryFix 落点纠偏往回拉；收手判定把「开环落点可信」绑在 `trusted = warp_measured`（比例缓存是否存在）上。锚定入口的落点本来就是真值，没有开环误差可纠，比例丢失时却被当成不可信掉进 0.3s 宽限：快速穿屏的手停后纠偏开始拽。冲到底部本身是另一机制：入口 pin 报文预热 + 尾巴大计数被 `PointerVelocityControl` 放大 1.5~2 倍（PITFALLS 41/49），锚定只是拿掉了原先掩护它的沿边扫动，本轮不处理。 |
+| 修法 | `entry_fix_trusted = warp_measured || anchored`：S1 snap 分支置 `anchored=true`，用户一动纠偏立即让位。兜底入口（指针离边 >64px，如手动 Ctrl+Alt+S 返回后指针在屏中）保持原语义：比例缺失 → 宽限 → 纠偏 + 沿边轴自学习。 |
+| 如何验证 / 回归 | cargo test（padlend-core）：628 passed / 10 ignored。新增 `anchored_entry_yields_to_user_movement_without_learned_ratio`（比例未学习 + 真值离边 5px：用户一动 `entry_fix` 立即清空；时钟未走完宽限，旧实现必挂）。真机回归待做：快速从显示器穿入平板确认不再回拽（指针仍会被甩到底部停住 —— 那是 S5/ABS 的活）；`PADLEND_ROUTER_DEBUG=1` 应见 `cap.entry snap along ...` 与 `cap.fix cancel user-move ... trusted=true`。 |
+| 版本 | 2.7.1（未发布） |
+| 教训 | **「落点可信」与「比例缓存存在」是两回事**：纠偏的收手时机应跟着本次入口的误差来源走，而不是跟着一个只影响兜底路径的缓存走；warp_ratio_state.json 会被用户主动清掉，「比例未学习」必须是良性的初始态而不是降级态。**采纳调研建议前先过一遍现有守卫**：s1-s6 文档提议的「learn_warp_ratio 改学法线轴」没过撞边检查 —— 法线 warp 落点永远贴边、位移被 PointerController 夹边截断，`learn_warp_ratio` 现有的撞边守卫拒绝的正是这种样本；锚定路径根本不消费比例，兜底路径沿边计数大、落点 mid-edge 不撞边，现有学习能自愈，学习侧无需改。 |

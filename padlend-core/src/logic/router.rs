@@ -3290,6 +3290,8 @@ impl Router {
         };
         // 入口时的真值（None = 这次是"归零扫屏"进去的，学不了放大倍率）。
         let mut entry_truth: Option<(f64, f64)> = None;
+        // 2.7.1：沿边就地锚定是否成立（见下面 S1 分支与 entry_fix_trusted 的赋值）。
+        let mut anchored = false;
         if reason == "manual" {
             // 手动接管（Ctrl+Ctrl/托盘）不重同步：入口固定在平板边中点，
             // 估计器刚 reset 到中点，沿边无需长距离搬运；保持 2.5.0 的
@@ -3328,6 +3330,9 @@ impl Router {
                     } else {
                         entry_x = truth_x.clamp(0.0, estimator.raw_width() - 1.0);
                     }
+                    // 落点 == 真值位置：开环没有搬运误差可纠，纠偏按可信收手
+                    // （见下方 entry_fix_trusted 的赋值）。
+                    anchored = true;
                     rdebug!(
                         "cap.entry snap along truth=({truth_x:.1},{truth_y:.1}) gap={normal_gap:.1} landing=({entry_x:.1},{entry_y:.1}) warp_gain={warp_gain:.2}"
                     );
@@ -3426,7 +3431,13 @@ impl Router {
         inner.entry_user_counts = (0, 0);
         inner.entry_user_model = (0.0, 0.0);
         inner.entry_fix_synced = false;
-        inner.entry_fix_trusted = warp_measured;
+        // 2.7.1：就地锚定的入口也按可信收手。锚定落点直接取自真值，没有开环
+        // 搬运误差可纠；若只认 warp_ratio，「卸载清数据」把 warp_ratio_state.json
+        // 删掉后（或新装机）锚定入口会掉进 0.3s 宽限，快速穿屏的尾巴位移取消
+        // 不了纠偏，手一停指针就被拽回登记落点（用户看到「回拽」）。比例只影响
+        // 兜底 warp（指针离边 >64px）的增益，学习样本也来自兜底 warp，不该反过来
+        // 决定锚定入口的收手时机。
+        inner.entry_fix_trusted = warp_measured || anchored;
         // 2.6.0：burst 排空后读真值纠正落点（平板对位移有速度放大，开环到不了准）。
         self.start_entry_fix(
             inner,
@@ -7410,6 +7421,38 @@ mod tests {
             "不应沿 +x 搬动: {reports:?}"
         );
         assert!(estimator.synced(), "从真值出发后模型应标记为已对齐");
+    }
+
+    /// 2.7.1：锚定入口不需要「比例已学习」也按可信收手。
+    ///
+    /// 卸载勾「删除所有数据」会连 warp_ratio_state.json 一起删掉
+    /// （warp_measured=false）。锚定落点直接取自真值，没有开环搬运误差
+    /// 可纠；若 trusted 只认比例，锚定入口会掉进 0.3s 宽限，快速穿屏的
+    /// 尾巴位移取消不了纠偏，手一停指针就被拽回落点（「回拽」）。
+    #[test]
+    fn anchored_entry_yields_to_user_movement_without_learned_ratio() {
+        let rig = make_rig(test_config());
+        // 比例未学习（warp_ratio_state.json 被清 / 新装机）。
+        assert!(
+            rig.router.warp_ratio_for_test().is_none(),
+            "测试基线不应带已学比例"
+        );
+        // 入口边是平板左缘（x=0）；真值离边 5px、沿边在 y=200 → 就地锚定。
+        rig.session.set_pointer_truth(Some((5.0, 200.0)));
+        rig.desktop.set_cursor(Some((1919, 1000)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        assert!(rig.router.entry_fix_pending(), "入口之后应登记纠偏");
+        // 用户还在动（快速穿屏的尾巴）：时钟没走完宽限，锚定落点来自真值，
+        // 纠偏应立即收手，而不是等 0.3s 宽限过后往回落点拽。
+        rig.raw(6, 8);
+        rig.settle();
+        assert!(
+            !rig.router.entry_fix_pending(),
+            "无比例时锚定入口也应可信：用户一动纠偏就应收手，不往回落点拽"
+        );
     }
 
     /// 没有真值通道的设备（HarmonyOS）不能走"归零扫屏"：那串 7 计数报文会把

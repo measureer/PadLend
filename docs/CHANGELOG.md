@@ -8,11 +8,14 @@
 
 - **设备列表里凭空多出 3 台「设备」，卸载时勾「删除所有数据」也清不掉**：本机 `127.0.0.1:5037` 上常驻着另一套 adb server（`C:\Program Files (x86)\pcsuite\adb_41\adb.exe`，2026-12-01 就起来了）。设备表在 **server 进程的内存**里，不在 PadLend 的文件里：卸载钩子删 `%APPDATA%\PadLend` / `%LOCALAPPDATA%\PadLend` 是干净的（连 `devices.json` 都没有），但对方进程里三条 offline 网络 transport 一直挂着；PadLend 的 adb 客户端默认连 5037，就把它们原样列进设备页，其中一条握手读到过 `product:CGA-W00`，前端 `model || serial` 显示成「CGA W00」，另外两条只剩 `IP:端口`。
 - 修法：① `publish_devices` 做归属过滤，丢弃「非注册表、非当前配置、无 locate 结论」的 **offline** 条目；在线 / unauthorized 照旧显示，不丢授权提示。② 注册表认识的 scan 行 `remembered` 置 true，离线时显示「已记住」而非灰色 offline。③ 那三条残留当场用 `adb disconnect` 清掉。**未改 adb server 隔离**（考虑过 `-P 5038` 独立 server，实测可行；但两个 server 抢同一台 USB 设备的句柄未验证、首次向导只走 USB，且几十条手工排障命令都要改写，代价不值）。
+- **快速穿进平板后指针先被甩到底部、停手后又自己「拽」回上边（升级时勾「删除所有数据」后出现）**：入口纠偏（EntryFix）的收手判定把「落点可信」绑在 warp_ratio_state.json（按 serial 落盘的入口实测比例）上；卸载清数据把它删掉后，2.7.0 刚改成就地锚定的入口 —— 落点本身就是指针真值、没有开环搬运误差可纠 —— 也掉进「比例未学习」的 0.3 秒宽限（`ENTRY_FIX_ARM_GRACE_S`）：快速穿屏的尾巴位移落在宽限内、取消不了纠偏，手一停它就按 60ms/条把指针从底部拽回登记落点。修法：就地锚定的入口一律按可信收手（`entry_fix_trusted = warp_measured || anchored`），用户一动纠偏立即让位；比例只影响兜底 warp（指针离边 >64px）的增益，语义不变。冲到底部本身是另一件事：入口 pin 报文预热 + 穿屏尾巴的大计数被 Android 指针加速放大 1.5~2 倍（PITFALLS 41/49；2.6.7 试修被回退），本轮不动，治本走 S5 双设备 ABS。附带核实（不改代码）：调研建议的「learn_warp_ratio 改学法线轴」不可行 —— 法线 warp 落点永远贴边、位移被 PointerController 夹边截断，`learn_warp_ratio` 现有的撞边守卫拒绝的正是这种样本；锚定路径不消费比例，兜底路径沿边计数大、落点 mid-edge 不撞边，现有学习能自愈。
 
 ### 验证
 
 - `cargo test --lib`（padlend-core）：629 passed / 10 ignored。新增 `foreign_offline_transports_are_hidden_from_the_list`、`remembered_offline_device_stays_in_the_list`。
 - 本机：`adb disconnect` 清掉那三条后 `adb devices -l` 为空；用临时配置起引擎跑 `devices.scan` 返回空表。
+- `cargo test`（padlend-core）：628 passed / 10 ignored，新增 `anchored_entry_yields_to_user_movement_without_learned_ratio`（比例未学习 + 真值在边上：用户一动 `entry_fix` 立即清空，不再走宽限回拽；假时钟停在宽限内，旧实现必挂）。
+- 真机回归待做：快速从显示器穿入平板，确认不再回拽（指针仍会被甩到底部停住 —— 那是 S5 的活）；`PADLEND_ROUTER_DEBUG=1` 应见 `cap.entry snap along ...` 与 `cap.fix cancel user-move ... trusted=true`。
 
 ## [2.7.0] — 2026-12-08（未发布）
 
