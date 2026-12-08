@@ -2,6 +2,22 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.7.0] — 2026-12-08（未发布）
+
+### 修复
+
+- **从显示器右下角穿进平板时，指针先沿上边沿从左扫到右，进入瞬间加速度被放大数倍（漂移）**：入口点由 PC 光标在显示器边上的位置绝对映射得到（右下角 ⇒ (3199,0)），而平板指针停在上次出口的 (0,0)，UHID 只能发相对报文 —— 3199px 的沿边差被拆成 74 条 7 计数报文，约 0.15s 内连发，Android 的速度估计把它当成满速甩动（约 2 倍放大，并延续到进入后的 40–100ms 位移）。修法（S1）：有指针真值且真值与入口边法线距离 ≤ `ENTRY_ALONG_SNAP_NORMAL_PX`(64) 时，入口目标的沿边轴改用真值，只走法线轴 warp + pin；其余情况保持原绝对映射。代价是有意放弃「入口点与推入位置成比例」（DESIGN AC3.2）—— 入口不再可见地扫动，比例只在一次穿屏内可感知。
+
+### 新增
+
+- 常数 `ENTRY_ALONG_SNAP_NORMAL_PX`(64.0)。
+- Router 调试日志新增 `cap.entry snap along truth=... gap=... landing=...`。
+
+### 验证
+
+- `cargo test`（padlend-core）：625 passed / 10 ignored。新增 `entry_snaps_along_to_pointer_truth_when_pointer_is_on_the_edge`；`entry_uses_pointer_truth_instead_of_home_pin` 断言不变。
+- **真机回归待做**：从显示器右下角穿入确认指针直接出现在入口边、进入后不再漂；从平板左上角穿回仍回到原位置。
+
 ## [2.6.8] — 2026-12-07
 
 ### 回退

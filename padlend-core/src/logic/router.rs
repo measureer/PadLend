@@ -3258,7 +3258,7 @@ impl Router {
                 cursor_y = round_ties_even_i32((tablet.top + tablet.bottom) / 2.0);
             }
         }
-        let (entry_x, entry_y) = tablet_entry_point(
+        let (mut entry_x, mut entry_y) = tablet_entry_point(
             &segment,
             &tablet,
             f64::from(cursor_x),
@@ -3309,10 +3309,34 @@ impl Router {
                 estimator.sync_to(truth_x, truth_y);
                 entry_truth = Some((truth_x, truth_y));
                 inner.truth_seen = true;
-                rdebug!(
-                    "cap.entry truth=({truth_x:.1},{truth_y:.1}) target=({entry_x},{entry_y}) warp_gain={warp_gain:.2} ratio={:?}",
-                    inner.warp_ratio
-                );
+                // 2.7.0（S1）：指针确实停在入口边上时，沿边轴就地锚定。
+                //
+                // 入口目标本来由 PC 光标在显示器边上的位置绝对映射得到，平板指针
+                // 却停在上一次出口把它顶住的边上，两者沿边可以相差整条宽度。UHID
+                // 只能发相对报文，于是入口会把这段差拆成几十条报文沿边扫过去
+                // （PITFALLS 51）。有真值且指针就在边上时，沿边轴直接取真值，只走
+                // 法线轴：入口没有可见的扫动，也不会把 Android 的速度估计加热成
+                // 进入后几百毫秒的加速放大。
+                let normal_gap = if entry_edge.is_vertical() {
+                    (entry_x - truth_x).abs()
+                } else {
+                    (entry_y - truth_y).abs()
+                };
+                if normal_gap <= C::ENTRY_ALONG_SNAP_NORMAL_PX {
+                    if entry_edge.is_vertical() {
+                        entry_y = truth_y.clamp(0.0, estimator.raw_height() - 1.0);
+                    } else {
+                        entry_x = truth_x.clamp(0.0, estimator.raw_width() - 1.0);
+                    }
+                    rdebug!(
+                        "cap.entry snap along truth=({truth_x:.1},{truth_y:.1}) gap={normal_gap:.1} landing=({entry_x:.1},{entry_y:.1}) warp_gain={warp_gain:.2}"
+                    );
+                } else {
+                    rdebug!(
+                        "cap.entry truth=({truth_x:.1},{truth_y:.1}) target=({entry_x},{entry_y}) gap={normal_gap:.1} warp_gain={warp_gain:.2} ratio={:?}",
+                        inner.warp_ratio
+                    );
+                }
                 Vec::new()
             } else if estimator.synced {
                 // 2.6.6：空闲期 sync_pointer_truth 已经把模型钉在真值上，直接用
@@ -7347,6 +7371,43 @@ mod tests {
             (estimator.y - 1740.0).abs() < 1e-9,
             "入口 y 应为 1740，实得 {}",
             estimator.y
+        );
+        assert!(estimator.synced(), "从真值出发后模型应标记为已对齐");
+    }
+
+    /// 2.7.0（S1）：指针停在入口边上时，入口沿边轴就地锚定。
+    ///
+    /// 用户从平板左上角穿出、再从 PC 右下角推回来时，PC 侧的绝对映射入口在
+    /// (3199, 0)，平板指针却停在 (0,0)。旧实现把 3199px 的沿边差拆成 ~74 条
+    /// 7 计数报文在 ~0.15s 内连发（PITFALLS 51）—— 用户看到指针先沿上边沿从
+    /// 左扫到右。指针真值就在入口边上（法线 5px）时，沿边目标直接用真值，
+    /// 只走法线轴，入口 burst 里不应出现任何沿边位移。
+    #[test]
+    fn entry_snaps_along_to_pointer_truth_when_pointer_is_on_the_edge() {
+        let rig = make_rig(test_config());
+        // 入口边是平板左缘（x=0）；真值离边 5px、沿边在 y=200。
+        rig.session.set_pointer_truth(Some((5.0, 200.0)));
+        rig.desktop.set_cursor(Some((1919, 1000)));
+        rig.raw(5, 0);
+        assert_eq!(rig.router.state(), State::Arming, "应先进入 ARMING");
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        let estimator = rig.router.estimator().expect("应有估计器");
+        assert!(
+            (estimator.y - 200.0).abs() < 1e-9,
+            "沿边轴应就地锚定在真值 200，实得 {}",
+            estimator.y
+        );
+        let reports = rig.reports();
+        assert!(
+            reports.iter().all(|report| report.2 == 0),
+            "入口 burst 不应有沿边位移（旧实现会从 0 扫到 3199）: {reports:?}"
+        );
+        // 法线轴只差 5px（不到 1 个计数），余下只有 pin 的负计数。
+        assert!(
+            reports.iter().map(|report| report.1).sum::<i32>() <= 0,
+            "不应沿 +x 搬动: {reports:?}"
         );
         assert!(estimator.synced(), "从真值出发后模型应标记为已对齐");
     }

@@ -1779,3 +1779,16 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 如何验证 / 回归 | `git diff 955a736^ -- padlend-core` 应只剩 `ports.rs` 与版本号；`cargo test`（padlend-core）624 passed / 10 ignored、`src-tauri` 9/2、npm 95/16。真机应回到 2.6.6 的手感。 |
 | 版本 | 2.6.8（回退 2.6.7） |
 | 教训 | **一次改三件耦合的事，真机一差就只能整体回退**：报告位宽、拆包策略、入口延迟应该分三次发测试包，各自单独验证。**「延迟发送」在输入路径上是高风险的**：用户对「迟钝」的容忍度低于对「飘」的容忍度，任何入口抑制都要先确认手感。**学习出来的比例是绑定在那套发送策略上的**（7 计数拆包 × 2ms），换拆包策略等于让旧比例失效，必须同时失效重学。 |
+
+## 51. 2.7.0：从 PC 右下角穿进平板时，指针先沿上边沿从左扫到右，进入瞬间还「飘」（入口沿边轴绝对映射被拆成 74 条相对报文）（2026-12-08）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 平板竖放在显示器下方。鼠标从平板左上角穿回 PC，再从显示器右下角推回平板时，平板指针先贴着上边沿从左上角快速扫到右上角，然后才向下；进入后头几百毫秒的位移被放大数倍（漂移）。 |
+| 触发条件 | 上一次从平板穿出时停在靠角位置（实测 (0,0)），这次从显示器边的远端压线进入。沿边差 = 平板边长 − 上次出口的沿边坐标，差值越大扫得越远。 |
+| 相关文件 | padlend-core/src/logic/geometry.rs（`tablet_entry_point` 742）；padlend-core/src/logic/router.rs（`enter_captured` 入口点计算与三分支、`warp_to_entry`/`warp_to_calibrated`/`edge_settle_delta`）；padlend-core/src/constants.rs（`ENTRY_ALONG_SNAP_NORMAL_PX`、`ENTRY_PIN_REPORTS`、`CALIBRATION_PIN_STEP`、`SEND_PACE_S`） |
+| 根因 | 入口点由 PC 光标在显示器边上的位置**绝对映射**得到：屏幕右下角即入口 (3199,0)。而平板指针真实位置在上一次出口处 (0,0)，UHID 只能发**相对**报文 —— 3199px 的沿边差必须真的走一遍。`warp_to_calibrated` 按 7 计数/条拆包、flusher 2ms/条 ⇒ 515 计数 = 74 条 (7,0) + 4 条 pin (0,-7)，约 0.156s、峰值 ≈21,700 逻辑px/s。Android 的 `PointerVelocityControl` 按约 100ms 的报文间隔估速，看到这串就是「满速甩动」：有效比例锁在 warp_ratio=6.2074，而慢速线性是 3.06 px/计数 ⇒ 约 2 倍放大，并延续到 warp 结束后 40–100ms 的用户位移（用户感知为「进入瞬间加速度被放大数倍、漂移」）。2.6.6 之后更明显，是因为 ExitGate 把出口钉在边上 ±2px、`queue_mouse` 合并让模型≈真实，每次的沿边差都是固定的一整条边。 |
+| 修法 | S1「沿边轴就地锚定」：`enter_captured` 拿到指针真值、且真值与入口边的法线距离 ≤ `ENTRY_ALONG_SNAP_NORMAL_PX`(64) 时，把入口目标的沿边轴改成真值的沿边坐标，只走法线轴 warp + pin；无真值/真值过期/法线距离过大时保持原来的绝对映射（日志 `cap.entry snap along` 与 `cap.entry truth ... gap=` 可区分）。不新增状态、不改出口、不动 EntryFix。代价是有意放弃 DESIGN AC3.2「入口点与出口位置成比例」（入口不再可见地扫动，比例只在一次穿屏内可感知）。 |
+| 如何验证 / 回归 | cargo test（padlend-core）：625 passed / 10 ignored。新增 `entry_snaps_along_to_pointer_truth_when_pointer_is_on_the_edge`（真值 (5,200)、PC 光标 (1919,1000)：入口 burst 无任何 dy、模型 y=200、只有 pin 的负 x）。既有 `entry_uses_pointer_truth_instead_of_home_pin`（真值离边 500px）仍走旧路径且断言不变。**真机回归待做**：平板放在显示器下方，从显示器右下角穿入，看指针是否直接出现在入口边上（不再沿上边沿扫）、进入后头 300ms 是否还飘；`PADLEND_ROUTER_DEBUG=1` 看 `cap.entry snap along ... gap=5.0`。 |
+| 版本 | 2.7.0（未发布） |
+| 教训 | **相对报文设备上的「绝对定位」是伪概念**：入口点可以按 PC 侧位置算出来，但平板指针不能瞬移过去，只能把差值真的走过去；差值越大，走的时间越长、越像甩动。沿边轴本来就没有「用户想去哪」的信息 —— 只有当指针确实停在入口边上时（真值可证），它才是可以就地保留的量。另外，**2.6.6 的出口钉死把原来随机的沿边差变成固定的一整条边**：修好一个抖动，可能把一个一直被掩盖的确定性路径暴露成可见缺陷。 |
