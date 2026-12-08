@@ -2,7 +2,7 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
-## [2.7.1] — 2026-12-08（未发布）
+## [2.7.1] — 2026-12-08
 
 ### 修复
 
@@ -15,7 +15,7 @@
 - `cargo test --lib`（padlend-core）：629 passed / 10 ignored。新增 `foreign_offline_transports_are_hidden_from_the_list`、`remembered_offline_device_stays_in_the_list`。
 - 本机：`adb disconnect` 清掉那三条后 `adb devices -l` 为空；用临时配置起引擎跑 `devices.scan` 返回空表。
 - `cargo test`（padlend-core）：628 passed / 10 ignored，新增 `anchored_entry_yields_to_user_movement_without_learned_ratio`（比例未学习 + 真值在边上：用户一动 `entry_fix` 立即清空，不再走宽限回拽；假时钟停在宽限内，旧实现必挂）。
-- 真机回归待做：快速从显示器穿入平板，确认不再回拽（指针仍会被甩到底部停住 —— 那是 S5 的活）；`PADLEND_ROUTER_DEBUG=1` 应见 `cap.entry snap along ...` 与 `cap.fix cancel user-move ... trusted=true`。
+- 真机回归：实测快速从显示器穿入平板，手一停不再回拽（指针仍会被甩到底部停住 —— 那是 S5 的活，未动）；`PADLEND_ROUTER_DEBUG=1` 应见 `cap.entry snap along ...` 与 `cap.fix cancel user-move ... trusted=true`。
 
 ## [2.7.0] — 2026-12-08（未发布）
 
