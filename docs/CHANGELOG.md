@@ -2,6 +2,22 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.7.1] — 2026-12-08（未发布）
+
+### 修复
+
+- **设备列表里凭空多出 3 台「设备」，卸载时勾「删除所有数据」也清不掉**：本机 `127.0.0.1:5037` 上常驻着另一套 adb server（`C:\Program Files (x86)\pcsuite\adb_41\adb.exe`，2026-12-01 就起来了）。PadLend 的 adb 客户端默认连 5037，读到的其实是对方的设备表：三条 offline 网络 transport 被原样列进设备页，其中一条握手读到过 `product:CGA-W00`，前端 `model || serial` 就把它显示成「CGA W00」，另外两条只剩 `IP:端口`。卸载钩子删 `%APPDATA%\PadLend` / `%LOCALAPPDATA%\PadLend` 是对的，但删不掉别人进程内存里的表。
+- 修法：① 引擎所有 adb 子进程注入 `ADB_SERVER_SOCKET=tcp:127.0.0.1:5038`，PadLend 跑自己的 server（`PADLEND_ADB_SERVER_PORT` 可覆盖；用户显式设了该变量则尊重用户；server 归属探测改探 5038，退出只 kill 自己的 server）；② `publish_devices` 兜底过滤：非注册表、非当前配置、无 locate 结论的 offline 条目不再进列表（在线 / unauthorized 照旧显示，授权提示不能丢）；③ 注册表认识的 scan 行 `remembered` 置 true，离线时显示「已记住」而非灰色 offline。
+
+### 新增
+
+- `padlend-core/src/tablet/adb.rs`：`PADLEND_ADB_SERVER_PORT`(5038)、`ADB_SERVER_PORT_ENV`、`adb_server_port()`、`adb_server_socket_for()`。
+
+### 验证
+
+- `cargo test --lib`（padlend-core）：629 passed / 10 ignored。新增 `foreign_offline_transports_are_hidden_from_the_list`、`remembered_offline_device_stays_in_the_list`、`only_adb_processes_get_the_dedicated_server_socket`、`prepare_command_injects_the_socket_only_for_adb`。
+- 本机已用 `adb disconnect` 清掉那三条残留；新包启动后 5038 上是 PadLend 自己的 server，5037 上的 pcsuite server 不再被读。
+
 ## [2.7.0] — 2026-12-08（未发布）
 
 ### 修复
