@@ -1159,6 +1159,46 @@ mod tests {
         assert_eq!(first["online"], true);
     }
 
+    /// 2.7.1：别的 adb server 留下的 offline transport 不再进列表（用户实测 3 行）。
+    #[test]
+    fn foreign_offline_transports_are_hidden_from_the_list() {
+        let engine = engine_for("foreign-offline");
+        let entries = vec![
+            crate::tablet::adb::DeviceEntry::new("192.168.67.129:33951", "offline"),
+            crate::tablet::adb::DeviceEntry::new("192.168.67.129:36555", "offline"),
+            crate::tablet::adb::DeviceEntry::new("10.0.0.9:5555", "device"),
+            crate::tablet::adb::DeviceEntry::new("USB123", "unauthorized"),
+        ];
+        let listed = engine.publish_devices(&entries, "");
+        let serials: Vec<&str> = listed
+            .iter()
+            .filter_map(|item| item["serial"].as_str())
+            .collect();
+        assert!(!serials.contains(&"192.168.67.129:33951"));
+        assert!(!serials.contains(&"192.168.67.129:36555"));
+        assert!(serials.contains(&"10.0.0.9:5555"), "在线设备必须保留");
+        assert!(
+            serials.contains(&"USB123"),
+            "未授权 USB 要留着，用户才看得到授权提示"
+        );
+    }
+
+    /// 2.7.1：注册表记住的设备即使 offline 也留在列表里（过滤只针对陌生条目）。
+    #[test]
+    fn remembered_offline_device_stays_in_the_list() {
+        let engine = engine_for("remembered-offline");
+        let serial = "10.0.0.5:5555";
+        engine
+            .with_registry(|registry| registry.upsert(serial, "", "CGA W00", "", "", "test"))
+            .expect("应写入设备记录");
+        let listed = engine.publish_devices(&[crate::tablet::adb::DeviceEntry::new(serial, "offline")], "");
+        let row = listed
+            .iter()
+            .find(|item| item["serial"] == serial)
+            .expect("记住的设备必须留在列表里");
+        assert_eq!(row["remembered"], true);
+    }
+
     #[test]
     fn engine_state_shape_when_idle() {
         let engine = engine_for("state");

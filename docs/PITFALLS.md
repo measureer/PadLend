@@ -1792,3 +1792,16 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 如何验证 / 回归 | cargo test（padlend-core）：625 passed / 10 ignored。新增 `entry_snaps_along_to_pointer_truth_when_pointer_is_on_the_edge`（真值 (5,200)、PC 光标 (1919,1000)：入口 burst 无任何 dy、模型 y=200、只有 pin 的负 x）。既有 `entry_uses_pointer_truth_instead_of_home_pin`（真值离边 500px）仍走旧路径且断言不变。**真机回归待做**：平板放在显示器下方，从显示器右下角穿入，看指针是否直接出现在入口边上（不再沿上边沿扫）、进入后头 300ms 是否还飘；`PADLEND_ROUTER_DEBUG=1` 看 `cap.entry snap along ... gap=5.0`。 |
 | 版本 | 2.7.0（未发布） |
 | 教训 | **相对报文设备上的「绝对定位」是伪概念**：入口点可以按 PC 侧位置算出来，但平板指针不能瞬移过去，只能把差值真的走过去；差值越大，走的时间越长、越像甩动。沿边轴本来就没有「用户想去哪」的信息 —— 只有当指针确实停在入口边上时（真值可证），它才是可以就地保留的量。另外，**2.6.6 的出口钉死把原来随机的沿边差变成固定的一整条边**：修好一个抖动，可能把一个一直被掩盖的确定性路径暴露成可见缺陷。 |
+
+## 52. 2.7.1：设备列表凭空多出 3 台，卸载时选「删除所有数据」也清不掉（共用机器上别人的 adb server 设备表）（2026-12-08）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 2.7.0 装完、卸载旧版时勾了「删除应用数据」，设备页仍有 3 行：两条只有 `192.168.67.129:33951` / `:34835`，一条显示「CGA W00」（`…:36555`），全部 offline；`%APPDATA%\PadLend` 里却连 `devices.json` 都没有。 |
+| 触发条件 | 机器上已有别的 adb server 占着 `127.0.0.1:5037`：本例是 `C:\Program Files (x86)\pcsuite\adb_41\adb.exe`（2026-12-01 18:34 就已启动）。PadLend 的 adb 客户端默认连 5037，于是读的是**对方的设备表**。 |
+| 相关文件 | padlend-core/src/tablet/adb.rs（`prepare_command`、`server_listening`、`PADLEND_ADB_SERVER_PORT`）；padlend-core/src/service/engine.rs（`publish_devices`）；src/features/devices/DevicesPage.tsx（`device.model \|\| serial`） |
+| 根因 | 设备表在 adb **server 进程的内存**里，不在 PadLend 的文件里：卸载钩子（installer-hooks.nsh:31-38）删目录删得很干净，但那个常驻的第三方 server 进程不会重启，它的 offline TCP transport（TCP 已连、握手没完成）就一直挂在表里。PadLend 把 `adb devices` 结果原样列进「设备」页，于是三行凭空出现；其中 `:36555` 握手读到过 `product:CGA-W00 model:CGA_W00`，前端按 `model \|\| serial` 显示成「CGA W00」，另两条没有 banner 就只剩 IP:端口。 |
+| 修法 | ① 引擎自己的 adb 进程统统注入 `ADB_SERVER_SOCKET=tcp:127.0.0.1:5038`（`prepare_command` 只对 adb 程序注入，用户显式设了该变量则尊重用户；端口可用 `PADLEND_ADB_SERVER_PORT` 覆盖），server 归属探测也改探 5038，退出时只 kill 自己的 server。② 列表兜底：`publish_devices` 丢弃「非注册表 / 非当前配置 / 无 locate 结论」的 offline 条目（在线、unauthorized 等仍显示，用户要看得到授权提示）。③ 顺手修：注册表认识的 scan 行 `remembered` 置 true，离线时显示「已记住」而不是灰色 offline。 |
+| 如何验证 / 回归 | `cargo test --lib`（padlend-core）：629 passed / 10 ignored。新增 `foreign_offline_transports_are_hidden_from_the_list`、`remembered_offline_device_stays_in_the_list`、`only_adb_processes_get_the_dedicated_server_socket`、`prepare_command_injects_the_socket_only_for_adb`。手工：`adb devices -l` 应为空；跑新包后 5038 上有 PadLend 的 server、5037 上仍是 pcsuite 的 server，两边互不可见；退出 PadLend 后 5038 消失、5037 仍在。 |
+| 版本 | 2.7.1（未发布） |
+| 教训 | **共享 daemon 里的隐式状态比任何文件都难删**：用户的「删数据」预期覆盖不到别人进程的内存表，产品必须自己隔离 acquire 面（独立 socket），而不是指望卸载脚本。**列表的「来源」要可归属**：scan 结果直接铺到界面，等于把别人的运行时状态当自己的数据展示；显示前至少要问一句「这条是我们认识的吗」。 |

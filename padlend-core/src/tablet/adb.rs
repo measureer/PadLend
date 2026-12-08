@@ -29,8 +29,14 @@ pub const STATE_OFFLINE: &str = "offline";
 /// Windows 上 adb 对未授权设备的另一种状态串（两个 token）。
 pub const STATE_NO_PERMISSIONS: &str = "no permissions";
 
-/// adb 默认的 server 端口。
-const ADB_SERVER_DEFAULT_PORT: u16 = 5037;
+/// PadLend 专用的 adb server 端口（adb 自带的默认端口是 5037，2.7.1 起不再共用）。
+///
+/// 绝不能跟机器上别的 adb（pcsuite、Android Studio、用户终端里的 `adb start-server`）
+/// 挤 5037：共用 server 就是共用设备表，别人留下的 offline transport 会原样出现在
+/// PadLend 的「设备」页里，连「卸载时删除所有数据」都删不掉（2.7.0 用户实测 3 行）。
+pub const PADLEND_ADB_SERVER_PORT: u16 = 5038;
+/// 覆盖专用端口的调试变量（多实例 / 端口冲突时用）。
+pub const ADB_SERVER_PORT_ENV: &str = "PADLEND_ADB_SERVER_PORT";
 /// 退出时 kill-server 必须快：外壳只等引擎 8s，不能给它 8s 的默认上限。
 const ADB_KILL_SERVER_TIMEOUT_S: f64 = 2.0;
 /// 参数里需要打码的子命令（配对码不能进日志）。
@@ -450,11 +456,37 @@ pub trait AdbRunner: Send + Sync + fmt::Debug {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemRunner;
 
+/// PadLend 的 adb server 端口（`PADLEND_ADB_SERVER_PORT` 可覆盖，非正整数回落默认值）。
+pub fn adb_server_port() -> u16 {
+    std::env::var(ADB_SERVER_PORT_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|port| *port > 0)
+        .unwrap_or(PADLEND_ADB_SERVER_PORT)
+}
+
+/// 只有 adb 进程需要 `ADB_SERVER_SOCKET`：同一个 runner 也用来起 scrcpy-server 之类的
+/// 长驻进程，不能顺手改掉它们的网络行为。
+pub fn adb_server_socket_for(program: &str) -> Option<String> {
+    let stem = Path::new(program).file_stem()?.to_str()?.to_ascii_lowercase();
+    if stem != "adb" {
+        return None;
+    }
+    Some(format!("tcp:127.0.0.1:{}", adb_server_port()))
+}
+
 /// 给 Windows 子进程加上 CREATE_NO_WINDOW，避免弹出黑框。
 fn prepare_command(program: &str, args: &[String]) -> Command {
     let mut command = Command::new(program);
     command.args(args);
     command.env("MSYS_NO_PATHCONV", "1");
+    // 2.7.1：adb 一律连 PadLend 自己的 server，不读别人的设备表。用户显式设了
+    // ADB_SERVER_SOCKET 就尊重用户的选择。
+    if std::env::var_os("ADB_SERVER_SOCKET").is_none() {
+        if let Some(socket) = adb_server_socket_for(program) {
+            command.env("ADB_SERVER_SOCKET", socket);
+        }
+    }
     if std::env::var_os("PYTHONIOENCODING").is_none() {
         command.env("PYTHONIOENCODING", "utf-8");
     }
@@ -714,9 +746,17 @@ enum Probe {
 }
 
 /// adb server 是否已经在监听（对应 Python 的 _server_listening）。
+///
+/// 探的是 PadLend 自己的端口：归属只对「我们会不会 kill 掉它」负责，
+/// 5037 上有没有别人的 server 跟这个判断无关。
 pub fn server_listening() -> bool {
+    server_listening_on(adb_server_port())
+}
+
+/// 探测指定端口上是否已有 server。
+fn server_listening_on(port: u16) -> bool {
     use std::net::{SocketAddr, TcpStream};
-    let address = SocketAddr::from(([127, 0, 0, 1], ADB_SERVER_DEFAULT_PORT));
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
 }
 
@@ -2099,6 +2139,40 @@ adb-AM4NBB5C23001691-xn14x2 (2)._adb-tls-connect._tcp device product:CGA-W00 mod
         assert!(!adb.kill_server());
         assert!(runner.calls().is_empty());
         force_server_ownership(None);
+    }
+
+    /// 2.7.1：只有 adb 进程注入专用 server 端口，别的子进程不受影响。
+    #[test]
+    fn only_adb_processes_get_the_dedicated_server_socket() {
+        let socket = adb_server_socket_for(
+            r"C:\Users\demo\AppData\Local\PadLend\vendor\adb\platform-tools\adb.exe",
+        )
+        .expect("adb.exe 必须注入 ADB_SERVER_SOCKET");
+        assert_eq!(socket, format!("tcp:127.0.0.1:{}", adb_server_port()));
+        let port = socket.rsplit(':').next().and_then(|text| text.parse::<u16>().ok());
+        assert_eq!(port, Some(adb_server_port()), "端口必须是专用端口");
+        assert!(adb_server_socket_for("adb").is_some(), "非 Windows 的 adb 也要注入");
+        assert!(adb_server_socket_for(r"C:\Windows\System32\cmd.exe").is_none());
+        assert!(adb_server_socket_for("scrcpy.exe").is_none());
+    }
+
+    /// 2.7.1：prepare_command 只给 adb 子进程加环境变量（用户显式指定时尊重用户）。
+    #[test]
+    fn prepare_command_injects_the_socket_only_for_adb() {
+        if std::env::var_os("ADB_SERVER_SOCKET").is_some() {
+            return;
+        }
+        let key = std::ffi::OsStr::new("ADB_SERVER_SOCKET");
+        let adb = prepare_command("adb.exe", &[]);
+        assert!(
+            adb.get_envs().any(|(name, value)| name == key && value.is_some()),
+            "adb 子进程必须带上专用 server 端口"
+        );
+        let other = prepare_command("cmd.exe", &[]);
+        assert!(
+            !other.get_envs().any(|(name, _)| name == key),
+            "非 adb 子进程不该被改环境"
+        );
     }
 
     #[test]

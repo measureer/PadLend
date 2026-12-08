@@ -23,7 +23,7 @@ use crate::constants as C;
 use crate::logic::geometry::{clamp_scale, Edge, EdgeSegment, MonitorInfo, Placement, Rect};
 use crate::logic::ports::{DesktopAdapter, MaskAdapter};
 use crate::logic::router::{CaptureHotkey, DesktopPort, DeviceFacts, MaskPort, Router, SessionPort};
-use crate::tablet::adb::{Adb, AdbApi, AdbErrorCode, DeviceEntry};
+use crate::tablet::adb::{Adb, AdbApi, AdbErrorCode, DeviceEntry, STATE_OFFLINE};
 use crate::tablet::locator;
 use crate::tablet::mdns::MdnsService;
 use crate::tablet::session::{SessionBuilder, TabletSession};
@@ -1664,7 +1664,7 @@ impl Engine {
     /// 广播设备列表（Python `_publish_devices`）。
     pub fn publish_devices(&self, entries: &[DeviceEntry], error: &str) -> Vec<Value> {
         let current = lock(&self.config).device.serial.trim().to_string();
-        let located = lock(&self.located).clone();
+        let located_map = lock(&self.located).clone();
         let mut devices: Vec<Value> = Vec::new();
         let mut seen_serials: Vec<String> = Vec::new();
         let mut seen_ids: Vec<String> = Vec::new();
@@ -1708,11 +1708,22 @@ impl Engine {
                     };
                 }
             }
-            let mut dto = serializers::device_entry_dict(entry);
-            let located_entry = record
+            let located = record
                 .as_ref()
-                .and_then(|record| located_for(&located, record))
-                .or_else(|| located.get(&serial).cloned());
+                .and_then(|record| located_for(&located_map, record))
+                .or_else(|| located_map.get(&serial).cloned());
+            // 别人的 adb server 塞进来的 offline transport（2.7.1）：既不是我们记住的
+            // 设备，也不是当前配置的那台，更连不上——留在列表里只会在界面凭空多出几行。
+            // 在线 / 未授权 / 连不上但有结论的设备照旧列出，用户要看得到授权提示。
+            let ours = record.is_some()
+                || current == serial
+                || located.is_some()
+                || !entry.state.trim().eq_ignore_ascii_case(STATE_OFFLINE);
+            if !ours {
+                continue;
+            }
+            let mut dto = serializers::device_entry_dict(entry);
+            let located_entry = located;
             if let Some(entry) = &located_entry {
                 dto["located"] = entry.get("status").cloned().unwrap_or_else(|| json!(""));
                 dto["locatedDetail"] = entry.get("detail").cloned().unwrap_or_else(|| json!(""));
@@ -1723,6 +1734,9 @@ impl Engine {
                 }
                 dto["id"] = json!(record.id);
                 dto["lastSeen"] = json!(record.last_seen);
+                // 注册表认识的设备，界面上才该显示「已记住」（2.7.1 一并修正：
+                // 以前 scan 结果带着注册表 id 却写死 remembered=false，离线时显示成灰色 offline）。
+                dto["remembered"] = json!(true);
                 seen_ids.push(record.id.clone());
             }
             seen_serials.push(serial);
@@ -1741,8 +1755,8 @@ impl Engine {
             {
                 continue;
             }
-            let located_entry = located_for(&located, record)
-                .or_else(|| located.get(&serial).cloned());
+            let located_entry = located_for(&located_map, record)
+                .or_else(|| located_map.get(&serial).cloned());
             let transport = match record.endpoint(&serial) {
                 Some(endpoint) if endpoint.transport == "wifi" => "无线",
                 _ => "USB",
