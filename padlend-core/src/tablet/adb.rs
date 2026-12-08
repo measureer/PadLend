@@ -29,14 +29,8 @@ pub const STATE_OFFLINE: &str = "offline";
 /// Windows 上 adb 对未授权设备的另一种状态串（两个 token）。
 pub const STATE_NO_PERMISSIONS: &str = "no permissions";
 
-/// PadLend 专用的 adb server 端口（adb 自带的默认端口是 5037，2.7.1 起不再共用）。
-///
-/// 绝不能跟机器上别的 adb（pcsuite、Android Studio、用户终端里的 `adb start-server`）
-/// 挤 5037：共用 server 就是共用设备表，别人留下的 offline transport 会原样出现在
-/// PadLend 的「设备」页里，连「卸载时删除所有数据」都删不掉（2.7.0 用户实测 3 行）。
-pub const PADLEND_ADB_SERVER_PORT: u16 = 5038;
-/// 覆盖专用端口的调试变量（多实例 / 端口冲突时用）。
-pub const ADB_SERVER_PORT_ENV: &str = "PADLEND_ADB_SERVER_PORT";
+/// adb 默认的 server 端口。
+const ADB_SERVER_DEFAULT_PORT: u16 = 5037;
 /// 退出时 kill-server 必须快：外壳只等引擎 8s，不能给它 8s 的默认上限。
 const ADB_KILL_SERVER_TIMEOUT_S: f64 = 2.0;
 /// 参数里需要打码的子命令（配对码不能进日志）。
@@ -456,36 +450,9 @@ pub trait AdbRunner: Send + Sync + fmt::Debug {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemRunner;
 
-/// PadLend 的 adb server 端口（`PADLEND_ADB_SERVER_PORT` 可覆盖，非正整数回落默认值）。
-pub fn adb_server_port() -> u16 {
-    std::env::var(ADB_SERVER_PORT_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse::<u16>().ok())
-        .filter(|port| *port > 0)
-        .unwrap_or(PADLEND_ADB_SERVER_PORT)
-}
-
-/// 这个可执行文件是不是 adb（同一个 runner 也起 scrcpy-server 之类的长驻进程，
-/// 不能顺手给它们加 adb 的参数）。
-pub fn is_adb_program(program: &str) -> bool {
-    Path::new(program)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("adb"))
-}
-
 /// 给 Windows 子进程加上 CREATE_NO_WINDOW，避免弹出黑框。
 fn prepare_command(program: &str, args: &[String]) -> Command {
     let mut command = Command::new(program);
-    // 2.7.1：adb 一律用 `-P` 打自己的 server 端口（没有 server 时 adb 会在该端口
-    // 自动拉起），否则默认 5037 就会读到机器上别的 adb 的设备表。只靠
-    // `ADB_SERVER_SOCKET` 不够：adb 拒绝在非默认 socket 上自动起 server
-    // （"cannot start server on remote host"，2026-12-08 实测）。
-    // 用户显式设了 ADB_SERVER_SOCKET 就尊重用户，不再插 -P。
-    if std::env::var_os("ADB_SERVER_SOCKET").is_none() && is_adb_program(program) {
-        command.arg("-P");
-        command.arg(adb_server_port().to_string());
-    }
     command.args(args);
     command.env("MSYS_NO_PATHCONV", "1");
     if std::env::var_os("PYTHONIOENCODING").is_none() {
@@ -747,17 +714,9 @@ enum Probe {
 }
 
 /// adb server 是否已经在监听（对应 Python 的 _server_listening）。
-///
-/// 探的是 PadLend 自己的端口：归属只对「我们会不会 kill 掉它」负责，
-/// 5037 上有没有别人的 server 跟这个判断无关。
 pub fn server_listening() -> bool {
-    server_listening_on(adb_server_port())
-}
-
-/// 探测指定端口上是否已有 server。
-fn server_listening_on(port: u16) -> bool {
     use std::net::{SocketAddr, TcpStream};
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let address = SocketAddr::from(([127, 0, 0, 1], ADB_SERVER_DEFAULT_PORT));
     TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
 }
 
@@ -2140,40 +2099,6 @@ adb-AM4NBB5C23001691-xn14x2 (2)._adb-tls-connect._tcp device product:CGA-W00 mod
         assert!(!adb.kill_server());
         assert!(runner.calls().is_empty());
         force_server_ownership(None);
-    }
-
-    /// 2.7.1：只有 adb 程序会被当成 adb，别的子进程不能被加 adb 参数。
-    #[test]
-    fn only_adb_programs_are_detected() {
-        assert!(is_adb_program(
-            r"C:\Users\demo\AppData\Local\PadLend\vendor\adb\platform-tools\adb.exe"
-        ));
-        assert!(is_adb_program("adb"));
-        assert!(!is_adb_program(r"C:\Windows\System32\cmd.exe"));
-        assert!(!is_adb_program("scrcpy.exe"));
-    }
-
-    /// 2.7.1：prepare_command 给 adb 子进程插入 `-P <专用端口>`（用户显式指定时尊重用户）。
-    #[test]
-    fn prepare_command_pins_adb_to_the_dedicated_port() {
-        if std::env::var_os("ADB_SERVER_SOCKET").is_some() {
-            return;
-        }
-        let adb = prepare_command("adb.exe", &["devices".to_string()]);
-        let args: Vec<String> = adb
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        let port = adb_server_port().to_string();
-        assert_eq!(args.first().map(String::as_str), Some("-P"));
-        assert_eq!(args.get(1).map(String::as_str), Some(port.as_str()));
-        assert_eq!(args.get(2).map(String::as_str), Some("devices"));
-        let other = prepare_command("cmd.exe", &["/c".to_string()]);
-        let other_args: Vec<String> = other
-            .get_args()
-            .map(|arg| arg.to_string_lossy().into_owned())
-            .collect();
-        assert!(!other_args.iter().any(|arg| arg == "-P"), "非 adb 子进程不该加 -P");
     }
 
     #[test]
