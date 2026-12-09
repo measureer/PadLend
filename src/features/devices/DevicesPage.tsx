@@ -16,26 +16,38 @@ const DeviceRow = memo(function DeviceRow({ device, active, onSelect }: {
   const serial = device.serial;
   const located = device.located ? (LOCATED_LABELS[device.located] ?? device.located) : '';
   const lastSeen = !device.online ? formatLastSeen(device.lastSeen) : '';
+  // 用 div + role="button" 而不是 <button>：Chromium 里按钮内容默认不可选中，
+  // 而这一行的序列号/最后在线时间正是用户要复制的东西。键盘可达性靠 tabIndex
+  // 与 Enter/Space 手写，和原生按钮一致。
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       className={`device-row ${active ? 'active' : ''}`}
       onClick={() => onSelect(serial)}
       onDoubleClick={() => void connectDevice(serial)}
+      onKeyDown={(event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        onSelect(serial);
+      }}
       title={device.locatedDetail || serial}
     >
       <span className="device-glyph"><Icon name={device.transport === '无线' ? 'wifi' : 'tablet'} size={18} /></span>
       <span className="device-row-main">
         <span className="device-row-head">{device.model || serial}</span>
         <span className="device-row-meta mono">
-          {serial} · {device.transport} · {device.online ? device.state : (located || '不在线')}
-          {lastSeen ? ` · 最后在线 ${lastSeen}` : ''}
+          {/* 前段可省略："最后在线 …" 单独一段且不收缩，窄屏下也不会被整行省略号吃掉。 */}
+          <span className="device-row-meta-main">
+            {serial} · {device.transport} · {device.online ? device.state : (located || '不在线')}
+          </span>
+          {lastSeen ? <span className="device-row-meta-when"> · 最后在线 {lastSeen}</span> : null}
         </span>
       </span>
       <span className={`badge ${device.online ? 'ok' : device.located === 'moved' ? 'warn' : ''}`}>
         {device.online ? '在线' : device.remembered ? '已记住' : device.state}
       </span>
-    </button>
+    </div>
   );
 });
 
@@ -169,12 +181,6 @@ export function DevicesPage() {
             <DetailItem label="方向" value={facts ? (facts.orientation === 'landscape' ? '横屏' : '竖屏') : ''} />
             <DetailItem label="输入比例" value={facts ? facts.xscale.toFixed(3) : ''} />
             <DetailItem label="指针速度" value={facts ? String(facts.pointerSpeed) : ''} />
-          </div>
-          <div className="help-block">
-            <strong>连接步骤</strong><br />
-            1. 在平板上开启「开发者选项 → USB 调试」；<br />
-            2. 首次连接时在平板上允许此电脑的调试授权；<br />
-            3. 连接后自动读取真实分辨率与输入参数，不依赖型号。
           </div>
           <div style={{ marginTop: 'var(--sp-5)' }}>
             <Button

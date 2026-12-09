@@ -116,7 +116,7 @@ export const useAppStore = create<AppStore>()((set) => ({
   configPath: '',
   firstRun: false,
   simulated: false,
-  theme: 'dark',
+  theme: 'light',
   page: 'devices',
   state: '',
   facts: null,

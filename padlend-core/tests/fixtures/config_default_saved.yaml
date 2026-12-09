@@ -47,7 +47,7 @@ hotkeys:
   volume_down: Ctrl+Alt+PageDown
 ui:
   language: zh_CN
-  theme: dark
+  theme: light
   tray_notifications: true
   close_to_tray: true
 misc:

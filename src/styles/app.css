@@ -580,6 +580,10 @@
   border-radius: var(--r-md);
   background: var(--bg-raised);
   text-align: left;
+  cursor: pointer;
+  /* 型号 / 序列号 / 最后在线时间要能选中复制：<button> 的内容在 Chromium 里选不了，
+     所以这一行是 div + role="button"（DevicesPage.tsx 里手写 Enter/Space）。 */
+  user-select: text;
   transition: all var(--dur-fast) var(--ease);
 }
 .device-row:hover { border-color: var(--border-strong); background: var(--bg-hover); }
@@ -594,7 +598,10 @@
 }
 .device-row-main { flex: 1; min-width: 0; display: block; }
 .device-row-head { display: block; font-size: var(--fs-13); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.device-row-meta { display: block; font-size: var(--fs-11); color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.device-row-meta { display: flex; align-items: baseline; min-width: 0; font-size: var(--fs-11); color: var(--text-2); white-space: nowrap; }
+.device-row-meta-main { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 尾段不收缩：前段（序列号 · 传输方式 · 状态）再长也只截前段，「最后在线 ……」始终完整。 */
+.device-row-meta-when { flex: 0 0 auto; padding-left: 0.35ch; }
 .device-empty {
   display: flex; flex-direction: column; align-items: center; gap: var(--sp-3);
   padding: var(--sp-8) var(--sp-5); text-align: center; color: var(--text-2);

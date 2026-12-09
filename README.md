@@ -142,7 +142,7 @@ hotkeys:
   volume_down: "Ctrl+Alt+PageDown"  # 平板：音量 -
 ui:
   language: zh_CN         # 预留字段，目前仅中文界面
-  theme: dark             # dark / light
+  theme: light            # dark / light（2.8.1 起默认亮色）
   tray_notifications: true
   close_to_tray: true     # 2.5.4 起默认开启；关闭主窗时收进托盘继续运行
 misc:

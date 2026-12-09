@@ -68,7 +68,7 @@ export function defaultConfig(): Config {
     hotkeys: { ...DEFAULT_HOTKEYS },
     ui: {
       language: 'zh_CN',
-      theme: 'dark',
+      theme: 'light',
       tray_notifications: true,
       // 与 padlend-core 的 UiCfg::default() 一致：2.5.4 起首装默认收进托盘。
       close_to_tray: true,

@@ -963,7 +963,7 @@ hotkeys:
 
 ui:
   language: zh_CN          # 预留字段：1.0.0 仅中文界面，本值不生效（保留以兼容旧配置）
-  theme: dark
+  theme: light
   tray_notifications: true
 
 misc:

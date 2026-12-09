@@ -1275,6 +1275,36 @@ struct ExitGate {
     held: (i64, i64),
 }
 
+/// 2.8.1：穿屏进入后短窗内的指针速度上限（令牌桶，单位逻辑像素）。
+///
+/// 入口 warp 把 Android 的速度估计加热之后，用户进入平板后的前几十毫秒到
+/// 半秒内，同样的手速会被放大约 2 倍（PITFALLS 41/51）。这里给"用户自己的
+/// 位移"设一个速度上限：按 clock 的时间差补充令牌，越过的部分直接丢弃。
+///
+/// 为什么丢弃而不是排队补发：补发会在窗口结束时一次性灌进去，平板看到的是
+/// 一次瞬移，比不修还糟（2.6.7 的 40ms 冷却实测更差、2.6.8 整体回退，
+/// PITFALLS 37/53）。
+#[derive(Debug, Clone, Copy)]
+struct EntrySpeedLimit {
+    /// 窗口起点（clock）。
+    started_at: f64,
+    /// 上次补充令牌的时刻（clock）。
+    last_at: f64,
+    /// 当前可用位移（逻辑像素）。
+    tokens: f64,
+}
+
+impl EntrySpeedLimit {
+    /// 以"满桶"开始：允许第一下正常位移，之后按上限补充。
+    fn start(now: f64) -> Self {
+        Self {
+            started_at: now,
+            last_at: now,
+            tokens: C::ENTRY_SPEED_BURST_PX,
+        }
+    }
+}
+
 /// 全部可变状态（对应 Python Router 的实例字段，除发送队列/线程/回调）。
 struct Inner {
     /// start 是否调用过。
@@ -1338,6 +1368,8 @@ struct Inner {
     /// 实测比例下开环落点已经够准，用户一动就直接取消纠偏：不再等 0.3s
     /// 宽限，否则用户在宽限期内移动时纠偏会把指针拉回入口点（"回拽"）。
     entry_fix_trusted: bool,
+    /// 2.8.1：入口后短窗限速（None = 不在窗口内）。
+    entry_speed: Option<EntrySpeedLimit>,
     /// 2.6.6：出口门控（模型到边后等真值再决定是否交还）。
     exit_gate: Option<ExitGate>,
     /// 2.6.6：本次连接是否成功读到过指针真值。第一次穿屏、还没采到样本时
@@ -1443,6 +1475,7 @@ impl Inner {
             entry_user_model: (0.0, 0.0),
             entry_fix_synced: false,
             entry_fix_trusted: false,
+            entry_speed: None,
             exit_gate: None,
             truth_seen: false,
             burst_factor: 1.0,
@@ -3435,6 +3468,10 @@ impl Router {
             return Ok(());
         }
         inner.entry_edge = Some(entry_edge);
+        // 2.8.1：从这里开始 0.5s 内给用户位移限速。入口 warp/pin 已经进了发送
+        // 队列，不受影响；限速只作用于用户自己在这段时间里推出来的位移，避免
+        // 被 Android 已加热的速度估计放成整屏（PITFALLS 41/51）。
+        inner.entry_speed = Some(EntrySpeedLimit::start(self.clock.now()));
         inner.overflow = 0.0;
         inner.last_heartbeat = None;
         inner.neutral_until_release = inner.buttons != 0;
@@ -3695,6 +3732,57 @@ impl Router {
         }
     }
 
+    /// 2.8.1：入口后 0.5s 内的指针速度上限（令牌桶）。
+    ///
+    /// 返回本事件允许进入估计器的原始计数（f64，可以是小数）。路口三条：
+    /// 1. 不在窗口内（或已过期）→ 原样放行，并把限速状态丢掉；
+    /// 2. 按时间差补充令牌（上限 = 冲刺量），位移在预算内 → 全部放行并扣账；
+    /// 3. 超出预算 → 按比例缩小计数（保持方向），把预算一次用完。
+    ///
+    /// 被削掉的位移**直接丢弃**：平板没收到这段位移，模型也同步少走同样距离，
+    /// 两者仍然对齐；补发则会在窗口末尾变成一次瞬移（PITFALLS 37）。
+    fn limit_entry_speed(
+        &self,
+        inner: &mut Inner,
+        ev: &RawDelta,
+        scale: f64,
+        gain: f64,
+    ) -> (f64, f64) {
+        let dx = f64::from(ev.dx);
+        let dy = f64::from(ev.dy);
+        let Some(mut limit) = inner.entry_speed else {
+            return (dx, dy);
+        };
+        let now = self.clock.now();
+        let elapsed = now - limit.started_at;
+        if elapsed >= C::ENTRY_SPEED_WINDOW_S {
+            inner.entry_speed = None;
+            rdebug!("cap.speed off after={elapsed:.3}s");
+            return (dx, dy);
+        }
+        let dt = (now - limit.last_at).max(0.0);
+        limit.last_at = now;
+        limit.tokens = (limit.tokens + C::ENTRY_SPEED_MAX_PX_S * dt)
+            .clamp(0.0, C::ENTRY_SPEED_BURST_PX);
+        // 0 比例（估计器还没对齐）会让"请求量"恒为 0，退化成不限速：按 1 处理。
+        let px_per_count = if scale > 0.0 { scale } else { 1.0 };
+        let want_x = dx * gain * px_per_count;
+        let want_y = dy * gain * px_per_count;
+        let want = (want_x * want_x + want_y * want_y).sqrt();
+        if want <= limit.tokens || want <= 0.0 {
+            limit.tokens = (limit.tokens - want).max(0.0);
+            inner.entry_speed = Some(limit);
+            return (dx, dy);
+        }
+        let ratio = (limit.tokens / want).clamp(0.0, 1.0);
+        limit.tokens = 0.0;
+        inner.entry_speed = Some(limit);
+        rdebug!(
+            "cap.speed cut d=({dx:.1},{dy:.1}) want={want:.1}px ratio={ratio:.2}"
+        );
+        (dx * ratio, dy * ratio)
+    }
+
     /// CAPTURED 状态的鼠标事件（对应 Python _handle_captured_locked）。
     fn handle_captured(
         &self,
@@ -3723,8 +3811,11 @@ impl Router {
             .motion
             .hid_clamp
             .clamp(1, i64::from(C::HID_CLAMP)) as i32;
+        // 2.8.1：入口后 0.5s 内限速。只削这件事里的"用户位移"：入口 burst 已经
+        // 在进入时整批入队，不经过这里。限速后剩余位移直接丢弃，不排队补发。
+        let (ev_dx, ev_dy) = self.limit_entry_speed(inner, ev, estimator.xscale(), gain);
         let before_feed = estimator.position();
-        let (dx, dy) = estimator.feed(f64::from(ev.dx), f64::from(ev.dy), gain, clamp);
+        let (dx, dy) = estimator.feed(ev_dx, ev_dy, gain, clamp);
         let after_feed = estimator.position();
         // 2.6.3：只累计用户移动让模型走的距离；warp 的位移由 warp_to_entry 直接
         // 写进模型，不经过这条路径，出口减掉它剩下的就是 warp 的真实位移。
@@ -3777,8 +3868,9 @@ impl Router {
             return Ok(());
         }
         let (nx, ny) = entry.outward_normal();
-        let push = ev.dx * nx + ev.dy * ny;
-        if push <= 0 {
+        // 用限速后的计数算溢出：被丢弃的位移平板根本没收到，不能算进出口。
+        let push = ev_dx * f64::from(nx) + ev_dy * f64::from(ny);
+        if push <= 0.0 {
             inner.overflow = 0.0;
             return Ok(());
         }
@@ -3786,7 +3878,7 @@ impl Router {
             inner.hit_logged = true;
             rdebug!("cap.hit edge={}", entry.as_str());
         }
-        inner.overflow += f64::from(push);
+        inner.overflow += push;
         let threshold = self.cfg().motion.exit_overflow_px.max(1) as f64;
         if inner.overflow >= threshold {
             rdebug!("cap.exit overflow={:.0}", inner.overflow);
@@ -7032,6 +7124,15 @@ mod tests {
             self.clear_reports();
         }
 
+        /// 让入口限速窗口过去（等价于用户穿屏后停手 0.5s 才开始动）。
+        ///
+        /// 出口与按键类用例都用"瞬时大位移"驱动，限速器会把它当成危险甩动削掉；
+        /// 真实报文是 1kHz 的小步，这里先把窗口走完再继续。限速器自己的裁剪行为
+        /// 由 entry_speed_limit_* 三条用例覆盖。
+        fn skip_entry_speed_window(&self) {
+            self.clock.advance(C::ENTRY_SPEED_WINDOW_S + 0.01);
+        }
+
         /// 锁内状态访问。
         fn inner<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
             let mut guard = lock_mutex(&self.router.inner);
@@ -7634,6 +7735,87 @@ mod tests {
         );
     }
 
+    /// 2.8.1：穿屏进入后 0.5s 内限速，甩出来的位移被削到令牌桶上限。
+    ///
+    /// 入口 warp 把 Android 的速度估计加热到饱和倍率，用户穿过去顺手再推一下
+    /// 就会被放大成整屏位移（PITFALLS 41/51）。这里模拟"进入后立刻甩 60 计数"
+    /// （测试比例 1px/计数）：只应放出 48px 冲刺量，剩下的 12px 直接丢弃，
+    /// 且第二下甩动在没有时间补充令牌时一点也发不出去（不排队补发）。
+    #[test]
+    fn entry_speed_limit_caps_the_first_sweep_after_crossing() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((5.0, 200.0)));
+        rig.desktop.set_cursor(Some((1919, 1000)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        rig.clear_reports();
+        // 时钟不动：这一下没有令牌可补，只能用满桶的 48px。
+        rig.raw(60, 0);
+        rig.settle();
+        let swept: i32 = rig.reports().iter().map(|report| report.1).sum();
+        assert_eq!(
+            swept,
+            C::ENTRY_SPEED_BURST_PX as i32,
+            "入口后第一段位移应被削到冲刺量 {swept}"
+        );
+        // 同一时刻再甩一次：预算已经用完，一条位移报文都不该发。
+        rig.clear_reports();
+        rig.raw(60, 0);
+        rig.settle();
+        let again: i32 = rig.reports().iter().map(|report| report.1).sum();
+        assert_eq!(again, 0, "令牌用尽后不应再放出位移（不排队补发）: {again}");
+    }
+
+    /// 2.8.1：限速窗口只覆盖穿屏那一下，0.5s 之后恢复 1:1。
+    ///
+    /// 用户在平板上的正常移动不能被长期打折：窗口过后同样的 60 计数应完整
+    /// 送达，模型也照样走 60px（测试比例 1px/计数）。
+    #[test]
+    fn entry_speed_limit_expires_after_the_window() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((5.0, 200.0)));
+        rig.desktop.set_cursor(Some((1919, 1000)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        rig.clear_reports();
+        rig.clock.advance(C::ENTRY_SPEED_WINDOW_S + 0.01);
+        rig.raw(60, 0);
+        rig.settle();
+        let swept: i32 = rig.reports().iter().map(|report| report.1).sum();
+        assert_eq!(swept, 60, "窗口过后不应再限速: {swept}");
+        assert!(
+            rig.inner(|inner| inner.entry_speed.is_none()),
+            "窗口过后应丢掉限速状态"
+        );
+    }
+
+    /// 2.8.1：窗口内正常手速（125Hz × 5 计数 ≈ 625px/s）完全不受限速影响。
+    ///
+    /// 限速只该削"甩"，不该把朝目标的小步移动也削掉；每帧补充的令牌足够覆盖
+    /// 正常速度，20 帧的 100 计数应一个不少地送达。
+    #[test]
+    fn entry_speed_limit_keeps_normal_movement_intact() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((5.0, 200.0)));
+        rig.desktop.set_cursor(Some((1919, 1000)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        rig.clear_reports();
+        for _ in 0..20 {
+            rig.clock.advance(0.008);
+            rig.raw(5, 0);
+        }
+        rig.settle();
+        let swept: i32 = rig.reports().iter().map(|report| report.1).sum();
+        assert_eq!(swept, 100, "正常手速应完整送达: {swept}");
+    }
+
     /// 入口落点闭环纠偏：burst 排空后读到真值，应补一条小报文把落点拉向目标。
     ///
     /// 平板对位移有速度放大（PITFALLS 40），开环 warp 只能到"大概"，纠偏这条
@@ -7748,6 +7930,8 @@ mod tests {
             .map(|report| i64::from(report.2))
             .sum();
         assert!(dy.abs() > 20, "y 轴应有入口 burst: dy={dy}");
+        // 限速窗口已过：本用例用瞬时大位移驱动出口，不由入口限速参与。
+        rig.skip_entry_speed_window();
         // 平板按 4.96 px/计数 执行了这次入口 warp；用户没停，直接推回左边缘。
         let simulated = 1450.0 + dy as f64 * 4.96;
         assert!(simulated > 1.0 && simulated < 3198.0);
@@ -7793,6 +7977,8 @@ mod tests {
             .map(|report| i64::from(report.2))
             .sum();
         assert!(dy.abs() > 20, "y 轴应有入口 burst: dy={dy}");
+        // 限速窗口已过：这条 (0, 20) 要完整落到模型上。
+        rig.skip_entry_speed_window();
         // 用户沿 y 走 20 计数：模型 +20，设备真值也 +20。
         rig.raw(0, 20);
         let simulated = 1450.0 + dy as f64 * 4.96 + 20.0;
@@ -7832,6 +8018,7 @@ mod tests {
         rig.raw(200, 0);
         assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
         rig.settle();
+        rig.skip_entry_speed_window();
         // 门控期间补查回来的真值：还在屏内（x=900，离左边缘 900px）。
         rig.session.deliver_truth_on_refresh((900.0, 1500.0));
         rig.raw(-200, 0);
@@ -7863,6 +8050,7 @@ mod tests {
         assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
         rig.settle();
         rig.session.set_pointer_truth(None);
+        rig.skip_entry_speed_window();
         rig.raw(-200, 0);
         for _ in 0..12 {
             rig.frame_after(0.05);
@@ -7888,6 +8076,7 @@ mod tests {
         rig.raw(200, 0);
         assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
         rig.settle();
+        rig.skip_entry_speed_window();
         rig.raw(-200, 0);
         assert!(rig.router.exit_gate_for_test(), "推过入口边应立即开始门控");
         rig.raw_buttons(0, 0, 1);
@@ -8653,6 +8842,7 @@ mod tests {
         rig.capture_manually();
         rig.flush();
 
+        rig.skip_entry_speed_window();
         rig.raw(30, 0); // 反向（向内）
         assert_eq!(rig.inner(|inner| inner.overflow), 0.0, "向内推不累计");
         assert_eq!(rig.router.state(), State::Captured);
@@ -8700,6 +8890,7 @@ mod tests {
             "平板在显示器下方时，平板侧入口边就是顶边（出口也在这条边）"
         );
 
+        rig.skip_entry_speed_window();
         rig.raw(0, 30); // 向下：远离顶边
         assert_eq!(rig.inner(|inner| inner.overflow), 0.0, "离开出口方向不累计");
         assert_eq!(rig.router.state(), State::Captured);
@@ -8727,6 +8918,7 @@ mod tests {
         let rig = make_rig(test_config());
         rig.capture_manually();
         rig.flush();
+        rig.skip_entry_speed_window();
         rig.raw_buttons(-300, 0, 1);
         assert_eq!(rig.router.state(), State::Captured, "按住期间不得交还");
         rig.raw_buttons(-90, 0, 0);
@@ -9596,6 +9788,7 @@ mod tests {
         assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
         rig.settle();
         rig.session.set_pointer_truth(None);
+        rig.skip_entry_speed_window();
         // 从入口边推出去，开始门控；先把这条位移报文发出去，门控才进入静置等待。
         rig.raw(-200, 0);
         assert!(rig.router.exit_gate_for_test(), "推过入口边应立即开始门控");
@@ -9625,6 +9818,7 @@ mod tests {
         rig.raw(200, 0);
         assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
         rig.settle();
+        rig.skip_entry_speed_window();
         rig.raw(-200, 0);
         assert!(rig.router.exit_gate_for_test(), "推过入口边应立即开始门控");
         rig.frame();

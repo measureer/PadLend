@@ -16,9 +16,9 @@ vi.stubGlobal('DOMPoint', class {
 
 describe('应用外壳与核心交互（浏览器 mock 后端）', () => {
   beforeEach(() => {
-    document.documentElement.dataset.theme = 'dark';
+    document.documentElement.dataset.theme = 'light';
     useAppStore.setState({
-      hydrated: false, page: 'devices', theme: 'dark', dialog: null,
+      hydrated: false, page: 'devices', theme: 'light', dialog: null,
       logs: [], devices: [], selectedSerial: '', toasts: [], configBanner: null,
     });
   });
@@ -35,8 +35,9 @@ describe('应用外壳与核心交互（浏览器 mock 后端）', () => {
     expect(screen.getByText('鼠标')).toBeTruthy();
     expect(screen.getByText('关闭窗口时最小化到托盘')).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: '切换到白天模式' }));
-    await waitFor(() => expect(document.documentElement.dataset.theme).toBe('light'));
+    // 2.8.1：默认主题改成亮色，切换按钮的文案随之是"切换到黑夜模式"。
+    fireEvent.click(screen.getByRole('button', { name: '切换到黑夜模式' }));
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe('dark'));
 
     fireEvent.click(screen.getByRole('navigation').querySelectorAll('button')[3]);
     await waitFor(() => expect(screen.getByText('事件日志')).toBeTruthy());

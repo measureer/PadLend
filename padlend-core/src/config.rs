@@ -529,7 +529,7 @@ impl Default for UiCfg {
     fn default() -> Self {
         Self {
             language: "zh_CN".to_string(),
-            theme: "dark".to_string(),
+            theme: "light".to_string(),
             tray_notifications: true,
             // 2.5.4：首次安装默认"关闭窗口 = 收进托盘"。用户点 X 时进程还在跑，
             // 托盘图标能唤回来；真退出走托盘菜单的"退出 PadLend"。
@@ -856,10 +856,10 @@ impl Config {
         let theme = self.ui.theme.to_lowercase();
         if theme != "dark" && theme != "light" {
             found.push(format!(
-                "ui.theme={} 非法，已回退 dark",
+                "ui.theme={} 非法，已回退 light",
                 py_repr_str(&self.ui.theme)
             ));
-            self.ui.theme = "dark".to_string();
+            self.ui.theme = "light".to_string();
         } else {
             self.ui.theme = theme;
         }
@@ -2159,12 +2159,12 @@ mod tests {
     #[test]
     fn theme_repair_and_roundtrip() {
         let (temp, cfg) = load_text("theme", "version: 1\nui:\n  theme: Neon\n");
-        assert_eq!(cfg.issues(), strings(&["ui.theme='Neon' 非法，已回退 dark"]).as_slice());
+        assert_eq!(cfg.issues(), strings(&["ui.theme='Neon' 非法，已回退 light"]).as_slice());
         let path = temp.file("config.yaml");
         cfg.save(&path).expect("保存");
         let again = Config::load(&path);
         assert!(again.issues().is_empty(), "{:?}", again.issues());
-        assert_eq!(again.ui.theme, "dark");
+        assert_eq!(again.ui.theme, "light");
     }
 
     #[test]

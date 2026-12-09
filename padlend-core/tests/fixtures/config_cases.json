@@ -59,7 +59,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -134,7 +134,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -210,7 +210,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -489,7 +489,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -585,7 +585,7 @@
       },
       "ui": {
         "language": "5",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": false,
         "close_to_tray": false
       },
@@ -597,7 +597,7 @@
       }
     },
     "issues": [
-      "ui.theme='NEON' 非法，已回退 dark",
+      "ui.theme='NEON' 非法，已回退 light",
       "placement.edge='Left' 非法，已回退 right",
       "placement.scale=-1.0 越界，已夹紧到 [0.1,4.0]",
       "placement.span_end 必须大于 span_start，已恢复默认",
@@ -722,7 +722,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -805,7 +805,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -883,7 +883,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -961,7 +961,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1041,7 +1041,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1121,7 +1121,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1201,7 +1201,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1281,7 +1281,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1361,7 +1361,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1441,7 +1441,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1517,7 +1517,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1593,7 +1593,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1673,7 +1673,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1826,7 +1826,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1907,7 +1907,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -1983,7 +1983,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -2059,7 +2059,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -2135,7 +2135,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -2211,7 +2211,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -2287,7 +2287,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -2363,7 +2363,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -2439,7 +2439,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -2519,7 +2519,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -2595,7 +2595,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -2609,7 +2609,7 @@
     "issues": [],
     "validate": [],
     "backups": [],
-    "yaml_hex": "efbbbf76657273696f6e3a20310a75693a0a20207468656d653a206461726b0a"
+    "yaml_hex": "efbbbf76657273696f6e3a20310a75693a0a20207468656d653a206c696768740a"
   },
   {
     "name": "crlf_lines",
@@ -2671,7 +2671,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -2747,7 +2747,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": true
       },
@@ -2766,7 +2766,7 @@
   {
     "name": "saved_default",
     "kind": "file",
-    "yaml": "version: 1\ndevice:\n  serial: ''\n  prefer_usb: true\n  auto_connect: true\n  server_port: 1234\n  known: []\n  macs: {}\nplacement:\n  monitor: ''\n  edge: right\n  span_start: 0\n  span_end: 1600\n  offset: 0.5\n  scale: 1.0\n  corner_priority: right\nlayouts:\n  devices: {}\nmotion:\n  gain: 1.0\n  report_hz: 1000\n  hid_clamp: 127\n  entry_margin_px: 2\n  exit_overflow_px: 80\n  debounce_ms: 250\n  arm_px: 10\n  arm_window_ms: 80\n  edge_band_px: 1\n  boundary_inset_px: 0\nkeyboard:\n  forward: true\n  suppress_pc: true\n  layout: us\n  passthrough_keys:\n  - VK_LWIN\n  - VK_RWIN\nhotkeys:\n  toggle: Ctrl+Alt+S\n  panic: Ctrl+Alt+Q\nui:\n  language: zh_CN\n  theme: dark\n  tray_notifications: true\n  close_to_tray: false\nmisc:\n  clipboard_sync: true\n  keep_screen_on: true\n  restore_pointer_speed: -3\n  forward_audio: false\n",
+    "yaml": "version: 1\ndevice:\n  serial: ''\n  prefer_usb: true\n  auto_connect: true\n  server_port: 1234\n  known: []\n  macs: {}\nplacement:\n  monitor: ''\n  edge: right\n  span_start: 0\n  span_end: 1600\n  offset: 0.5\n  scale: 1.0\n  corner_priority: right\nlayouts:\n  devices: {}\nmotion:\n  gain: 1.0\n  report_hz: 1000\n  hid_clamp: 127\n  entry_margin_px: 2\n  exit_overflow_px: 80\n  debounce_ms: 250\n  arm_px: 10\n  arm_window_ms: 80\n  edge_band_px: 1\n  boundary_inset_px: 0\nkeyboard:\n  forward: true\n  suppress_pc: true\n  layout: us\n  passthrough_keys:\n  - VK_LWIN\n  - VK_RWIN\nhotkeys:\n  toggle: Ctrl+Alt+S\n  panic: Ctrl+Alt+Q\nui:\n  language: zh_CN\n  theme: light\n  tray_notifications: true\n  close_to_tray: false\nmisc:\n  clipboard_sync: true\n  keep_screen_on: true\n  restore_pointer_speed: -3\n  forward_audio: false\n",
     "config": {
       "version": 1,
       "device": {
@@ -2824,7 +2824,7 @@
       },
       "ui": {
         "language": "zh_CN",
-        "theme": "dark",
+        "theme": "light",
         "tray_notifications": true,
         "close_to_tray": false
       },

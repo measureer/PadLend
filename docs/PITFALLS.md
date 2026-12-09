@@ -1897,3 +1897,15 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 版本 | 2.8.0（未发布） |
 | 教训 | **清理要按「本机可控 → 对外有超时」排序**：把可能卡 3 秒的网络调用放在释放光标之前，等于把用户最在意的副作用押在别人身上。还有一个常见的误判：审计里「上一轮 marker 仍在」这条其实不成立（启动即删），真正的窟窿是顺序 —— 回读代码比相信结论更重要。 |
 
+## 60. 2.8.1：穿屏后头半秒，用户自己的位移仍被平板当成甩动放大（入口限速）（2026-12-09）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 2.7.0 的沿边锚定、2.7.1 的纠偏收手之后，入口不再扫动也不再回拽，但**穿进平板后的头几百毫秒**指针仍然偏快：手快时冲过目标点一段，慢速压线几乎正常。 |
+| 触发条件 | 从 Windows 穿入平板后 0.5s 内继续快速移动；与 PITFALLS 41/49/51 同一段「加热」——入口 warp 报文先把平板的速度估计顶到饱和（PointerVelocityControl 把有效比例锁在 warp_ratio≈6.2、慢速线性 3.06），紧随其后的用户位移继续吃这 1.5–2 倍放大。 |
+| 相关文件 | padlend-core/src/logic/router.rs（`EntrySpeedLimit` 1288、`limit_entry_speed` 3744、`enter_captured` 3474 启动、`handle_captured` 3800 前后的 `estimator.feed` 与 overflow）；padlend-core/src/constants.rs（`ENTRY_SPEED_WINDOW_S` 579、`ENTRY_SPEED_MAX_PX_S` 588、`ENTRY_SPEED_BURST_PX` 594） |
+| 根因 | 入口 burst 在 `enter_captured` 里一次性入队（已经受控），但它**之后的用户位移没有任何速率上限**：Windows 一帧可以送来一个很大的 delta，平板又正处在饱和估速状态，于是「用户以为自己推了 60px」在平板上走成 120px。首连时 px/count 比例也还没学到（外销场景默认值可能差一倍），同一段计数在平板上走得更远。 |
+| 修法 | 入口后 0.5s 内给用户位移加令牌桶：稳态 1600 逻辑 px/s、起手一次性 48px（窗口内总量上限 800px），超出部分**按比例缩小并直接丢弃**，不排队补发 —— 2.6.7 的「延迟发送」真机比不做更差（PITFALLS 37/50），补发在窗口结束时只会变成一次瞬移。入口 burst 在限速器启动前已入队，不受影响；出口 overflow 用**限速后**的位移计算，避免「被削掉的位移却算成了推出去」。窗口过期自动关掉（惰性清理），不新增显式状态机。 |
+| 如何验证 / 回归 | cargo test（padlend-core）：696 passed / 10 ignored。新增 `entry_speed_limit_caps_the_first_sweep_after_crossing`（窗口内一次 60 计数只放 48，下一次 0）、`entry_speed_limit_expires_after_the_window`（+0.51s 后原样放行 60）、`entry_speed_limit_keeps_normal_movement_intact`（8ms/5 计数的正常节奏走满 100）。出口与按键类用例照旧用瞬时大位移驱动，加 `Rig::skip_entry_speed_window()` 把窗口走完再动。真机回归待做：穿屏后立刻快甩，看是否还冲过头；`PADLEND_ROUTER_DEBUG=1` 看 `cap.speed cut ... ratio=` 与 `cap.speed off after=`。 |
+| 版本 | 2.8.1（未发布） |
+| 教训 | **入口 warp 的"加热"不只影响 warp 自己**：它把平板的速度估计顶到饱和，紧随其后的用户位移继续吃这个估计。所以修入口手感不能只管拼 warp 报文，还要管窗口期内用户自己那一段。**在输入路径上，丢弃优于补发**：排队补发会在窗口结束时变成一次瞬移，用户对「卡一下再瞬移」的容忍度低于对「稍慢」。 |
