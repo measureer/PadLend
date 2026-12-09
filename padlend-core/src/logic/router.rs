@@ -3495,7 +3495,7 @@ impl Router {
             return Ok(());
         }
         inner.entry_edge = Some(entry_edge);
-        // 2.8.3：从这里开始 0.3s 硬限速，再用 0.2s 平滑回落到不限速。入口
+        // 2.8.4：从这里开始 0.3s 硬限速，再用 0.5s 平滑回落到不限速。入口
         // warp/pin 已经进了发送队列，不受影响；限速只作用于用户自己在这段
         // 时间里推出来的位移，避免被 Android 已加热的速度估计放成整屏（PITFALLS 41/51）。
         inner.entry_speed = Some(EntrySpeedLimit::start(self.clock.now()));
@@ -3759,7 +3759,8 @@ impl Router {
         }
     }
 
-    /// 2.8.1：入口后短窗内的指针速度上限（令牌桶）；2.8.3 起窗口末尾平滑回落。
+    /// 2.8.1：入口后短窗内的指针速度上限（令牌桶）；2.8.3 起窗口末尾平滑回落，
+    /// 2.8.4 把回落时长延长到 0.5s。
     ///
     /// 返回本事件允许进入估计器的原始计数（f64，可以是小数）。路口四条：
     /// 1. 硬窗口 + 回落期都过了 → 原样放行，并把限速状态丢掉；
@@ -3850,7 +3851,7 @@ impl Router {
             .motion
             .hid_clamp
             .clamp(1, i64::from(C::HID_CLAMP)) as i32;
-        // 2.8.3：入口后 0.3s 硬限速 + 0.2s 平滑回落。只削这里的"用户位移"：
+        // 2.8.4：入口后 0.3s 硬限速 + 0.5s 平滑回落。只削这里的"用户位移"：
         // 入口 burst 在进入时整批入队，不经过这里。被削掉的位移直接丢弃，不排队补发。
         let (ev_dx, ev_dy) = self.limit_entry_speed(inner, ev, estimator.xscale(), gain);
         let before_feed = estimator.position();
@@ -7855,11 +7856,12 @@ mod tests {
     }
 
     /// 2.8.3：硬窗口结束后不是一刀摘掉，而是用 smoothstep 把放行比例抬回 1。
+    /// 2.8.4：回落从 0.2s 延长到 0.5s，放行量摊到更长时间里慢慢爬升。
     ///
     /// 每段之前都等 40ms 以上让令牌桶补满（上限 48），再用同一个 120 计数
-    /// （低于 HID 单条上限，避免被 clamp 截断）采样：硬窗口只放 48；进入回落
-    /// 中点时约 0.72（≈86）；尾段已逼近全速。相邻采样之间的增量逐渐收敛，
-    /// 到总窗口结束时正好 120，没有"突然变快"的台阶。
+    /// （低于 HID 单条上限，避免被 clamp 截断）采样：硬窗口只放 48；随后每
+    /// 1/4 回落时长取一点，放行量约 60 → 85 → 110 逐渐逼近 120，到总窗口
+    /// 结束时正好 120，没有"突然变快"的台阶。
     #[test]
     fn entry_speed_limit_releases_smoothly_after_the_hard_window() {
         let rig = make_rig(test_config());
@@ -7878,34 +7880,41 @@ mod tests {
             rig.reports().iter().map(|report| report.1).sum()
         };
 
+        let step = C::ENTRY_SPEED_RELEASE_S / 4.0;
         // 回落刚开始 5ms：比硬窗口的 48 只多不到 1px。
         let at_start = sample(C::ENTRY_SPEED_WINDOW_S + 0.005);
         assert!(
             (48..=49).contains(&at_start),
             "回落起点应与硬窗口无缝衔接: {at_start}"
         );
-        // 回落中点（s ≈ 0.54）：放行比例约 0.72，明显高于硬窗口但还不到全速。
-        let mid = sample(0.1);
+        // 回落 1/4 处（s ≈ 0.17）：放行比例约 0.50，约 60px。
+        let quarter = sample(step);
         assert!(
-            (84..=88).contains(&mid),
-            "回落中点应只放出一半余量: {mid}"
+            (59..=61).contains(&quarter),
+            "回落 1/4 处应只松开一点: {quarter}"
         );
-        // 临近结束（s ≈ 0.998）：基本上全速。
-        let near_end = sample(0.09);
+        // 回落 1/2 处（s ≈ 0.51）：放行比例约 0.71，约 85px。
+        let half = sample(step);
         assert!(
-            (119..=120).contains(&near_end),
-            "回落尾段应几乎全部放行: {near_end}"
+            (84..=86).contains(&half),
+            "回落中点应只放出一半余量: {half}"
+        );
+        // 回落 3/4 处（s ≈ 0.85）：已接近全速，约 110px。
+        let late = sample(step);
+        assert!(
+            (108..=111).contains(&late),
+            "回落尾段应接近全速: {late}"
         );
         // 硬窗口 + 回落之后：状态清掉，原样 120。
-        let after = sample(0.015);
+        let after = sample(step);
         assert_eq!(after, 120, "回落结束后应完全放开: {after}");
         assert!(
             rig.inner(|inner| inner.entry_speed.is_none()),
             "回落结束后应丢掉限速状态"
         );
         assert!(
-            at_start < mid && mid < near_end && near_end <= after,
-            "放行量必须单调上升: {at_start} {mid} {near_end} {after}"
+            at_start < quarter && quarter < half && half < late && late < after,
+            "放行量必须单调上升: {at_start} {quarter} {half} {late} {after}"
         );
     }
 
