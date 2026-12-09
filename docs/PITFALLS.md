@@ -1909,3 +1909,16 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 如何验证 / 回归 | cargo test（padlend-core）：696 passed / 10 ignored。新增 `entry_speed_limit_caps_the_first_sweep_after_crossing`（窗口内一次 60 计数只放 48，下一次 0）、`entry_speed_limit_expires_after_the_window`（+0.51s 后原样放行 60）、`entry_speed_limit_keeps_normal_movement_intact`（8ms/5 计数的正常节奏走满 100）。出口与按键类用例照旧用瞬时大位移驱动，加 `Rig::skip_entry_speed_window()` 把窗口走完再动。真机回归待做：穿屏后立刻快甩，看是否还冲过头；`PADLEND_ROUTER_DEBUG=1` 看 `cap.speed cut ... ratio=` 与 `cap.speed off after=`。 |
 | 版本 | 2.8.1（未发布） |
 | 教训 | **入口 warp 的"加热"不只影响 warp 自己**：它把平板的速度估计顶到饱和，紧随其后的用户位移继续吃这个估计。所以修入口手感不能只管拼 warp 报文，还要管窗口期内用户自己那一段。**在输入路径上，丢弃优于补发**：排队补发会在窗口结束时变成一次瞬移，用户对「卡一下再瞬移」的容忍度低于对「稍慢」。 |
+
+## 61. 2.8.3：入口限速窗口硬截止，结束那一帧指针速度突然翻倍（2026-12-09）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 2.8.1 的限速让穿入平板后不再冲过头，但**窗口结束那一刻**能感觉到指针「突然变快」：正以较快速度甩动时，相邻两帧之间速度从 1600 px/s 跳到实际手速（2000+ px/s）。 |
+| 触发条件 | 穿屏后持续快速移动、并跨过 0.5s 窗口边界；慢速移动（<1600 px/s）本来就不受限制，感知不到。 |
+| 相关文件 | padlend-core/src/logic/router.rs（`EntrySpeedLimit` 1302、`release_progress` 1325、`limit_entry_speed` 3773、`enter_captured` 3501 启动、`handle_captured` 3855 调用）；padlend-core/src/constants.rs（`ENTRY_SPEED_WINDOW_S` 580、`ENTRY_SPEED_RELEASE_S` 589、`ENTRY_SPEED_MAX_PX_S` 599、`ENTRY_SPEED_BURST_PX` 605） |
+| 根因 | 窗口判定是二值：`elapsed >= 0.5` 就把 `entry_speed` 置 None、原样放行。限速期间被削掉的位移虽然丢弃了，但**放行比例**从 r（快速甩动时约 0.5–0.8）一步跳到 1，用户感知到的速度就是一帧内翻倍。 |
+| 修法 | 硬窗口缩到 0.3s（实测加热回落约 100ms，仍有 3 倍余量），其后接 0.2s smoothstep 回落：`ratio = r + (1 - r) * s`，s 由 0 平滑到 1、两端导数为 0。令牌桶（1600 px/s、48px 起手）、丢弃策略、出口 overflow / 学比例 / 校准的统计口径都不变；总限制时长仍是 0.5s。 |
+| 如何验证 / 回归 | cargo test（padlend-core）：702 passed / 10 ignored。新增 `entry_speed_limit_releases_smoothly_after_the_hard_window`（同一 120 计数：硬窗口 48 → 回落中点约 86 → 尾段 120 → 窗口结束后 120，单调且结束处无台阶）；原 `entry_speed_limit_expires_after_the_window` 改名并改判总窗口。真机待回归：穿屏后快速甩动跨过 0.3s/0.5s 边界，看速度是否连续；`PADLEND_ROUTER_DEBUG=1` 看 `cap.speed cut ... hard= soft=` 与 `cap.speed off after=`。 |
+| 版本 | 2.8.3（未发布） |
+| 教训 | **速率限制要软着陆**：输入路径上的「到点解除」本身就是一次速度阶跃，用户对阶跃的敏感度往往高于对限制值本身的敏感度；smoothstep 的零导数端点正好用来藏住「开始放开」与「完全放开」两个拐点。 |

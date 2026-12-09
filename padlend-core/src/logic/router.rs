@@ -1292,6 +1292,8 @@ struct ExitGate {
 /// 入口 warp 把 Android 的速度估计加热之后，用户进入平板后的前几十毫秒到
 /// 半秒内，同样的手速会被放大约 2 倍（PITFALLS 41/51）。这里给"用户自己的
 /// 位移"设一个速度上限：按 clock 的时间差补充令牌，越过的部分直接丢弃。
+/// 2.8.3 起硬窗口缩到 0.3s，窗口末尾再用 ENTRY_SPEED_RELEASE_S 的 smoothstep
+/// 把放行比例抬回 1，避免硬截止那一下的速度台阶。
 ///
 /// 为什么丢弃而不是排队补发：补发会在窗口结束时一次性灌进去，平板看到的是
 /// 一次瞬移，比不修还糟（2.6.7 的 40ms 冷却实测更差、2.6.8 整体回退，
@@ -1314,6 +1316,19 @@ impl EntrySpeedLimit {
             last_at: now,
             tokens: C::ENTRY_SPEED_BURST_PX,
         }
+    }
+
+    /// 2.8.3：平滑回落进度（0 = 硬窗口内，1 = 已完全放开）。
+    ///
+    /// 用 smoothstep 而不是线性：两端导数为 0，所以"开始放开"和"完全放开"
+    /// 这两个时刻都不会出现速度折点。
+    fn release_progress(&self, now: f64) -> f64 {
+        let over = now - self.started_at - C::ENTRY_SPEED_WINDOW_S;
+        if over <= 0.0 {
+            return 0.0;
+        }
+        let t = (over / C::ENTRY_SPEED_RELEASE_S).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 }
 
@@ -3480,9 +3495,9 @@ impl Router {
             return Ok(());
         }
         inner.entry_edge = Some(entry_edge);
-        // 2.8.1：从这里开始 0.5s 内给用户位移限速。入口 warp/pin 已经进了发送
-        // 队列，不受影响；限速只作用于用户自己在这段时间里推出来的位移，避免
-        // 被 Android 已加热的速度估计放成整屏（PITFALLS 41/51）。
+        // 2.8.3：从这里开始 0.3s 硬限速，再用 0.2s 平滑回落到不限速。入口
+        // warp/pin 已经进了发送队列，不受影响；限速只作用于用户自己在这段
+        // 时间里推出来的位移，避免被 Android 已加热的速度估计放成整屏（PITFALLS 41/51）。
         inner.entry_speed = Some(EntrySpeedLimit::start(self.clock.now()));
         inner.overflow = 0.0;
         inner.last_heartbeat = None;
@@ -3744,12 +3759,14 @@ impl Router {
         }
     }
 
-    /// 2.8.1：入口后 0.5s 内的指针速度上限（令牌桶）。
+    /// 2.8.1：入口后短窗内的指针速度上限（令牌桶）；2.8.3 起窗口末尾平滑回落。
     ///
-    /// 返回本事件允许进入估计器的原始计数（f64，可以是小数）。路口三条：
-    /// 1. 不在窗口内（或已过期）→ 原样放行，并把限速状态丢掉；
+    /// 返回本事件允许进入估计器的原始计数（f64，可以是小数）。路口四条：
+    /// 1. 硬窗口 + 回落期都过了 → 原样放行，并把限速状态丢掉；
     /// 2. 按时间差补充令牌（上限 = 冲刺量），位移在预算内 → 全部放行并扣账；
-    /// 3. 超出预算 → 按比例缩小计数（保持方向），把预算一次用完。
+    /// 3. 硬窗口内超出预算 → 按比例缩小计数（保持方向），把预算一次用完；
+    /// 4. 回落期内超出预算 → 先按硬比例算出本应放行的部分，再把本应被削掉的
+    ///    部分按 smoothstep 进度 s 放行：ratio = r + (1 - r) * s。
     ///
     /// 被削掉的位移**直接丢弃**：平板没收到这段位移，模型也同步少走同样距离，
     /// 两者仍然对齐；补发则会在窗口末尾变成一次瞬移（PITFALLS 37）。
@@ -3767,7 +3784,7 @@ impl Router {
         };
         let now = self.clock.now();
         let elapsed = now - limit.started_at;
-        if elapsed >= C::ENTRY_SPEED_WINDOW_S {
+        if elapsed >= C::ENTRY_SPEED_WINDOW_S + C::ENTRY_SPEED_RELEASE_S {
             inner.entry_speed = None;
             rdebug!("cap.speed off after={elapsed:.3}s");
             return (dx, dy);
@@ -3786,12 +3803,22 @@ impl Router {
             inner.entry_speed = Some(limit);
             return (dx, dy);
         }
-        let ratio = (limit.tokens / want).clamp(0.0, 1.0);
+        let hard = (limit.tokens / want).clamp(0.0, 1.0);
         limit.tokens = 0.0;
+        let soft = limit.release_progress(now);
         inner.entry_speed = Some(limit);
-        rdebug!(
-            "cap.speed cut d=({dx:.1},{dy:.1}) want={want:.1}px ratio={ratio:.2}"
-        );
+        // 回落期把"本应被削掉"的那部分按 s 放行：s=0 与硬窗口完全一致，
+        // s=1 等价于不再限速，所以两端切换都看不到速度台阶。
+        let ratio = hard + (1.0 - hard) * soft;
+        if soft > 0.0 {
+            rdebug!(
+                "cap.speed cut d=({dx:.1},{dy:.1}) want={want:.1}px ratio={ratio:.2} hard={hard:.2} soft={soft:.2}"
+            );
+        } else {
+            rdebug!(
+                "cap.speed cut d=({dx:.1},{dy:.1}) want={want:.1}px ratio={ratio:.2}"
+            );
+        }
         (dx * ratio, dy * ratio)
     }
 
@@ -3823,8 +3850,8 @@ impl Router {
             .motion
             .hid_clamp
             .clamp(1, i64::from(C::HID_CLAMP)) as i32;
-        // 2.8.1：入口后 0.5s 内限速。只削这件事里的"用户位移"：入口 burst 已经
-        // 在进入时整批入队，不经过这里。限速后剩余位移直接丢弃，不排队补发。
+        // 2.8.3：入口后 0.3s 硬限速 + 0.2s 平滑回落。只削这里的"用户位移"：
+        // 入口 burst 在进入时整批入队，不经过这里。被削掉的位移直接丢弃，不排队补发。
         let (ev_dx, ev_dy) = self.limit_entry_speed(inner, ev, estimator.xscale(), gain);
         let before_feed = estimator.position();
         let (dx, dy) = estimator.feed(ev_dx, ev_dy, gain, clamp);
@@ -7155,13 +7182,15 @@ mod tests {
             self.clear_reports();
         }
 
-        /// 让入口限速窗口过去（等价于用户穿屏后停手 0.5s 才开始动）。
+        /// 让入口限速窗口完全过去（硬窗口 + 平滑回落，等价于用户穿屏后停手
+        /// 半秒才开始动）。
         ///
         /// 出口与按键类用例都用"瞬时大位移"驱动，限速器会把它当成危险甩动削掉；
         /// 真实报文是 1kHz 的小步，这里先把窗口走完再继续。限速器自己的裁剪行为
-        /// 由 entry_speed_limit_* 三条用例覆盖。
+        /// 由 entry_speed_limit_* 用例覆盖。
         fn skip_entry_speed_window(&self) {
-            self.clock.advance(C::ENTRY_SPEED_WINDOW_S + 0.01);
+            self.clock
+                .advance(C::ENTRY_SPEED_WINDOW_S + C::ENTRY_SPEED_RELEASE_S + 0.01);
         }
 
         /// 锁内状态访问。
@@ -7799,12 +7828,12 @@ mod tests {
         assert_eq!(again, 0, "令牌用尽后不应再放出位移（不排队补发）: {again}");
     }
 
-    /// 2.8.1：限速窗口只覆盖穿屏那一下，0.5s 之后恢复 1:1。
+    /// 2.8.3：硬窗口与回落期都过去之后，限速状态彻底清掉、位移 1:1。
     ///
-    /// 用户在平板上的正常移动不能被长期打折：窗口过后同样的 60 计数应完整
+    /// 用户在平板上的正常移动不能被长期打折：总窗口过后同样的 60 计数应完整
     /// 送达，模型也照样走 60px（测试比例 1px/计数）。
     #[test]
-    fn entry_speed_limit_expires_after_the_window() {
+    fn entry_speed_limit_expires_after_the_soft_window() {
         let rig = make_rig(test_config());
         rig.session.set_pointer_truth(Some((5.0, 200.0)));
         rig.desktop.set_cursor(Some((1919, 1000)));
@@ -7813,14 +7842,70 @@ mod tests {
         assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
         rig.settle();
         rig.clear_reports();
-        rig.clock.advance(C::ENTRY_SPEED_WINDOW_S + 0.01);
+        rig.clock
+            .advance(C::ENTRY_SPEED_WINDOW_S + C::ENTRY_SPEED_RELEASE_S + 0.01);
         rig.raw(60, 0);
         rig.settle();
         let swept: i32 = rig.reports().iter().map(|report| report.1).sum();
-        assert_eq!(swept, 60, "窗口过后不应再限速: {swept}");
+        assert_eq!(swept, 60, "总窗口过后不应再限速: {swept}");
         assert!(
             rig.inner(|inner| inner.entry_speed.is_none()),
-            "窗口过后应丢掉限速状态"
+            "总窗口过后应丢掉限速状态"
+        );
+    }
+
+    /// 2.8.3：硬窗口结束后不是一刀摘掉，而是用 smoothstep 把放行比例抬回 1。
+    ///
+    /// 每段之前都等 40ms 以上让令牌桶补满（上限 48），再用同一个 120 计数
+    /// （低于 HID 单条上限，避免被 clamp 截断）采样：硬窗口只放 48；进入回落
+    /// 中点时约 0.72（≈86）；尾段已逼近全速。相邻采样之间的增量逐渐收敛，
+    /// 到总窗口结束时正好 120，没有"突然变快"的台阶。
+    #[test]
+    fn entry_speed_limit_releases_smoothly_after_the_hard_window() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((5.0, 200.0)));
+        rig.desktop.set_cursor(Some((1919, 1000)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+
+        let sample = |advance: f64| -> i32 {
+            rig.clock.advance(advance);
+            rig.clear_reports();
+            rig.raw(120, 0);
+            rig.settle();
+            rig.reports().iter().map(|report| report.1).sum()
+        };
+
+        // 回落刚开始 5ms：比硬窗口的 48 只多不到 1px。
+        let at_start = sample(C::ENTRY_SPEED_WINDOW_S + 0.005);
+        assert!(
+            (48..=49).contains(&at_start),
+            "回落起点应与硬窗口无缝衔接: {at_start}"
+        );
+        // 回落中点（s ≈ 0.54）：放行比例约 0.72，明显高于硬窗口但还不到全速。
+        let mid = sample(0.1);
+        assert!(
+            (84..=88).contains(&mid),
+            "回落中点应只放出一半余量: {mid}"
+        );
+        // 临近结束（s ≈ 0.998）：基本上全速。
+        let near_end = sample(0.09);
+        assert!(
+            (119..=120).contains(&near_end),
+            "回落尾段应几乎全部放行: {near_end}"
+        );
+        // 硬窗口 + 回落之后：状态清掉，原样 120。
+        let after = sample(0.015);
+        assert_eq!(after, 120, "回落结束后应完全放开: {after}");
+        assert!(
+            rig.inner(|inner| inner.entry_speed.is_none()),
+            "回落结束后应丢掉限速状态"
+        );
+        assert!(
+            at_start < mid && mid < near_end && near_end <= after,
+            "放行量必须单调上升: {at_start} {mid} {near_end} {after}"
         );
     }
 
