@@ -14,7 +14,7 @@
    - `src-tauri/Cargo.toml`
    - `padlend-core/Cargo.toml`
    改完后 `src-tauri/Cargo.lock` 与 `padlend-core/Cargo.lock` 会随 cargo 自动更新，一并提交。
-2. **写 CHANGELOG**：在 `docs/CHANGELOG.md` 顶部按现有格式新增 `## [X.Y.Z] — YYYY-MM-DD` 小节，说明本次改了什么；GitHub Release 的正文直接取自这里。没有小节就发不了版。
+2. **写 CHANGELOG**：在 `docs/CHANGELOG.md` 顶部按现有格式新增 `## [X.Y.Z] — YYYY-MM-DD` 小节，说明本次改了什么；GitHub Release 的正文直接取自这里。没有小节就发不了版。每条改动只写一句话，说清改了什么、修了什么或新增了什么功能，不展开实现细节（原因、文件位置、测试数据放 `docs/PITFALLS.md` 或提交信息里）。
 3. **跑测试**：前端 `npx vitest run`；引擎 `cargo test --manifest-path padlend-core\Cargo.toml`；改了外壳再加 `cargo test --manifest-path src-tauri\Cargo.toml`。测试失败不提交。
 4. **本地提交**：只 `git add` 本次涉及的文件（四处版本文件、两个 Cargo.lock、CHANGELOG、实际改动的文件），提交信息沿用历史风格（英文祈使句，一句话说清改了什么）。
 5. **本地构建安装包**：用 PowerShell 7 执行 `pwsh -File tools\release.ps1`。构建前确认没有 PadLend / padlend-core 进程占用文件。产物在 `dist\`：
@@ -33,10 +33,12 @@
 ## 三、发布（仅当用户明确指示）
 
 1. 先确认：工作区干净、四处版本号一致、`docs/CHANGELOG.md` 有对应版本小节、本地小版本构建成功。
-2. `git push origin master`
-3. 打 tag `vX.Y.Z`，与四处版本号完全一致
-4. `git push origin vX.Y.Z`，触发 `.github/workflows/release.yml` 自动构建并发布 Release（正文取自 CHANGELOG 对应小节）
+2. 汇总未发布版本：如果自上一个已发布 tag 以来积攒了多个未发布的小版本，把它们的改动一并写进本次版本小节（按版本分组或合并成一份清单）并提交。`release.yml` 只取 tag 对应版本的小节，不合并就会漏掉之前几个小版本的内容；这一步属于发布准备，不另占版本号。
+3. `git push origin master`
+4. 打 tag `vX.Y.Z`，与四处版本号完全一致
+5. `git push origin vX.Y.Z`，触发 `.github/workflows/release.yml` 自动构建并发布 Release（正文取自 CHANGELOG 中本版本小节，第 2 步必须在此之前完成）
 - tag 与版本号不一致时该工作流会直接失败，不要绕过。
+- Release 正文与 CHANGELOG 条目保持一句话说明：改了什么、修了什么、新增了什么功能，不展开实现细节。
 
 ## 四、始终不做
 
