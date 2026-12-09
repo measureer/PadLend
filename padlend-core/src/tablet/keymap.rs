@@ -292,6 +292,12 @@ pub fn modifier_bit(vk: i32, scan: i32, is_extended: bool) -> Option<u8> {
 
 /// 构造 8 字节 6KRO 报告：`[mod, 0x00, k1..k6]`（6.7.2）。
 ///
+/// **生产不发包**：真机报告由 `session.rs` 直接调 [`super::uhid::keyboard_report`]
+/// 组装（去重、跳 0、6KRO 先按优先）。这里保留严格校验版（对应 Python
+/// `keymap.key_report` 抛 `ValueError` 的语义）供单测与 Python 对照，
+/// `KeymapError` 的三个变体也由它覆盖；不要把它接回发送热路径，两套组装器
+/// 语义不同（这个会拒收第 7 个键、不跳 0、不去重）。
+///
 /// 与 Python 一样做**全量校验**：超过 6 个键、修饰位图超出 0..=255、任一 usage
 /// 超出 0..=255 都返回 `Err`（Python 抛 `ValueError`）。本函数**不去重、不跳 0**：
 /// 那是 [`super::uhid::keyboard_report`] 的职责。

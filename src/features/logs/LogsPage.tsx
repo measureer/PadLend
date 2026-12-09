@@ -28,7 +28,7 @@ function MetricsPanel() {
       <div className="metric-row"><span className="metric-label">时延</span><span className="metric-value">{metricLine(metrics, 'rtt')}</span></div>
       <div className="metric-row"><span className="metric-label">资源</span><span className="metric-value">{metricLine(metrics, 'cpu')}</span></div>
       <p className="field-hint" style={{ marginTop: 'var(--sp-4)' }}>
-        键名与 core.metrics.snapshot() 一致（raw_hz / send_hz / backlog / drop_pct / cpu_pct / mem_mb），不再做别名猜测。
+        键名来自引擎的 metrics 事件（raw_hz / send_hz / backlog / drop_pct / cpu_pct / mem_mb），不做别名猜测。
       </p>
     </Card>
   );

@@ -33,17 +33,14 @@ export interface Monitor {
   primary: boolean;
 }
 
-/** 外轮廓边段，同时承载 Placement 的段字段（扁平 DTO）。 */
+/** 外轮廓边段，与 serializers.rs 的 segment_dict 一致（只有这五个键）。
+ *  offset / scale / cornerPriority 属于 Placement（placement_dict 下发），别往这里加。 */
 export interface Segment {
   monitorHandle: number;
   edge: Edge;
   spanStart: number;
   spanEnd: number;
   length: number;
-  offset?: number;
-  /** 显示缩放（0.1–4.0）：平板在桌面上占多大，不改设备像素。 */
-  scale?: number;
-  cornerPriority?: Edge | null;
 }
 
 export interface Placement {
@@ -165,8 +162,10 @@ export interface Config {
     volume_down: string;
   };
   ui: {
+    /** 预留：界面目前只有中文，字段保留以兼容旧配置（引擎仍会解析）。 */
     language: string;
     theme: Theme;
+    /** 预留：托盘气泡尚未实现（Rust 侧只有字段，没有气泡代码），保留以兼容旧配置。 */
     tray_notifications: boolean;
     close_to_tray: boolean;
   };

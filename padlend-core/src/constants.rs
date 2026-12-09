@@ -329,13 +329,20 @@ pub const HID_MOUSE_PRODUCT_ID: u16 = 0x0001;
 pub const HID_KEYBOARD_PRODUCT_ID: u16 = 0x0002;
 
 /// 鼠标设备名（UHID `name` 字段要求定长字节串）。
-pub const HID_MOUSE_NAME: &[u8] = b"PadLend Mouse";
+///
+/// 字面量只在 [`HID_MOUSE_DEVICE_NAME`] 里写一次，这里由它派生：两份手写字面量
+/// 只要有一份改了，注册名和 `dumpsys` 校验就会各说各话。
+pub const HID_MOUSE_NAME: &[u8] = HID_MOUSE_DEVICE_NAME.as_bytes();
 
-/// 同一个名字的 &str 形式：用于在 `dumpsys input` 文本里认设备
-/// （`Device <id>: PadLend Mouse`）。2.6.0 起入口 warp 用它的 hoveringPointers。
+/// 设备名的唯一来源：注册 `UHID_CREATE`、在 `dumpsys input` 文本里认设备
+/// （`Device <id>: PadLend Mouse`）、服务端清理校验的 grep 模式都取它。
+/// 2.6.0 起入口 warp 用它的 hoveringPointers。
 pub const HID_MOUSE_DEVICE_NAME: &str = "PadLend Mouse";
-/// 键盘设备名。
-pub const HID_KEYBOARD_NAME: &[u8] = b"PadLend Keyboard";
+/// 键盘设备名（字节串形式，由 [`HID_KEYBOARD_DEVICE_NAME`] 派生）。
+pub const HID_KEYBOARD_NAME: &[u8] = HID_KEYBOARD_DEVICE_NAME.as_bytes();
+/// 键盘设备名的唯一来源（含义同 [`HID_MOUSE_DEVICE_NAME`]）：
+/// 与原生命令的 grep 模式共用同一个字符串，避免校验和注册漂移。
+pub const HID_KEYBOARD_DEVICE_NAME: &str = "PadLend Keyboard";
 
 /// 5 键 + 相对 X/Y + 滚轮（附录 A.2）。长度以实际字节为准，不写死 0x34。
 pub const HID_MOUSE_DESCRIPTOR: &[u8] = &[
@@ -738,6 +745,14 @@ mod tests {
         assert_eq!(HID_KEYBOARD_DESCRIPTOR.last().copied(), Some(0xC0));
         assert_eq!(HID_MOUSE_NAME, b"PadLend Mouse");
         assert_eq!(HID_KEYBOARD_NAME, b"PadLend Keyboard");
+    }
+
+    #[test]
+    fn hid_device_names_have_a_single_source() {
+        // 2.8.0：设备名只在 *_DEVICE_NAME 里写一次，UHID_CREATE 的字节串由它派生；
+        // 注册 UHID、dumpsys 认设备、服务端校验三处共用同一个字符串。
+        assert_eq!(HID_MOUSE_NAME, HID_MOUSE_DEVICE_NAME.as_bytes());
+        assert_eq!(HID_KEYBOARD_NAME, HID_KEYBOARD_DEVICE_NAME.as_bytes());
     }
 
     #[test]

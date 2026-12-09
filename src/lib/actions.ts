@@ -12,7 +12,9 @@ import type {
   Theme,
 } from '../api/types';
 import { useAppStore } from '../store/appStore';
-import { fetchLatestRelease, resultFromTag, type UpdateResult } from './updates';
+import type { SettingsPatch } from './configSchema';
+import { layoutIdentity } from './layout';
+import { fetchLatestRelease, resultFromTag } from './updates';
 
 const store = () => useAppStore.getState();
 
@@ -22,10 +24,15 @@ export function applyTheme(theme: Theme): void {
 }
 
 let tabletClipboardSuppressUntil = 0;
+/** PC 剪贴板里最后一次同步过的内容：既是 PC→平板 的去重依据，也用来挡住「平板→PC→平板」的回写环。 */
+let lastPcClipboard = '';
 
 export async function noteTabletClipboard(text: string): Promise<void> {
   if (!text || !store().config.misc.clipboard_sync) return;
   tabletClipboardSuppressUntil = Date.now() + 1000;
+  // 抑制窗只有 1s，过期后 tickClipboardSync 会从 PC 剪贴板读到同一段文本；
+  // 不把它记成「已同步」就会再发回平板，形成回写环（B6-9）。
+  lastPcClipboard = text;
   await backend.clipboardWrite(text).catch(() => undefined);
   store().pushToast('平板剪贴板已同步到 PC');
 }
@@ -41,8 +48,6 @@ export async function tickClipboardSync(): Promise<boolean> {
   await backend.call(RPC.engineInjectClipboard, { text }).catch(() => undefined);
   return true;
 }
-
-let lastPcClipboard = '';
 
 export async function bootstrap(): Promise<void> {
   // ready 事件可能先于本调用完成 hydrate（events.ts 的 ready 处理器有同样的守卫）；
@@ -79,12 +84,16 @@ export async function bootstrap(): Promise<void> {
 export async function syncTray(): Promise<void> {
   const s = store();
   const captured = s.state === 'captured';
+  // connected 不再单独存一份：bootstrap.connected 恒等于 facts!==null（engine.rs 的
+  // snapshot 就是这么算的），复用 facts 避免第二个状态位漂移。
   await backend
-    .setTrayState(captured, s.connected, s.facts?.serial ?? '')
+    .setTrayState(captured, s.facts !== null, s.facts?.serial ?? '')
     .catch(() => undefined);
 }
 
 export async function refreshDevices(): Promise<void> {
+  // adb 扫描是秒级外部进程：上一次还没回来时再点「设备」标签只合并成一次（B6-13）。
+  if (store().busy.scan) return;
   store().setBusy('scan', true);
   try {
     const result = await backend.call<{ devices: DeviceItem[]; hint: string; error: string }>(RPC.devicesScan);
@@ -148,7 +157,9 @@ export async function cancelConnect(): Promise<void> {
 }
 
 export async function disconnectDevice(): Promise<void> {
-  store().setBusy('connect', true);
+  // 断开连接与「连接中」是两个状态：共用 busy.connect 会让断开期间出现
+  // 「取消连接」按钮、状态胶囊显示「连接中」（B6-2）。
+  store().setBusy('disconnect', true);
   store().appendLogs([makeLog('DEVICE', '断开当前设备')]);
   try {
     await backend.call(RPC.devicesDisconnect);
@@ -157,7 +168,7 @@ export async function disconnectDevice(): Promise<void> {
   } catch (error) {
     store().pushToast((error as Error).message, 'err');
   } finally {
-    store().setBusy('connect', false);
+    store().setBusy('disconnect', false);
   }
 }
 
@@ -200,7 +211,8 @@ export async function forgetDevice(serial: string): Promise<void> {
 
 export async function saveLayout(placement: Placement): Promise<void> {
   const s = store();
-  const identity = s.facts?.hardwareSerial || s.facts?.serial || '';
+  // 与引擎 layout_identity 同口径（hardwareSerial 优先、去空白），见 lib/layout.ts。
+  const identity = layoutIdentity(s.facts);
   const orientation = s.facts?.orientation || '';
   try {
     const result = await backend.call<{ config: Config; placement: Placement }>(RPC.layoutSave, {
@@ -230,9 +242,9 @@ export async function removeLayout(identity: string, orientation: string): Promi
       placement?: Placement | null;
     }>(RPC.layoutSave, { identity, orientation, remove: true });
     s.setConfig(result.config);
-    // 引擎可以不带回退摆位；那就再读一次当前摆位，别在界面上留下已经失效的旧预览。
-    const placement = result.placement !== undefined ? result.placement : await readPlacement();
-    s.removeLayout(placement ?? null);
+    // 引擎的 layout_remove 总是带回当前生效的摆位（删除后回退全局，或 null），
+    // 不需要再补读 layout.initial（旧回退分支不可达，早已被引擎保证）。
+    s.removeLayout(result.placement ?? null);
     if (result.removed) s.pushToast('已移除该方向布局，回退到全局摆位');
     else s.pushToast('当前方向没有自定义布局', 'warn');
   } catch (error) {
@@ -240,17 +252,7 @@ export async function removeLayout(identity: string, orientation: string): Promi
   }
 }
 
-/** 读取引擎当前生效的摆位（layout.initial）；失败时保留界面上的值。 */
-async function readPlacement(): Promise<Placement | null> {
-  try {
-    const result = await backend.call<{ placement?: Placement | null }>(RPC.layoutInitial);
-    return result?.placement !== undefined ? result.placement : store().placement;
-  } catch {
-    return store().placement;
-  }
-}
-
-export async function saveConfig(patch: Partial<Config>, successText = '设置已保存'): Promise<boolean> {
+export async function saveConfig(patch: SettingsPatch, successText = '设置已保存'): Promise<boolean> {
   const s = store();
   try {
     const result = await backend.call<{ config: Config; issues: string[]; path: string }>(RPC.configSave, { patch });
@@ -329,7 +331,8 @@ export async function exportDiagnostics(): Promise<void> {
   try {
     const result = await backend.call<{ path: string }>(RPC.diagnosticsExport);
     store().setDiagnostics({ status: `已导出：${result.path}` });
-    store().pushToast('诊断包已导出到桌面');
+    // 引擎优先写 Downloads、其次桌面（diagnostics.rs 的 default_export_dir），不能写死「桌面」。
+    store().pushToast(`诊断包已导出：${result.path}`);
   } catch (error) {
     store().pushToast((error as Error).message, 'err');
   }
@@ -363,22 +366,26 @@ export async function openPath(kind: 'config' | 'logs' | 'notices'): Promise<voi
 export async function checkUpdates(): Promise<void> {
   const s = store();
   s.setUpdate({ checking: true, error: '' });
-  try {
-    // 外壳里优先走 Rust（WinHTTP：能用系统代理，也不受浏览器 CORS 限制）；
-    // 浏览器预览 / 外壳命令失败时退回纯前端 fetch。
-    let result: UpdateResult | null = null;
-    if (isTauri) {
-      try {
-        const payload = await backend.checkUpdate();
-        result = resultFromTag(s.version, payload.tag, payload.release);
-      } catch {
-        result = null;
-      }
+  const checkedAt = new Date().toLocaleString('zh-CN');
+  // 外壳里只走 Rust（WinHTTP：能用系统代理）。以前失败后回退到 fetch，但
+  // tauri.conf.json 的 CSP 只放行 ipc:，api.github.com 必被 WebView 拦掉，
+  // 用户看到的只是一个 CSP 报错，真实原因（403/超时/代理）全被掩盖（B6-10）。
+  if (isTauri) {
+    try {
+      const payload = await backend.checkUpdate();
+      s.setUpdate({ checking: false, result: resultFromTag(s.version, payload.tag, payload.release), error: '', checkedAt });
+    } catch (error) {
+      const message = (error as Error).message || String(error);
+      s.setUpdate({ checking: false, result: null, error: `检查更新失败：${message}（请检查网络或系统代理）`, checkedAt });
     }
-    const final = result ?? (await fetchLatestRelease(s.version));
-    s.setUpdate({ checking: false, result: final, error: '', checkedAt: new Date().toLocaleString('zh-CN') });
+    return;
+  }
+  // 浏览器预览没有 Rust 外壳，只能直接 fetch GitHub（仅开发预览用）。
+  try {
+    const result = await fetchLatestRelease(s.version);
+    s.setUpdate({ checking: false, result, error: '', checkedAt });
   } catch (error) {
-    s.setUpdate({ checking: false, error: (error as Error).message, checkedAt: new Date().toLocaleString('zh-CN') });
+    s.setUpdate({ checking: false, result: null, error: (error as Error).message, checkedAt });
   }
 }
 
@@ -411,16 +418,31 @@ export async function wizardFinish(autoConnect: boolean, closeToTray: boolean): 
 }
 
 export async function quitApp(): Promise<void> {
+  // 唯一退出入口：backend.shutdown() 自己完成「引擎收尾 + 关服务 + 退出进程」。
+  // 不用 windowClose()：close_to_tray=true 时它会被 prevent_close 拦下，只隐藏
+  // 窗口，进程/托盘/遮罩都还在；也不再由调用方按 isTauri 分叉到第二个方法。
   await backend.shutdown().catch(() => undefined);
-  // 不能用 windowClose()：close_to_tray=true 时它会被 prevent_close 拦下，
-  // 只隐藏窗口，进程/托盘/遮罩都还在（缺陷 B）。
-  if (isTauri) await backend.quitApp().catch(() => undefined);
+}
+
+/** 日志内容指纹：引擎每次「重新载入」都返回最近 200 条，其中大部分已经在 store 里。
+ *  引擎不下发稳定序号（types.ts 的 seq 是前端本地加的），只能按内容三元组去重（B6-11）。 */
+function logKey(entry: LogEntry): string {
+  return `${entry.timestamp}\u0000${entry.event}\u0000${entry.message}`;
 }
 
 export async function loadRecentLogs(): Promise<void> {
   try {
     const result = await backend.call<{ logs: LogEntry[] }>(RPC.logsRecent, { limit: 200 });
-    store().appendLogs(result.logs);
+    // 以前直接 append：点五次「重新载入」就多出 1000 行重复，把新日志挤出 2000 条上限。
+    const seen = new Set(store().logs.map(logKey));
+    const fresh: LogEntry[] = [];
+    for (const entry of result.logs) {
+      const key = logKey(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      fresh.push(entry);
+    }
+    store().appendLogs(fresh);
   } catch {
     // 日志是旁路信息，加载失败不影响主流程。
   }

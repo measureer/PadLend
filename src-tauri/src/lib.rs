@@ -100,7 +100,8 @@ pub fn run() {
                     let _ = app.emit("tray:minimized", json!({}));
                 } else {
                     // setup 中一定已 manage，窗口关闭事件发生时状态可用。
-                    app.state::<Arc<bridge::Bridge>>().shutdown();
+                    // 与 quit_app / 托盘退出共用同一条收尾路径（bridge 侧有界等待）。
+                    commands::shutdown_bridge(app.state::<Arc<bridge::Bridge>>().inner());
                 }
             }
         })

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { defaultConfig } from '../api/mock';
+import { defaultConfig } from '../lib/defaults';
 import { useAppStore } from '../store/appStore';
 
 const mocks = vi.hoisted(() => ({
@@ -25,7 +25,6 @@ vi.mock('../api/client', () => ({
     devicesCancel: 'devices.cancel',
     configSave: 'config.save',
     layoutSave: 'layout.save',
-    layoutInitial: 'layout.initial',
   },
 }));
 
@@ -36,6 +35,7 @@ import {
   refreshDevices,
   removeLayout,
   saveConfig,
+  saveLayout,
   toggleTheme,
 } from '../lib/actions';
 
@@ -53,7 +53,6 @@ function resetStore(): void {
     selectedSerial: '',
     logs: [],
     state: 'idle',
-    connected: false,
     facts: null,
     theme: 'dark',
     placement: null,
@@ -179,27 +178,65 @@ describe('动作层错误分支', () => {
     });
   });
 
-  it('当前方向没有自定义布局时只提示，不清掉预览', async () => {
+  it('当前方向没有自定义布局时用引擎回退摆位刷新预览', async () => {
     const config = defaultConfig();
-    const current = {
+    const fallback = {
       monitorHandle: 2, edge: 'right' as const, spanStart: 0, spanEnd: 1080, length: 1080,
-      offset: 0.5, scale: 1, cornerPriority: 'right' as const,
+      offset: 0.25, scale: 1, cornerPriority: null,
     };
-    useAppStore.setState({ placement: current, layoutDirty: false });
-    mocks.call
-      .mockResolvedValueOnce({ ok: true, removed: false, config })
-      .mockResolvedValueOnce({ placement: current });
+    useAppStore.setState({ placement: null, layoutDirty: false });
+    mocks.call.mockResolvedValueOnce({ ok: true, removed: false, config, placement: fallback });
 
     await removeLayout('R58M3C0ABCDE', 'portrait');
 
     const state = useAppStore.getState();
-    expect(mocks.call).toHaveBeenLastCalledWith('layout.initial');
-    expect(state.placement).toEqual(current);
+    // 不再补读 layout.initial：引擎的 layout_remove 总是带回当前生效的摆位。
+    expect(mocks.call).toHaveBeenCalledTimes(1);
+    expect(state.placement).toEqual(fallback);
     expect(state.layoutDirty).toBe(false);
     expect(state.toasts[state.toasts.length - 1]).toMatchObject({
       text: '当前方向没有自定义布局',
       tone: 'warn',
     });
+  });
+
+  it('引擎明确返回 placement: null 时清掉失效预览', async () => {
+    const config = defaultConfig();
+    useAppStore.setState({
+      placement: {
+        monitorHandle: 1, edge: 'left' as const, spanStart: 0, spanEnd: 100, length: 100,
+        offset: 0.5, scale: 1, cornerPriority: null,
+      },
+      layoutDirty: true,
+    });
+    mocks.call.mockResolvedValueOnce({ ok: true, removed: true, config, placement: null });
+
+    await removeLayout('R58M3C0ABCDE', 'landscape');
+
+    expect(useAppStore.getState().placement).toBeNull();
+    expect(useAppStore.getState().layoutDirty).toBe(false);
+  });
+
+  it('保存布局的 identity 与引擎 layout_identity 同口径（去空白、hardwareSerial 优先）', async () => {
+    const config = defaultConfig();
+    useAppStore.setState({
+      facts: {
+        serial: 'R58M3C0ABCDE', model: 'HONOR MagicPad 3', width: 3200, height: 2136,
+        orientation: 'landscape', xscale: 1, pointerSpeed: -3, hardwareSerial: '  HW-001  ',
+      },
+    });
+    const placement = {
+      monitorHandle: 1, edge: 'left' as const, spanStart: 0, spanEnd: 100, length: 100,
+      offset: 0.5, scale: 1, cornerPriority: null,
+    };
+    mocks.call.mockResolvedValueOnce({ config, placement });
+
+    await saveLayout(placement);
+
+    expect(mocks.call).toHaveBeenLastCalledWith('layout.save', expect.objectContaining({
+      identity: 'HW-001',
+      orientation: 'landscape',
+    }));
   });
 
   it('移除布局失败时保留预览并提示错误', async () => {

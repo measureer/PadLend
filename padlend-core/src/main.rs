@@ -112,12 +112,21 @@ fn main() -> ExitCode {
 /// 是否请求模拟模式：只看环境变量，缺省为 false（真实设备）。
 fn simulate_requested() -> bool {
     match std::env::var("PADLEND_SIMULATE") {
-        Ok(value) => matches!(
-            value.trim().to_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        ),
+        Ok(value) => parse_simulate_value(&value),
         Err(_) => false,
     }
+}
+
+/// `PADLEND_SIMULATE` 的取值语义（A12）。
+///
+/// 只有显式的真值才进入模拟模式；`0` / `false` / `off` / 空值都表示真实设备。
+/// 历史外壳用 `env::var(...).is_ok()`（存在即为真），导致 `PADLEND_SIMULATE=0`
+/// 反而连不上真机；现在两侧都走这一个判定。
+fn parse_simulate_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 /// `--debug-raw` 主循环：每秒打印一次计数（格式沿用 1.x Python 版，便于历史输出 diff）。
@@ -160,4 +169,19 @@ fn run_debug_raw(args: &Args) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simulate_env_accepts_only_explicit_truthy_values() {
+        for value in ["1", "true", "TRUE", " yes ", "On"] {
+            assert!(parse_simulate_value(value), "{value:?} 应进入模拟模式");
+        }
+        for value in ["0", "false", "off", "no", "", "  ", "2", "simulate"] {
+            assert!(!parse_simulate_value(value), "{value:?} 不应进入模拟模式");
+        }
+    }
 }

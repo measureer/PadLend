@@ -19,75 +19,19 @@ import type {
 } from './types';
 import { APP_VERSION } from '../lib/version';
 import { clampScale, SCALE_DEFAULT } from '../lib/geometry';
+import { defaultConfig } from '../lib/defaults';
 
 export type EventHandler = (payload: unknown) => void;
 
-export function defaultConfig(): Config {
+/** 演示模式额外填充的「上次连接的设备」；默认配置本身 known/macs 是空的。 */
+function demoConfig(): Config {
+  const config = defaultConfig();
   return {
-    version: 1,
+    ...config,
     device: {
-      serial: '',
-      prefer_usb: true,
-      // 与 padlend-core 的 DeviceCfg::default() 一致：2.5.4 起首装不自动连接。
-      auto_connect: false,
-      server_port: 1234,
+      ...config.device,
       known: ['192.168.1.23:5555'],
       macs: { '192.168.1.23:5555': 'a4:ef:39:1c:22:08' },
-    },
-    // 与 padlend-core 的 PlacementCfg::default() 一致：monitor 空 = 主屏，span 0..1600。
-    // 演示用的实时摆位是另一份（MockBackend.placement），按演示桌面单独算。
-    placement: {
-      monitor: '',
-      edge: 'right',
-      span_start: 0,
-      span_end: 1600,
-      offset: 0.5,
-      scale: 1.0,
-      corner_priority: 'right',
-    },
-    layouts: { devices: {} },
-    motion: {
-      gain: 1.0,
-      report_hz: 125,
-      hid_clamp: 127,
-      entry_margin_px: 2,
-      exit_overflow_px: 120,
-      debounce_ms: 250,
-      arm_px: 10,
-      arm_window_ms: 80,
-      edge_band_px: 1,
-      boundary_inset_px: 0,
-    px_per_count: 2.0,
-    },
-    keyboard: {
-      forward: true,
-      suppress_pc: true,
-      layout: 'us',
-      passthrough_keys: ['VK_LWIN', 'VK_RWIN'],
-    },
-    hotkeys: {
-    toggle: 'Ctrl+Alt+S',
-    panic: 'Ctrl+Alt+Q',
-    back: 'Ctrl+Alt+B',
-    home: 'Ctrl+Alt+H',
-    recents: 'Ctrl+Alt+R',
-    notifications: 'Ctrl+Alt+N',
-    power: 'Ctrl+Alt+P',
-    volume_up: 'Ctrl+Alt+PageUp',
-    volume_down: 'Ctrl+Alt+PageDown',
-  },
-    ui: {
-      language: 'zh_CN',
-      theme: 'dark',
-      tray_notifications: true,
-      // 与 padlend-core 的 UiCfg::default() 一致：2.5.4 起首装默认收进托盘。
-      close_to_tray: true,
-    },
-    misc: {
-      clipboard_sync: true,
-      keep_screen_on: false,
-      restore_pointer_speed: -3,
-      forward_audio: false,
     },
   };
 }
@@ -217,7 +161,7 @@ const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 export class MockBackend {
   readonly isMock = true;
   private listeners = new Map<string, Set<EventHandler>>();
-  private config = defaultConfig();
+  private config = demoConfig();
   private devices = INITIAL_DEVICES.map((d) => ({ ...d }));
   private facts: DeviceFacts | null = null;
   private state = 'idle';
@@ -266,11 +210,30 @@ export class MockBackend {
     }, 2000);
   }
 
+  /** 最后一个订阅者离开时停表：没有窗口监听时真实后端不会继续算指标。 */
+  private stopTimers(): void {
+    if (!this.timer) return;
+    clearInterval(this.timer);
+    this.timer = null;
+  }
+
+  private hasListeners(): boolean {
+    for (const handlers of this.listeners.values()) {
+      if (handlers.size > 0) return true;
+    }
+    return false;
+  }
+
   /** 指针校准的模拟状态（只有 mock 用）。 */
   private calib = { active: false, countsX: 0, countsY: 0 };
 
   /** 演示连接被 devices.cancel 中止的标记（只有 mock 用）。 */
   private connectAborted = false;
+
+  /** 交还控制权 / 急停 / 断开时引擎会把 calib_active 置 false（router.rs begin_return），计数保留。 */
+  private endCalibration(): void {
+    this.calib.active = false;
+  }
 
   private calibReading() {
     const height = this.facts?.height ?? 2136;
@@ -290,7 +253,11 @@ export class MockBackend {
     if (!this.listeners.has(event)) this.listeners.set(event, new Set());
     this.listeners.get(event)!.add(handler);
     this.startTimers();
-    return () => this.listeners.get(event)?.delete(handler);
+    return () => {
+      this.listeners.get(event)?.delete(handler);
+      // 窗口销毁后所有订阅都会退订；没有订阅者就停掉演示时钟，别让定时器泄漏。
+      if (!this.hasListeners()) this.stopTimers();
+    };
   }
 
   private emit(event: string, payload: unknown): void {
@@ -372,7 +339,8 @@ export class MockBackend {
         await delay(500);
         // 等待期间被 devices.cancel 中止就直接返回，别把演示状态机假装连上。
         if (this.connectAborted) {
-          result = { ok: false, message: '连接已取消' };
+          // 引擎对「等待期间被取消」返回 cancelled:true，前端据此区分主动取消与失败。
+          result = { ok: false, cancelled: true, message: '连接已取消' };
           break;
         }
         this.facts = { ...FACTS };
@@ -383,6 +351,7 @@ export class MockBackend {
         break;
       }
       case 'devices.disconnect':
+        this.endCalibration();
         this.facts = null;
         this.setState('idle', 'device.disconnect');
         this.emit('facts', null);
@@ -409,9 +378,37 @@ export class MockBackend {
         break;
       }
       case 'devices.remove': {
-        const serial = String(params.serial ?? '');
+        const serial = String(params.serial ?? '').trim();
+        if (!serial) {
+          // 引擎对空 serial 直接返回 { ok: false }，不删任何记录。
+          result = { ok: false };
+          break;
+        }
+        const current = this.config.device.serial;
+        const online = this.devices.find((d) => d.serial === serial)?.online === true;
+        const wasActive =
+          this.facts !== null &&
+          (this.facts.serial.toLowerCase() === serial.toLowerCase() ||
+            this.facts.hardwareSerial.toLowerCase() === serial.toLowerCase());
         this.devices = this.devices.filter((d) => d.serial !== serial);
+        if (wasActive) {
+          // 与 api.rs 一致：在线设备先断开，会话与事实立刻清掉。
+          this.facts = null;
+          this.endCalibration();
+          this.emit('facts', null);
+          this.setState('idle', 'device.remove');
+          this.pushLog('DEVICE', `已断开在线设备 ${serial}`);
+        }
+        if (wasActive || online || current === serial) {
+          // 删掉的若是当前设备，把 device.serial 换成剩余设备第一台（没有就清空）。
+          this.config = {
+            ...this.config,
+            device: { ...this.config.device, serial: this.devices[0]?.serial ?? '' },
+          };
+        }
+        // 引擎删记录后总会 save_config 并下发 config（即使 device.serial 没变）。
         this.emit('devices', { devices: this.devices, error: '' });
+        this.emit('config', { config: this.config, issues: [] });
         this.pushLog('DEVICE', `已从列表移除 ${serial}`);
         result = { ok: true, config: this.config };
         break;
@@ -476,11 +473,14 @@ export class MockBackend {
         break;
       }
       case 'engine.toggle':
+        // 交还控制权时结束校准（engine 的 begin_return 会置 calib_active=false，计数保留）。
+        if (this.state === 'captured') this.endCalibration();
         this.setState(this.state === 'captured' ? 'idle' : 'captured', 'manual.toggle');
         this.pushLog('MANUAL', '手动接管 / 交还');
         result = { ok: true };
         break;
       case 'engine.panic':
+        this.endCalibration();
         this.setState('idle', 'panic');
         this.pushLog('PANIC', '急停：已释放遮罩与输入');
         result = { ok: true };
@@ -506,22 +506,44 @@ export class MockBackend {
         result = this.calibReading();
         break;
       case 'diagnostics.run': {
+        // 与 diagnostics.rs 的 summary 对齐：概要固定六行；device.serial 恒为打码值。
+        const primary = this.devices.find((d) => d.online);
+        const connected = Boolean(primary);
+        const deviceState = primary?.state ?? '';
+        const summary = [
+          `设备：${primary ? `${primary.serial}（${deviceState}）` : '未检测到设备'}`,
+          `XScale：${connected && this.facts ? this.facts.xscale.toFixed(1) : '未读取到'}`,
+          `pointer_speed：${connected && this.facts ? String(this.facts.pointerSpeed) : '未设置'}`,
+          `UHID 组：${connected ? '有' : '无'}`,
+          `UHID 可打开：${connected ? '是' : '否'}`,
+          'server jar：已就绪',
+        ];
+        // 没有在线设备时引擎的 adb 步骤以非零码结束，errors 里能看到原因；
+        // 有设备且各步成功时 errors 为空。
+        const errors = connected ? [] : ['adb devices -l 失败（exit 1）：未检测到设备'];
+        const serial = connected ? '<serial>' : '';
         this.diagnosticsText = [
           `PadLend ${APP_VERSION} 诊断报告`,
           '（设备序列号、IP/MAC、用户名与用户目录路径已自动打码）',
           '',
           '== 概要 ==',
-          '设备：<serial>（device）',
-          'XScale：1.0',
-          'pointer_speed：-3',
-          'UHID 组：有',
-          'UHID 可打开：是',
-          'server jar：已就绪',
+          `设备：${connected ? `${serial}（${deviceState}）` : '未检测到设备'}`,
+          summary[1],
+          summary[2],
+          summary[3],
+          summary[4],
+          summary[5],
           '',
           '== adb devices -l ==',
-          '<serial>\tdevice usb:1-1 product:p3 model:PadLend_Demo',
+          connected ? `${serial}\tdevice usb:1-1 product:p3 model:PadLend_Demo` : '（空）',
         ].join('\n');
-        result = { text: this.diagnosticsText, summary: [], errors: [], device: { serial: '<serial>', state: 'device' }, collectedAt: new Date().toISOString() };
+        result = {
+          text: this.diagnosticsText,
+          summary,
+          errors,
+          device: { serial, state: connected ? deviceState : '' },
+          collectedAt: new Date().toISOString(),
+        };
         break;
       }
       case 'diagnostics.export':
@@ -596,5 +618,4 @@ export class MockBackend {
   async setCloseToTray(): Promise<void> {}
   async setTrayState(): Promise<void> {}
   async shutdown(): Promise<void> {}
-  async quitApp(): Promise<void> {}
 }

@@ -4,7 +4,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import type { Config } from '../../api/types';
 import { Icon, type IconName } from '../../components/Icon';
 import { Banner, Button, Card, Field, NumberField, Select, Slider, Toggle } from '../../components/ui';
-import { SETTING_GROUPS, readField, validateConfig, settingsPatch, writeField, type FieldDef, type SettingGroup } from '../../lib/configSchema';
+import { rebaseDraft, SETTING_GROUPS, readField, validateConfig, settingsPatch, writeField, type FieldDef, type SettingGroup } from '../../lib/configSchema';
 import { saveConfig } from '../../lib/actions';
 import { useAppStore } from '../../store/appStore';
 import { HotkeyRecorder } from './HotkeyRecorder';
@@ -123,11 +123,23 @@ export function SettingsPage() {
   const lastExternal = useRef(config);
 
   useEffect(() => {
-    if (config !== lastExternal.current) {
-      lastExternal.current = config;
-      if (!dirty) setDraft(config);
+    if (config === lastExternal.current) return;
+    lastExternal.current = config;
+    if (!dirty) {
+      setDraft(config);
+      return;
     }
+    // 编辑期间引擎推来新配置（例如设备页刚移除了当前设备）：整份覆盖会吃掉用户
+    // 正在改的字段，整份保留又会让草稿留着过期 serial。只保留本页拥有的字段，
+    // 其余以引擎为准，用户把开关改回原值后 dirty 才能自己消失（B6-1）。
+    setDraft((prev) => rebaseDraft(prev, config));
   }, [config, dirty]);
+
+  // 保存成功或「放弃修改」后 dirty 归零：上面的 effect 已经把 lastExternal 前移，
+  // 同一份 config 不会再触发它，所以这里显式把草稿对齐回引擎的最新配置（B6-1）。
+  useEffect(() => {
+    if (!dirty && draft !== config) setDraft(config);
+  }, [config, dirty, draft]);
 
   // 2.0.1：dirty 每次按「草稿 vs 已保存配置」重新算，把值改回原样时徽章会自己消失。
   const commitDraft = (next: Config) => {
@@ -137,6 +149,13 @@ export function SettingsPage() {
 
   const change = (field: FieldDef, value: string | number | boolean) => {
     commitDraft(writeField(draft, field, value));
+    setBanner(null);
+  };
+
+  /** 放弃本页草稿：直接回到引擎当前配置（旧版没有这个出口，改错了只能逐个改回去）。 */
+  const discard = () => {
+    setDraft(config);
+    setDirty(false);
     setBanner(null);
   };
 
@@ -162,6 +181,7 @@ export function SettingsPage() {
         </div>
         <div className="page-actions">
           {dirty && <span className="badge warn">有未保存的修改</span>}
+          {dirty && <Button variant="ghost" icon="close" onClick={discard}>放弃修改</Button>}
           <Button variant="primary" icon="save" onClick={() => void save()}>保存设置</Button>
         </div>
       </div>
@@ -194,7 +214,7 @@ export function SettingsPage() {
 
       <div className="settings-footer">
         <span className="muted" style={{ fontSize: 'var(--fs-12)' }}>
-          配置文件：{configPath || '%APPDATA%\\PadLend\\config.yaml'} · 校验失败时会保留原文件并标红
+          配置文件：{configPath || '（路径尚未读取）'} · 校验失败时会保留原文件，并在页面上方提示原因
         </span>
         <Button variant="primary" icon="save" onClick={() => void save()}>保存设置</Button>
       </div>

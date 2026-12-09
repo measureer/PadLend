@@ -18,6 +18,9 @@ fn registry() -> &'static Mutex<BTreeSet<String>> {
 }
 
 /// 登记一条由 PadLend 建立的无线连接（必须带端口，如 `10.0.0.2:5555`）。
+///
+/// 这里的 `contains(':')` 不是「无线与否」的判定（那是 `logic::net::is_wireless_endpoint`
+/// 的事），而是「能不能直接 adb connect」的地址校验：裸 IP 没有端口，adb 不接受。
 pub fn mark(serial: &str) {
     let serial = serial.trim();
     if serial.is_empty() || !serial.contains(':') {

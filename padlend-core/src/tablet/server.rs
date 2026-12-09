@@ -5,7 +5,7 @@
 //!
 //! * 端口转发必须先 --remove 再 forward，否则 adb 会报 already exists；
 //! * 每台平板上的 app_process 只接受一次通道，退避重启前必须 kill；
-//! * 清理要幂等：kill → forward --remove → 校验（grep scrcpy 计数），
+//! * 清理要幂等：kill → forward --remove → 校验（grep PadLend UHID 设备名计数），
 //!   校验失败再补一刀 pkill，否则会留下幽灵 UHID（F7）；
 //! * jar 完整性用 vendor/SHA256SUMS 校验；本地 md5 与远端相同就跳过推送。
 //!
@@ -16,7 +16,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::constants as C;
 use crate::tablet::adb::{AdbApi, AdbError, AdbErrorCode, ChildHandle};
@@ -31,10 +31,23 @@ pub const KILL_PATTERNS: [&str; 3] = [
 ];
 /// 默认的清理特征（DESIGN 12.3 的"补一刀"用它）。
 pub const KILL_PATTERN: &str = KILL_PATTERNS[0];
-/// 清理校验命令：数 scrcpy 相关输入设备。
-pub const VERIFY_CMD: &str = "dumpsys input | grep -c scrcpy";
+/// 清理校验命令：数本程序注册的 UHID 设备（PadLend Mouse / PadLend Keyboard）。
+///
+/// 设备名从 constants 取，不在这里写第二份字符串，避免注册名和校验模式漂移
+/// （2.7.0 写的是 `grep -c scrcpy`，而 dumpsys input 里根本不会出现 scrcpy →
+/// 计数恒 0、校验恒"干净"，F7 的幽灵设备告警与补刀全是死代码）。
+pub fn verify_cmd() -> String {
+    format!(
+        "dumpsys input | grep -c -e '{}' -e '{}'",
+        C::HID_MOUSE_DEVICE_NAME,
+        C::HID_KEYBOARD_DEVICE_NAME
+    )
+}
 /// 清理阶段的超时（秒）。
 const CLEANUP_TIMEOUT: f64 = 2.0;
+/// 校验轮询间隔：UHID 摘除是内核异步做的，destroy 之后立刻 dumpsys 仍可能
+/// 数到旧设备，所以在窗口内反复采样，只有持续非 0 才判脏。
+const VERIFY_POLL_MS: u64 = 100;
 
 /// scrcpy-server jar 的名称（日志与报错文案里用）。
 fn jar_name(jar: &Path) -> String {
@@ -157,16 +170,6 @@ impl ScrcpyServer {
         self.port.lock().ok().and_then(|guard| *guard)
     }
 
-    /// 是否走音频通道。
-    pub fn audio(&self) -> bool {
-        self.audio
-    }
-
-    /// 本地 jar 路径。
-    pub fn jar(&self) -> &Path {
-        &self.jar
-    }
-
     /// 最近一次失败原因。
     pub fn last_error(&self) -> String {
         self.last_error
@@ -186,6 +189,17 @@ impl ScrcpyServer {
     /// 是否已经推送过（诊断用）。
     pub fn pushed(&self) -> bool {
         self.pushed.load(Ordering::SeqCst)
+    }
+
+    /// 本地 adb 客户端的 stderr 末尾（app_process 起不来时唯一的错误文本）。
+    pub fn stderr_tail(&self) -> String {
+        match self.proc.lock() {
+            Ok(guard) => guard
+                .as_ref()
+                .map(|child| child.stderr_tail())
+                .unwrap_or_default(),
+            Err(_) => String::new(),
+        }
     }
 
     /// 本地 Popen 是否还活着（对应 Python proc_alive）。
@@ -362,6 +376,9 @@ impl ScrcpyServer {
     }
 
     /// 推送 → 清理 → 启动 → 转发，返回端口（对应 start）。
+    ///
+    /// **仅测试调用**：生产启动序列在 session.rs（多路通道、超时与清理窗口都不同），
+    /// 改这里不会改变真机行为。
     pub fn start(&self) -> Result<u16, AdbError> {
         self.push_if_needed()?;
         let _ = self.kill(5.0);
@@ -400,30 +417,48 @@ impl ScrcpyServer {
         }
     }
 
-    /// 校验远端是否真的没有 scrcpy 残留（对应 verify_clean）。
+    /// 校验远端是否真的没有 PadLend 的 UHID 残留（对应 verify_clean）。
+    ///
+    /// 判定：窗口内采样到 0 → 干净；持续非 0 到超时 → 脏；输出不可解析 → 脏。
+    /// 注意 grep -c 在无匹配时退出码是 1，所以**不能**先看 rc 再看计数，
+    /// 否则设备其实干净时会被误判"校验失败"，每次退出都多补一刀 pkill。
     pub fn verify_clean(&self, timeout: f64) -> bool {
-        // 注意：grep -c 在没有匹配时退出码是 1，所以**不能**先看 rc 再看计数。
-        // Python 版也是先解析计数（server.py:268-281），这里必须保持一致，
-        // 否则设备其实干净时会被误判为"校验失败"，每次退出都多补一刀 pkill。
-        let (rc, text) = self.adb.shell_result(&[VERIFY_CMD], timeout);
-        let mut count: Option<i64> = None;
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
+        loop {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64()
+                .max(0.2);
+            match self.sample_uhid_count(remaining) {
+                Some(0) => {
+                    self.set_verify_detail("clean");
+                    return true;
+                }
+                Some(count) => {
+                    self.set_verify_detail(&format!("仍有 {count} 处 PadLend UHID 设备残留"));
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(VERIFY_POLL_MS));
+                }
+                None => return false,
+            }
+        }
+    }
+
+    /// 采一次 UHID 设备计数；None = 输出不可解析（detail 已写好）。
+    fn sample_uhid_count(&self, timeout: f64) -> Option<i64> {
+        let (rc, text) = self.adb.shell_result(&[verify_cmd().as_str()], timeout);
         for line in text.lines().rev() {
             let value = line.trim();
             if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
-                count = value.parse::<i64>().ok();
-                break;
+                if let Ok(count) = value.parse::<i64>() {
+                    return Some(count);
+                }
             }
         }
-        let Some(count) = count else {
-            self.set_verify_detail(&format!("grep 输出不可解析（rc={rc}）: {text:?}"));
-            return false;
-        };
-        if count != 0 {
-            self.set_verify_detail(&format!("仍有 {count} 处 scrcpy 残留"));
-            return false;
-        }
-        self.set_verify_detail("clean");
-        true
+        self.set_verify_detail(&format!("grep 输出不可解析（rc={rc}）: {text:?}"));
+        None
     }
 
     fn set_verify_detail(&self, detail: &str) {
@@ -434,6 +469,9 @@ impl ScrcpyServer {
 
     /// 退出序列（对应 stop）：kill → forward --remove → 校验，失败重试一次。
     /// 返回最终是否干净。
+    ///
+    /// **仅测试调用**：生产退出序列在 session.rs 的 stop/teardown（清理窗口与补刀
+    /// 时机不同），改这里不会改变真机行为。
     pub fn stop(&self) -> bool {
         if let Err(error) = self.kill(5.0) {
             eprintln!("[tablet.server] kill 失败: {}", error.detail);
@@ -736,6 +774,11 @@ mod tests {
         shell_ok_queue: VecDeque<bool>,
         shell_ok_calls: Vec<Vec<String>>,
         shell_results: VecDeque<(i32, String)>,
+        /// shell_results 用完后重复最后一条（模拟"持续脏"的远端）。
+        repeat_last: bool,
+        last_result: Option<(i32, String)>,
+        /// 模型：kill() 的 3 次 pkill 之后仍有幽灵设备，重试 pkill 之后才干净。
+        ghost_until_retry_pkill: bool,
         spawned: Vec<String>,
         stats: Option<Arc<Mutex<ChildStats>>>,
     }
@@ -783,6 +826,22 @@ mod tests {
             self
         }
 
+        /// 与 [with_shell_results] 相同，但队列用完后一直重复最后一条。
+        fn with_shell_results_hold(self, results: Vec<(i32, &str)>) -> Self {
+            let fake = self.with_shell_results(results);
+            if let Ok(mut guard) = fake.state.lock() {
+                guard.repeat_last = true;
+            }
+            fake
+        }
+
+        fn with_ghost_until_retry_pkill(self) -> Self {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.ghost_until_retry_pkill = true;
+            }
+            self
+        }
+
         fn snapshot(&self) -> std::sync::MutexGuard<'_, FakeState> {
             self.state.lock().expect("fake adb 状态锁")
         }
@@ -795,10 +854,25 @@ mod tests {
 
         fn shell_result(&self, _args: &[&str], _timeout: f64) -> (i32, String) {
             let mut guard = self.snapshot();
-            guard
-                .shell_results
-                .pop_front()
-                .unwrap_or((0, "0".to_string()))
+            if guard.ghost_until_retry_pkill {
+                // stop() 先跑 kill()（3 次 pkill），重试只在那之后发生。
+                let cleaned = guard.shell_ok_calls.len() > 3;
+                return if cleaned {
+                    (0, "0".to_string())
+                } else {
+                    (0, "2".to_string())
+                };
+            }
+            if let Some(result) = guard.shell_results.pop_front() {
+                guard.last_result = Some(result.clone());
+                return result;
+            }
+            if guard.repeat_last {
+                if let Some(result) = guard.last_result.clone() {
+                    return result;
+                }
+            }
+            (0, "0".to_string())
         }
 
         fn shell_ok(&self, args: &[&str], _timeout: f64) -> bool {
@@ -1092,10 +1166,48 @@ mod tests {
         assert!(server.verify_clean(2.0));
         assert_eq!(server.verify_detail(), "clean");
 
-        let adb = FakeAdb::new().with_shell_results(vec![(0, "3\n")]);
+        // 真幽灵设备不会自己消失：窗口内持续非 0 才判脏（短窗口，别真等 2s）。
+        let adb = FakeAdb::new().with_shell_results_hold(vec![(0, "3\n")]);
         let server = server_with(&adb, Some(2000));
-        assert!(!server.verify_clean(2.0));
-        assert_eq!(server.verify_detail(), "仍有 3 处 scrcpy 残留");
+        assert!(!server.verify_clean(0.05));
+        assert_eq!(server.verify_detail(), "仍有 3 处 PadLend UHID 设备残留");
+    }
+
+    #[test]
+    fn verify_clean_waits_for_async_uhid_removal() {
+        // destroy_uhid 之后内核可能还没摘完设备：窗口内先脏后干净应判干净，
+        // 否则每次正常退出都会误报 + 多补一刀 pkill。
+        let adb = FakeAdb::new().with_shell_results(vec![(0, "1\n"), (0, "0\n")]);
+        let server = server_with(&adb, Some(2000));
+        assert!(server.verify_clean(2.0));
+        assert_eq!(server.verify_detail(), "clean");
+    }
+
+    #[test]
+    fn verify_cmd_counts_padlend_uhid_devices_not_scrcpy() {
+        let cmd = verify_cmd();
+        assert!(cmd.contains("dumpsys input"), "cmd={cmd}");
+        assert!(cmd.contains("grep -c"), "cmd={cmd}");
+        // 模式串必须来自 constants（注册设备名），不能是硬编码的第二份字符串。
+        assert!(cmd.contains(C::HID_MOUSE_DEVICE_NAME), "cmd={cmd}");
+        assert!(cmd.contains(C::HID_KEYBOARD_DEVICE_NAME), "cmd={cmd}");
+        assert!(!cmd.contains("scrcpy"), "cmd={cmd}");
+    }
+
+    #[test]
+    fn grep_count_matches_clean_and_ghost_dumpsys_output() {
+        // 设备端 grep -c 的本地等价物（grep -c 按行计数，每个设备一行）。
+        fn count(dumpsys: &str) -> usize {
+            let patterns = [C::HID_MOUSE_DEVICE_NAME, C::HID_KEYBOARD_DEVICE_NAME];
+            dumpsys
+                .lines()
+                .filter(|line| patterns.iter().any(|pattern| line.contains(pattern)))
+                .count()
+        }
+        let clean = "INPUT MANAGER (dumpsys input)\n\nInput Devices:\n  Device 3: gpio-keys\n    Classes: KEYBOARD\n  Device 5: synaptics-touch\n    Classes: POINTER\n";
+        assert_eq!(count(clean), 0);
+        let ghosts = "Input Devices:\n  Device 737: PadLend Mouse\n    Classes: CURSOR | POINTER\n  Device 738: PadLend Keyboard\n    Classes: KEYBOARD\n";
+        assert_eq!(count(ghosts), 2);
     }
 
     #[test]
@@ -1135,8 +1247,9 @@ mod tests {
     }
 
     #[test]
-    fn stop_retries_pkill_when_the_first_check_fails() {
-        let adb = FakeAdb::new().with_shell_results(vec![(0, "2\n"), (0, "0\n")]);
+    fn stop_retries_pkill_when_the_device_stays_dirty() {
+        // 幽灵设备只在重试 pkill 之后消失：第一次 verify 会轮询满窗口 → 判脏。
+        let adb = FakeAdb::new().with_ghost_until_retry_pkill();
         let server = server_with(&adb, Some(2000));
         assert!(server.stop());
         let guard = adb.snapshot();

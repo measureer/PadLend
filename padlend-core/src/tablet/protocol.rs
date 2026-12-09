@@ -22,10 +22,10 @@
 pub const MSG_INJECT_KEYCODE: u8 = 0;
 /// INJECT_TEXT：UTF-8 直注入（6.7.4 中文备选路径）。
 pub const MSG_INJECT_TEXT: u8 = 1;
-/// INJECT_TOUCH_EVENT：不使用（F2：绝对注入没有系统指针）。
-pub const MSG_INJECT_TOUCH_EVENT: u8 = 2;
-/// INJECT_SCROLL_EVENT：不使用（滚轮走 UHID）。
-pub const MSG_INJECT_SCROLL_EVENT: u8 = 3;
+// type 2（INJECT_TOUCH_EVENT）与 type 3（INJECT_SCROLL_EVENT）本项目不使用：
+// 绝对注入没有系统指针（F2），滚轮走 UHID。这里不定义常量——没人引用的
+// 常量只会被误读成「有实现」；type 号与 scrcpy app/src/control_msg.h 对齐，
+// 空号保留原义。
 /// BACK_OR_SCREEN_ON：按键/亮屏。
 pub const MSG_BACK_OR_SCREEN_ON: u8 = 4;
 /// EXPAND_NOTIFICATION_PANEL：展开通知栏（scrcpy 5.0.1 的 type 5，无载荷）。

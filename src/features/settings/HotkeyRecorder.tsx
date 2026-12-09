@@ -30,6 +30,11 @@ export function HotkeyRecorder({ value, label, placeholder, onChange }: HotkeyRe
   const error = recording ? '' : comboError(value);
   // 上一次按下的修饰键：第二次在 400ms 内按同一个键就写成「Ctrl+Ctrl」。
   const lastModifier = useRef<{ name: string; at: number } | null>(null);
+  // onChange 来自设置页，是每次渲染都新建的内联箭头（(value) => onChange(field, value)）。
+  // 放进 effect 依赖会让录制期间每敲一个键都重绑 window 监听；用 ref 存最新回调，
+  // effect 只跟 recording 走（B6-14）。
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
 
   useEffect(() => {
     if (!recording) return undefined;
@@ -47,7 +52,7 @@ export function HotkeyRecorder({ value, label, placeholder, onChange }: HotkeyRe
         const now = Date.now();
         const previous = lastModifier.current;
         if (name && previous && previous.name === name && now - previous.at <= DOUBLE_TAP_MS) {
-          onChange(`${name}+${name}`);
+          onChangeRef.current(`${name}+${name}`);
           lastModifier.current = null;
           setHint('');
           setRecording(false);
@@ -72,13 +77,13 @@ export function HotkeyRecorder({ value, label, placeholder, onChange }: HotkeyRe
         setHint(problem);
         return;
       }
-      onChange(next);
+      onChangeRef.current(next);
       setHint('');
       setRecording(false);
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recording, onChange]);
+  }, [recording]);
 
   const keys = comboKeys(value);
 

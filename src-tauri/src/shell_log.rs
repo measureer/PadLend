@@ -26,19 +26,17 @@ fn started() -> &'static Instant {
 }
 
 /// 外壳日志路径（与 service.log 同目录）。
+///
+/// 目录解析只有 `padlend_core::logic::paths::log_dir` 一份：2.8.0 之前这里
+/// 自己读 LOCALAPPDATA，兜底是临时目录，而引擎的兜底是 config_dir/logs ——
+/// 用户点「打开日志目录…」可能打开一个没有 service.log 的空目录。
 pub fn log_path() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir());
-    base.join("PadLend").join("shell.log")
+    log_dir().join("shell.log")
 }
 
 /// 日志目录（shell.log 与引擎 service.log 所在）。托盘「打开日志目录…」打开它。
 pub fn log_dir() -> PathBuf {
-    log_path()
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    padlend_core::logic::paths::log_dir()
 }
 
 /// 启动时调用一次：建目录、必要时轮转、写一行版本头。

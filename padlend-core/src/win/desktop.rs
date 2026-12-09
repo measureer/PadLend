@@ -540,45 +540,56 @@ impl DesktopMap {
 
     /// 按 6.3.6 裁决角落同时命中的两条边。
     ///
-    /// 方向足够明确（最高分 > 0 且比次高分高 15% 以上）时取最高分；否则取 `priority`
-    /// 指定的边，没有偏好则取最高分（分数相同保持输入顺序）。
+    /// 打分与裁决只有 [`resolve_corner_segments`] 一份实现，测试替身也调它。
     pub fn resolve_corner(
         &self,
         segments: &[EdgeSegment],
         delta: (i32, i32),
         priority: Option<Edge>,
     ) -> Option<EdgeSegment> {
-        let first = segments.first()?;
-        if segments.len() == 1 {
-            return Some(*first);
-        }
-
-        let (dx, dy) = delta;
-        let mut scored: Vec<(EdgeSegment, f64)> = segments
-            .iter()
-            .map(|seg| {
-                let (nx, ny) = seg.edge.outward_normal();
-                let score = dx as i64 * nx as i64 + dy as i64 * ny as i64;
-                (*seg, score as f64)
-            })
-            .collect();
-        // 稳定排序：分数相同时保持输入顺序（Python 的 sorted 同样是稳定排序）。
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-
-        let (best, best_score) = scored[0];
-        let second_score = scored.get(1).map(|(_, score)| *score).unwrap_or(0.0);
-        if best_score > 0.0
-            && (best_score - second_score) / best_score.max(1.0) > CORNER_DIRECTION_RATIO
-        {
-            return Some(best);
-        }
-        if let Some(priority) = priority {
-            if let Some((seg, _)) = scored.iter().find(|(seg, _)| seg.edge == priority) {
-                return Some(*seg);
-            }
-        }
-        Some(best)
+        resolve_corner_segments(segments, delta, priority)
     }
+}
+
+/// 按 6.3.6 裁决角落同时命中的两条边（[`DesktopMap::resolve_corner`] 与测试替身共用）。
+///
+/// 方向足够明确（最高分 > 0 且比次高分高 15% 以上）时取最高分；否则取 `priority`
+/// 指定的边，没有偏好则取最高分（分数相同保持输入顺序）。
+pub(crate) fn resolve_corner_segments(
+    segments: &[EdgeSegment],
+    delta: (i32, i32),
+    priority: Option<Edge>,
+) -> Option<EdgeSegment> {
+    let first = segments.first()?;
+    if segments.len() == 1 {
+        return Some(*first);
+    }
+
+    let (dx, dy) = delta;
+    let mut scored: Vec<(EdgeSegment, f64)> = segments
+        .iter()
+        .map(|seg| {
+            let (nx, ny) = seg.edge.outward_normal();
+            let score = dx as i64 * nx as i64 + dy as i64 * ny as i64;
+            (*seg, score as f64)
+        })
+        .collect();
+    // 稳定排序：分数相同时保持输入顺序（Python 的 sorted 同样是稳定排序）。
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
+
+    let (best, best_score) = scored[0];
+    let second_score = scored.get(1).map(|(_, score)| *score).unwrap_or(0.0);
+    if best_score > 0.0
+        && (best_score - second_score) / best_score.max(1.0) > CORNER_DIRECTION_RATIO
+    {
+        return Some(best);
+    }
+    if let Some(priority) = priority {
+        if let Some((seg, _)) = scored.iter().find(|(seg, _)| seg.edge == priority) {
+            return Some(*seg);
+        }
+    }
+    Some(best)
 }
 
 #[cfg(test)]

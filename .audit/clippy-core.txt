@@ -1,0 +1,57 @@
+src\logic\router.rs:733:26: warning: this `map_or` can be simplified
+src\logic\router.rs:1118:12: warning: very complex type used. Consider factoring parts into `type` definitions
+src\logic\router.rs:1120:14: warning: very complex type used. Consider factoring parts into `type` definitions
+src\logic\router.rs:1122:18: warning: very complex type used. Consider factoring parts into `type` definitions
+src\logic\router.rs:1124:16: warning: very complex type used. Consider factoring parts into `type` definitions
+src\logic\router.rs:4956:29: warning: this `if let` can be collapsed into the outer `if let`
+src\logic\router.rs:5359:13: warning: this `if let` can be collapsed into the outer `if let`
+src\logic\router.rs:5449:9: warning: calls to `push` immediately after creation: help: consider using the `vec![]` macro: `let events: Vec<RouterEvent> = vec![..];`
+src\service\diagnostics.rs:301:9: warning: consider using `sort_by_key`
+src\service\engine.rs:580:25: warning: very complex type used. Consider factoring parts into `type` definitions
+src\service\engine.rs:1197:29: warning: unnecessary closure used to substitute value for `Result::Err`
+src\service\engine.rs:1315:22: warning: using `clone` on type `EdgeSegment` which implements the `Copy` trait
+src\service\registry.rs:719:9: warning: this `let...else` may be rewritten with the `?` operator: help: replace it with: `let record = self.devices.get_mut(index)?;`
+src\service\registry.rs:799:17: warning: this block may be rewritten with the `?` operator
+src\tablet\locator.rs:241:13: warning: this `if` statement can be collapsed
+src\tablet\server.rs:575:22: warning: the loop variable `index` is used to index `w`
+src\tablet\session.rs:449:5: warning: this loop could be written as a `for` loop: help: try: `for (index, value) in chars`
+src\tablet\session.rs:492:17: warning: called `Iterator::last` on a `DoubleEndedIterator`; this will needlessly iterate the entire iterator
+src\tablet\session.rs:833:19: warning: very complex type used. Consider factoring parts into `type` definitions
+src\tablet\session.rs:892:17: warning: very complex type used. Consider factoring parts into `type` definitions
+src\tablet\session.rs:1236:9: warning: this block may be rewritten with the `?` operator: help: replace it with: `self.core.dev_adb_clone()?;`
+src\tablet\session.rs:1387:19: warning: very complex type used. Consider factoring parts into `type` definitions
+src\tablet\session.rs:1388:21: warning: very complex type used. Consider factoring parts into `type` definitions
+src\tablet\session.rs:1389:25: warning: very complex type used. Consider factoring parts into `type` definitions
+src\tablet\simulated.rs:66:25: warning: very complex type used. Consider factoring parts into `type` definitions
+src\tablet\simulated.rs:67:21: warning: very complex type used. Consider factoring parts into `type` definitions
+src\tablet\simulated.rs:544:35: warning: useless use of `format!`: help: consider using `.to_string()`: `"  Viewport INTERNAL: displayId=0, orientation=0\n  Cursor Input Mapper:\n    XScale: 2.0\n".to_string()`
+src\win\mask.rs:1400:17: warning: this loop could be written as a `while let` loop: help: try: `while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(interval) { .. }`
+src\win\mask.rs:1541:9: warning: you seem to be trying to use `match` for destructuring a single pattern. Consider using `if let`
+src\win\rawinput.rs:54:17: warning: very complex type used. Consider factoring parts into `type` definitions
+src\win\rawinput.rs:249:9: warning: initializer for `thread_local` value can be made `const`: help: replace with: `const { std::cell::RefCell::new(Vec::new()) }`
+src\config.rs:2473:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\config.rs:2482:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\constants.rs:737:9: warning: used `assert_eq!` with a literal bool
+src\logic\router.rs:6061:25: warning: very complex type used. Consider factoring parts into `type` definitions
+src\logic\router.rs:6062:29: warning: very complex type used. Consider factoring parts into `type` definitions
+src\logic\router.rs:6438:23: warning: very complex type used. Consider factoring parts into `type` definitions
+src\logic\router.rs:6577:13: warning: consider using `sort_by_key`
+src\logic\router.rs:7535:19: warning: called `filter(..).next_back()` on an `DoubleEndedIterator`
+src\service\engine.rs:2476:35: warning: very complex type used. Consider factoring parts into `type` definitions
+src\service\engine.rs:2592:9: warning: used `assert_eq!` with a literal bool
+src\tablet\audio.rs:300:38: warning: this can be `std::io::Error::other(_)`
+src\tablet\audio.rs:319:38: warning: this can be `std::io::Error::other(_)`
+src\tablet\session.rs:4124:38: warning: this can be `std::io::Error::other(_)`
+src\tablet\session.rs:4149:38: warning: this can be `std::io::Error::other(_)`
+src\tablet\session.rs:4306:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\tablet\session.rs:4369:9: warning: this assertion has a constant value
+src\tablet\session.rs:4803:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\tablet\session.rs:4833:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\tablet\session.rs:5243:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\tablet\session.rs:5267:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\tablet\session.rs:5291:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\tablet\session.rs:5340:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\win\mask.rs:2195:9: warning: this assertion has a constant value
+warning: `padlend-core` (lib) generated 31 warnings (run `cargo clippy --fix --lib -p padlend-core -- ` to apply 11 suggestions)
+warning: `padlend-core` (lib test) generated 54 warnings (31 duplicates) (run `cargo clippy --fix --lib -p padlend-core --tests -- ` to apply 7 suggestions)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.04s

@@ -10,8 +10,11 @@
 //!
 //! 本模块纯计算、import 无副作用（Python 侧只 import `logging`，Rust 侧不写日志）。
 //!
-//! 常量出处：Python 把它们放在 `constants.py`；Rust 版以本模块为 HID 报告
-//! 布局与描述符常量的唯一家（constants.rs 曾有重复副本，2026-11 已删）。
+//! 常量出处：Python 把它们放在 `constants.py`。Rust 版分两半：
+//! 报告布局（尺寸/槽数/修饰位）以本模块为唯一家；设备标识与描述符（id、
+//! vendor/product、名字、descriptor）以 `constants.rs` 为唯一家，本模块只
+//! re-export 旧路径。2.8.0 之前两边各有一份逐字节相同的副本，而线上
+//! `uhid_create` 用的是 constants.rs 那份——改这里的副本单测全绿、真机毫无变化。
 
 // ---------------------------------------------------------------------------
 // HID 报告布局（Python: constants.py 9.3 / 9.4）
@@ -23,8 +26,8 @@ pub const MOUSE_REPORT_SIZE: usize = 4;
 pub const KEYBOARD_REPORT_SIZE: usize = 8;
 /// 6KRO 报告最多容纳的键数（修饰键走位图，不占槽位）。
 pub const KEYBOARD_KRO: usize = 6;
-/// 描述符 Logical Max = 127，单报文位移上限（附录 A.2）。
-pub const HID_CLAMP: i32 = 127;
+// 单报文位移上限 HID_CLAMP 的唯一家在 constants.rs（127，附录 A.2），
+// 本模块通过下面的 re-export 拿到它。
 
 /// 键盘报告字节 0：左 Ctrl（6.7.2）。
 pub const MOD_LEFT_CTRL: u8 = 0x01;
@@ -140,154 +143,18 @@ where
 }
 
 // ---------------------------------------------------------------------------
-// 状态机
+// 设备标识 / 描述符：唯一家是 constants.rs
 // ---------------------------------------------------------------------------
-
-/// 按键状态机：维护修饰位图 + 按下顺序（6KRO，先按优先）。
-///
-/// 只做状态，不发包；调用方拿 [`KeyboardState::report`] 的结果走
-/// `protocol::uhid_report`。同一次按下重复出现是幂等的（低级钩子可能重复投递）。
-/// 只在 Router 转发线程访问，无需加锁。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct KeyboardState {
-    modifier: u8,
-    pressed: Vec<u8>,
-    ignored: Vec<u8>,
-}
-
-impl KeyboardState {
-    /// 新建空状态（所有键/修饰均释放）。
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    // -- 查询 --------------------------------------------------------------
-
-    /// 当前修饰位图（报告字节 0）。
-    pub fn modifier(&self) -> u8 {
-        self.modifier
-    }
-
-    /// 当前按下的 usage，按按下顺序。
-    pub fn usages(&self) -> &[u8] {
-        &self.pressed
-    }
-
-    /// 因 6KRO 满而被忽略的键（诊断用；释放后不会自动补上）。
-    pub fn ignored(&self) -> &[u8] {
-        &self.ignored
-    }
-
-    /// 当前按下的键数（不含修饰键）。
-    pub fn pressed_count(&self) -> usize {
-        self.pressed.len()
-    }
-
-    // -- 修改 --------------------------------------------------------------
-
-    /// 直接覆盖修饰位图（只保留低 8 位）。
-    pub fn set_modifiers(&mut self, bits: i32) {
-        self.modifier = (bits & 0xFF) as u8;
-    }
-
-    /// 置位一个修饰位（只保留低 8 位）。
-    pub fn press_modifier(&mut self, bit: i32) {
-        self.modifier |= (bit & 0xFF) as u8;
-    }
-
-    /// 清掉一个修饰位（只保留低 8 位）。
-    pub fn release_modifier(&mut self, bit: i32) {
-        self.modifier &= !((bit & 0xFF) as u8);
-    }
-
-    /// 按下一个 usage；6KRO 已满时忽略并返回 `false`。
-    ///
-    /// usage 为 0 时返回 `Ok(false)`；超出 1..=255 时返回
-    /// [`UhidError::UsageOutOfRange`]（Python 抛 `ValueError`）；已按住的
-    /// usage 返回 `Ok(true)`（幂等，不重复占槽）。
-    pub fn press(&mut self, usage: i32) -> Result<bool, UhidError> {
-        if usage == 0 {
-            return Ok(false);
-        }
-        if !(1..=0xFF).contains(&usage) {
-            return Err(UhidError::UsageOutOfRange(usage));
-        }
-        let value = usage as u8;
-        if self.pressed.contains(&value) {
-            return Ok(true);
-        }
-        if self.pressed.len() >= KEYBOARD_KRO {
-            self.ignored.push(value);
-            return Ok(false);
-        }
-        self.pressed.push(value);
-        Ok(true)
-    }
-
-    /// 释放一个 usage；不在按下/忽略集合里时什么也不做。
-    pub fn release(&mut self, usage: i32) {
-        let Ok(value) = u8::try_from(usage) else {
-            // 超出 0..=255 的 usage 不可能在集合里（Python 的 `in` 同样不命中）。
-            return;
-        };
-        if let Some(pos) = self.pressed.iter().position(|&pressed| pressed == value) {
-            self.pressed.remove(pos);
-        }
-        if let Some(pos) = self.ignored.iter().position(|&ignored| ignored == value) {
-            self.ignored.remove(pos);
-        }
-    }
-
-    /// 清空修饰位图与按键集合（6.7.6：每次状态迁移都重置）。
-    pub fn release_all(&mut self) {
-        self.pressed.clear();
-        self.ignored.clear();
-        self.modifier = 0;
-    }
-
-    // -- 输出 --------------------------------------------------------------
-
-    /// 当前全量状态的 8 字节报告（不改变状态）。
-    pub fn report(&self) -> [u8; KEYBOARD_REPORT_SIZE] {
-        assemble_report(self.modifier, &self.pressed)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 附录 A 的 HID 描述符与设备标识（Python: constants.py 9.3 / 9.4）
-// ---------------------------------------------------------------------------
-
-/// UHID 设备 id：鼠标。
-pub const UHID_MOUSE_ID: u16 = 0x0001;
-/// UHID 设备 id：键盘。
-pub const UHID_KEYBOARD_ID: u16 = 0x0002;
-
-/// USB vendor id（Linux Foundation）。
-pub const HID_VENDOR_ID: u16 = 0x1D6B;
-/// 鼠标 product id。
-pub const HID_MOUSE_PRODUCT_ID: u16 = 0x0001;
-/// 键盘 product id。
-pub const HID_KEYBOARD_PRODUCT_ID: u16 = 0x0002;
-
-/// UHID_CREATE 里的鼠标设备名（13 字节，不含 NUL）。
-pub const HID_MOUSE_NAME: &[u8] = b"PadLend Mouse";
-/// UHID_CREATE 里的键盘设备名（16 字节，不含 NUL）。
-pub const HID_KEYBOARD_NAME: &[u8] = b"PadLend Keyboard";
-
-/// 5 键 + 相对 X/Y + 滚轮（附录 A.2）。长度以实际字节为准，不写死 0x34。
-pub const HID_MOUSE_DESCRIPTOR: &[u8] = &[
-    0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x05,
-    0x15, 0x00, 0x25, 0x01, 0x95, 0x05, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x03, 0x81, 0x01,
-    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06,
-    0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0,
-];
-
-/// 6KRO 键盘（附录 A.3）。长度以实际字节为准，不写死 0x2D。
-pub const HID_KEYBOARD_DESCRIPTOR: &[u8] = &[
-    0x05, 0x01, 0x09, 0x06, 0xA1, 0x01, 0x05, 0x07, 0x19, 0xE0, 0x29, 0xE7, 0x15, 0x00, 0x25, 0x01,
-    0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x95, 0x01, 0x75, 0x08, 0x81, 0x01, 0x95, 0x06, 0x75, 0x08,
-    0x15, 0x00, 0x25, 0x65, 0x05, 0x07, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00, 0xC0,
-];
+//
+// 2.8.0 之前这里有一份与 constants.rs 逐字节相同的副本（模块头注释还写反了
+// 方向：说 constants.rs 的副本已删，实际两份都在）。线上 `uhid_create` 一直用
+// constants 那份，于是「改这里的副本 → 单测全绿、真机毫无变化」——两份常量的
+// 最坏形态。现在只 re-export，`uhid::HID_*` 这个旧路径对测试与调用方继续有效。
+pub use crate::constants::{
+    HID_CLAMP, HID_KEYBOARD_DESCRIPTOR, HID_KEYBOARD_NAME, HID_KEYBOARD_PRODUCT_ID,
+    HID_MOUSE_DESCRIPTOR, HID_MOUSE_NAME, HID_MOUSE_PRODUCT_ID, HID_VENDOR_ID, UHID_KEYBOARD_ID,
+    UHID_MOUSE_ID,
+};
 
 // ---------------------------------------------------------------------------
 // 单测：逐条对应 tests/test_protocol.py 的 UHID 部分
@@ -396,84 +263,6 @@ mod tests {
         );
     }
 
-    // -- 状态机 ------------------------------------------------------------
-
-    #[test]
-    fn keyboard_state_tracks_order_and_modifiers() {
-        let mut state = KeyboardState::new();
-        assert_eq!(state.report(), [0u8; 8]);
-
-        state.press(0x04).unwrap();
-        state.press(0x05).unwrap();
-        state.press(0x06).unwrap();
-        state.release(0x05);
-        state.press(0x07).unwrap();
-        assert_eq!(state.usages(), &[0x04, 0x06, 0x07]);
-        assert_eq!(state.report(), [0, 0, 0x04, 0x06, 0x07, 0, 0, 0]);
-
-        state.press_modifier(0x02);
-        state.press_modifier(0x01);
-        state.release_modifier(0x01);
-        assert_eq!(state.modifier(), 0x02);
-        assert_eq!(state.report()[0], 0x02);
-
-        // 只保留低 8 位
-        state.set_modifiers(0x1FF);
-        assert_eq!(state.modifier(), 0xFF);
-    }
-
-    #[test]
-    fn keyboard_state_6kro_ignores_seventh_key() {
-        let mut state = KeyboardState::new();
-        for usage in 1..8 {
-            state.press(usage).unwrap();
-        }
-        assert_eq!(state.pressed_count(), KEYBOARD_KRO);
-        assert_eq!(state.usages(), &[1, 2, 3, 4, 5, 6]);
-        assert_eq!(state.ignored(), &[7]);
-
-        // 释放一个槽位后新键可以进入（先前被忽略的键不会自动补上）
-        state.release(1);
-        assert!(state.press(8).unwrap());
-        assert_eq!(state.report(), [0, 0, 2, 3, 4, 5, 6, 8]);
-    }
-
-    #[test]
-    fn keyboard_state_release_all_clears_everything() {
-        let mut state = KeyboardState::new();
-        state.set_modifiers(0x03);
-        state.press(0x04).unwrap();
-        state.press(0x05).unwrap();
-        state.release_all();
-        assert_eq!(state.report(), [0u8; 8]);
-        assert_eq!(state.modifier(), 0);
-        assert!(state.usages().is_empty());
-        assert!(state.ignored().is_empty());
-    }
-
-    #[test]
-    fn keyboard_state_press_is_idempotent_and_validates() {
-        let mut state = KeyboardState::new();
-        assert!(!state.press(0).unwrap());
-        assert_eq!(state.pressed_count(), 0);
-        assert!(state.press(0x04).unwrap());
-        // 低级钩子可能重复投递同一次按下
-        assert!(state.press(0x04).unwrap());
-        assert_eq!(state.usages(), &[0x04]);
-        assert_eq!(state.press(256).unwrap_err(), UhidError::UsageOutOfRange(256));
-        assert_eq!(state.press(-1).unwrap_err(), UhidError::UsageOutOfRange(-1));
-    }
-
-    #[test]
-    fn keyboard_state_release_unknown_usage_is_noop() {
-        let mut state = KeyboardState::new();
-        state.press(0x04).unwrap();
-        state.release(0x05);
-        state.release(-1);
-        state.release(999);
-        assert_eq!(state.usages(), &[0x04]);
-    }
-
     // -- 描述符 ------------------------------------------------------------
 
     #[test]
@@ -481,6 +270,10 @@ mod tests {
         // 附录 A：UHID_CREATE 的 descLen 是 u16，长度断言锁住逐字节搬运
         assert_eq!(HID_MOUSE_DESCRIPTOR.len(), 62);
         assert_eq!(HID_KEYBOARD_DESCRIPTOR.len(), 45);
+        // 唯一来源断言：uhid 的名字就是 constants.rs 的那一份（re-export），
+        // 谁再把字面量抄回来，这条会先暴露。
+        assert_eq!(HID_MOUSE_NAME, crate::constants::HID_MOUSE_NAME);
+        assert_eq!(HID_KEYBOARD_NAME, crate::constants::HID_KEYBOARD_NAME);
         assert_eq!(HID_MOUSE_NAME.len(), 13);
         assert_eq!(HID_KEYBOARD_NAME.len(), 16);
         assert_eq!(HID_MOUSE_NAME, b"PadLend Mouse");

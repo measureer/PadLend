@@ -1,7 +1,12 @@
-//! 29 个 RPC 方法的实现（对应 Python service/api.py 的 handlers）。
+//! 26 个 RPC 方法的实现（对应 Python service/api.py 的 handlers）。
 //!
 //! 返回值形状由 serializers 与前端 DTO 约定；错误文案尽量沿用 Python 版本，
 //! 便于旧日志与用户截图对照。
+//!
+//! 2.8.0 之前方法名单有三份：这里的 match 分支、methods.rs 手抄的 26 个名字、
+//! 前端 RPC 表。删一个方法要改三处，漏一处就只剩运行期「未知方法」。现在
+//! [`HANDLERS`] 是唯一的方法表：dispatch 直接查表，methods.rs 的白名单与
+//! 单测都读它（前端 src/api/client.ts 的 RPC 表是另一份，由 rpc.test.ts 断言）。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -10,12 +15,14 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::constants as C;
+use crate::logic::adb_devices;
+use crate::logic::net::{is_usb_endpoint, is_wireless_endpoint};
 use crate::methods::Reply;
 use crate::tablet::adb::normalize_address;
 
 use super::diagnostics;
 use super::engine::Engine;
-use super::registry::{is_wireless_serial, DeviceRecord};
+use super::registry::DeviceRecord;
 use super::serializers as S;
 
 /// RPC 连接等待上限（1.6.0 由 Python 版的 45s 缩到 30s）。
@@ -63,6 +70,66 @@ fn user_facing_detail(detail: &str) -> &str {
 /// 从列表移除在线设备时，逐条 `adb disconnect` 的超时（与断开按钮一致）。
 const REMOVE_ADB_DISCONNECT_TIMEOUT_S: f64 = 3.0;
 
+/// 一个 RPC 处理器的统一签名：都拿引擎与参数，返回 JSON 或中文错误。
+pub type Handler = fn(&Arc<Engine>, &Value) -> Result<Value, String>;
+
+/// RPC 方法表：全仓唯一的方法名单（methods.rs 的白名单、单测都读这里）。
+///
+/// 顺序与前端 `src/api/client.ts` 的 `RPC` 表一致；新增/删除方法必须两边一起
+/// 改 —— 前端 `src/tests/rpc.test.ts` 会断言 26 项，这里
+/// `method_table_matches_rpc_contract` 断言同样的数字。
+pub static HANDLERS: &[(&str, Handler)] = &[
+    // -- app -------------------------------------------------------------
+    ("app.bootstrap", |engine, _| Ok(engine.snapshot())),
+    // app.shutdown 只回 ok：真正退出外壳由 src-tauri 的 shutdown 处理。
+    ("app.shutdown", |_, _| Ok(json!({ "ok": true }))),
+    // -- 系统 / 配置 -----------------------------------------------------
+    ("system.paths", |engine, _| Ok(system_paths(engine))),
+    ("config.save", config_save),
+    // -- 设备 -----------------------------------------------------------
+    ("devices.scan", |engine, _| Ok(devices_scan(engine))),
+    ("devices.locate", |engine, params| Ok(devices_locate(engine, params))),
+    ("devices.add", devices_add),
+    ("devices.connect", devices_connect),
+    ("devices.disconnect", |engine, _| Ok(devices_disconnect(engine))),
+    ("devices.cancel", |engine, _| Ok(devices_cancel(engine))),
+    ("devices.remove", devices_remove),
+    // -- 布局 -----------------------------------------------------------
+    ("layout.desktop", |engine, _| Ok(layout_desktop(engine))),
+    ("layout.initial", |engine, _| Ok(layout_initial(engine))),
+    ("layout.save", layout_save),
+    // -- 引擎 -----------------------------------------------------------
+    ("engine.toggle", |engine, _| Ok(engine_toggle(engine))),
+    ("engine.panic", |engine, _| Ok(engine_panic(engine))),
+    ("engine.reconnect", |engine, _| Ok(engine_reconnect(engine))),
+    ("engine.inject_clipboard", |engine, params| {
+        Ok(engine_inject_clipboard(engine, params))
+    }),
+    // -- 指针校准（2.0.0）------------------------------------------------
+    ("pointer.calibrate_begin", |engine, _| pointer_calibrate_begin(engine)),
+    ("pointer.calibrate_state", |engine, _| {
+        Ok(pointer_calibrate_state(engine))
+    }),
+    ("pointer.calibrate_end", |engine, _| Ok(pointer_calibrate_end(engine))),
+    // -- 诊断 -----------------------------------------------------------
+    ("diagnostics.run", |engine, _| diagnostics_run(engine)),
+    ("diagnostics.export", diagnostics_export),
+    ("diagnostics.static", |_, _| Ok(json!({ "text": diagnostics::static_summary() }))),
+    // -- 向导 / 日志 -----------------------------------------------------
+    ("wizard.check", |engine, params| Ok(wizard_check(engine, params))),
+    ("logs.recent", |engine, params| Ok(logs_recent(engine, params))),
+];
+
+/// 方法是否在 [`HANDLERS`] 里（methods.rs 的「未知方法」判定用）。
+pub fn is_known(method: &str) -> bool {
+    HANDLERS.iter().any(|(name, _)| *name == method)
+}
+
+/// 表里的方法名（顺序与 [`HANDLERS`] 一致；单测与文档用）。
+pub fn method_names() -> impl Iterator<Item = &'static str> {
+    HANDLERS.iter().map(|(name, _)| *name)
+}
+
 /// 分派一个方法；app.shutdown 由 methods 层提前拦截。
 pub fn call(engine: &Arc<Engine>, method: &str, params: &Value) -> Reply {
     match dispatch(engine, method, params) {
@@ -72,45 +139,9 @@ pub fn call(engine: &Arc<Engine>, method: &str, params: &Value) -> Reply {
 }
 
 fn dispatch(engine: &Arc<Engine>, method: &str, params: &Value) -> Result<Value, String> {
-    match method {
-        // -- app ---------------------------------------------------------
-        "app.bootstrap" => Ok(engine.snapshot()),
-        "app.shutdown" => Ok(json!({ "ok": true })),
-        // -- 系统 / 配置 --------------------------------------------------
-        "system.paths" => Ok(system_paths(engine)),
-        "config.get" => config_get(engine),
-        "config.save" => config_save(engine, params),
-        // -- 设备 ---------------------------------------------------------
-        "devices.scan" => Ok(devices_scan(engine)),
-        "devices.locate" => Ok(devices_locate(engine, params)),
-        "devices.add" => devices_add(engine, params),
-        "devices.connect" => devices_connect(engine, params),
-        "devices.disconnect" => Ok(devices_disconnect(engine)),
-        "devices.cancel" => Ok(devices_cancel(engine)),
-        "devices.remove" => devices_remove(engine, params),
-        // -- 布局 ---------------------------------------------------------
-        "layout.desktop" => Ok(layout_desktop(engine)),
-        "layout.initial" => Ok(layout_initial(engine)),
-        "layout.save" => layout_save(engine, params),
-        // -- 引擎 ---------------------------------------------------------
-        "engine.toggle" => Ok(engine_toggle(engine)),
-        "engine.panic" => Ok(engine_panic(engine)),
-        "engine.reconnect" => Ok(engine_reconnect(engine)),
-        "engine.inject_clipboard" => Ok(engine_inject_clipboard(engine, params)),
-        // -- 指针校准（2.0.0）---------------------------------------------
-        "pointer.calibrate_begin" => pointer_calibrate_begin(engine),
-        "pointer.calibrate_state" => Ok(pointer_calibrate_state(engine)),
-        "pointer.calibrate_end" => Ok(pointer_calibrate_end(engine)),
-        "engine.state" => Ok(engine_state(engine)),
-        "engine.metrics" => Ok(engine.current_metrics_value()),
-        // -- 诊断 ---------------------------------------------------------
-        "diagnostics.run" => diagnostics_run(engine),
-        "diagnostics.export" => diagnostics_export(engine, params),
-        "diagnostics.static" => Ok(json!({ "text": diagnostics::static_summary() })),
-        // -- 向导 / 日志 ---------------------------------------------------
-        "wizard.check" => Ok(wizard_check(engine, params)),
-        "logs.recent" => Ok(logs_recent(engine, params)),
-        other => Err(format!("未知方法：{other}")),
+    match HANDLERS.iter().find(|(name, _)| *name == method) {
+        Some((_, handler)) => handler(engine, params),
+        None => Err(format!("未知方法：{method}")),
     }
 }
 
@@ -142,14 +173,11 @@ fn config_path_text(engine: &Engine) -> String {
 /// 真实日志目录：外壳把引擎 stderr 重定向到 %LOCALAPPDATA%\PadLend\service.log
 /// （src-tauri/src/bridge.rs），shell.log 也在同目录。历史设计里的 config_dir/logs
 /// 在 2.x 没有任何写入者，前端的「打开日志目录…」不能打开那个空目录。
+///
+/// 2.8.0 起判定只在 crate::logic::paths::log_dir 一份（外壳的 bridge.rs 与
+/// shell_log.rs 同源），这里只负责转成字符串返回。
 fn log_dir_text() -> String {
-    if let Some(base) = std::env::var_os("LOCALAPPDATA") {
-        return std::path::PathBuf::from(base)
-            .join("PadLend")
-            .display()
-            .to_string();
-    }
-    C::log_dir().map(|path| path.display().to_string()).unwrap_or_default()
+    crate::logic::paths::log_dir().display().to_string()
 }
 
 // -- app / config --------------------------------------------------------
@@ -163,14 +191,6 @@ fn system_paths(engine: &Engine) -> Value {
         "license": C::LICENSE,
         "appName": C::APP_NAME,
     })
-}
-
-fn config_get(engine: &Arc<Engine>) -> Result<Value, String> {
-    Ok(json!({
-        "config": engine.config_dict()?,
-        "issues": engine.issues(),
-        "path": config_path_text(engine),
-    }))
 }
 
 /// 把引擎里的最新配置推给会话。
@@ -268,7 +288,7 @@ fn devices_add(engine: &Arc<Engine>, params: &Value) -> Result<Value, String> {
     }
     // 只有网络地址才需要先 adb connect：USB 序列号交给 devices_connect 走 USB 路径
     // （对 USB 序列号跑 adb connect 必然报错，不能因此拦下 USB 添加）。
-    if address.contains(':') {
+    if is_wireless_endpoint(&address) {
         if let Err(err) = adb.connect(&address, 20.0) {
             let detail = err.detail.trim().to_string();
             engine.emit_log("DEVICE", detail.clone());
@@ -303,7 +323,7 @@ fn devices_connect(engine: &Arc<Engine>, params: &Value) -> Result<Value, String
     let previous_serial = engine.requested_serial();
     engine.set_requested_serial(&serial);
     engine.emit_log("DEVICE", format!("连接请求：{serial}"));
-    if serial.contains(':') {
+    if is_wireless_endpoint(&serial) {
         if let Some(adb) = engine.adb_api() {
             let _ = adb.connect(&serial, CONNECT_ADB_TIMEOUT_S);
         }
@@ -368,7 +388,7 @@ fn devices_connect(engine: &Arc<Engine>, params: &Value) -> Result<Value, String
             engine.remember_device(&serial, "", Some(&facts));
             // 与 Python 的 _capture_mac 一致：无线设备连上后**后台**读一次 Wi-Fi MAC，
             // 路由器换 IP 时还能靠它找回平板。读不到就保持空串，绝不阻塞连接流程。
-            if crate::service::registry::is_wireless_serial(&serial) {
+            if is_wireless_endpoint(&serial) {
                 if let Some(adb) = engine.adb_api() {
                     let engine_bg = Arc::clone(engine);
                     let serial_bg = serial.clone();
@@ -544,7 +564,7 @@ fn disconnect_removed_wireless(
     let mut targets: Vec<String> = Vec::new();
     for endpoint in &record.endpoints {
         let serial = endpoint.serial.trim();
-        if serial.is_empty() || !is_wireless_serial(serial) {
+        if serial.is_empty() || !is_wireless_endpoint(serial) {
             continue;
         }
         let is_online = online
@@ -867,17 +887,6 @@ fn engine_inject_clipboard(engine: &Arc<Engine>, params: &Value) -> Value {
     json!({ "ok": ok })
 }
 
-fn engine_state(engine: &Arc<Engine>) -> Value {
-    let facts = engine.facts();
-    json!({
-        "state": engine.state(),
-        "connected": facts.is_some(),
-        "facts": S::facts_dict(facts.as_ref()),
-        "metrics": engine.metrics_value(),
-        "manual": engine.manual(),
-    })
-}
-
 // -- 诊断 ----------------------------------------------------------------
 
 fn diagnostics_run(engine: &Arc<Engine>) -> Result<Value, String> {
@@ -897,13 +906,18 @@ fn diagnostics_run(engine: &Arc<Engine>) -> Result<Value, String> {
         .primary_device()
         .map(|entry| (entry.serial.clone(), entry.state.clone()));
     let text = report.to_text();
-    let summary = report.summary();
-    let errors = report.errors.clone();
+    // A4：RPC 出口一行都不能带真序列号 / IP / 用户名。text 早就走脱敏，
+    // 但 summary / errors 以前原样返回（summary 第一行就是真序列号）。
+    let summary = report.redacted_summary();
+    let errors = report.redacted_errors();
     let collected_at = report.collected_at.clone();
     engine.set_report(report);
     engine.emit_log("DIAG", "诊断采集完成");
+    // A4：device.serial 返回真实序列号（src/api/types.ts 对该字段的语义就是这样），
+    // 脱敏只作用于给人看的 text / summary / errors；诊断包内的 diagnostics.txt
+    // 同样走 to_text()，不存在未脱敏位置。
     let (serial, state) = match device {
-        Some((_serial, state)) => ("<serial>".to_string(), state),
+        Some((serial, state)) => (serial, state),
         None => (String::new(), String::new()),
     };
     Ok(json!({
@@ -936,24 +950,22 @@ fn diagnostics_export(engine: &Arc<Engine>, params: &Value) -> Result<Value, Str
 
 /// 从 `adb devices -l` 输出里取在线设备序列号。
 ///
-/// 不同 platform-tools 版本用制表符或空格分隔（实测 36.x 是空格），所以按
-/// 空白切分后看第二列是否为 `device`，不能只认 `\tdevice`。
+/// 解析交给 [`adb_devices::parse`]（与诊断包、设备页共用）：以前这里按空白切
+/// 前两个 token，mDNS 那种 serial 自带空格的设备会被截成半截，`no permissions`
+/// 也会被当成 `no`。
 fn online_serials(stdout: &str) -> Vec<String> {
-    stdout
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let serial = parts.next()?;
-            (parts.next() == Some("device")).then(|| serial.to_string())
-        })
+    adb_devices::parse(stdout)
+        .into_iter()
+        .filter(|entry| entry.online())
+        .map(|entry| entry.serial)
         .collect()
 }
 
-/// 首次向导只接受 USB 设备：无线调试（IP:端口 / mDNS）在首次设置里一律忽略。
+/// 首次向导只接受 USB 设备：无线调试（IP:端口 / mDNS / 裸 IP）在首次设置里一律忽略。
 fn usb_online_serials(stdout: &str) -> Vec<String> {
     online_serials(stdout)
         .into_iter()
-        .filter(|serial| !is_wireless_serial(serial))
+        .filter(|serial| is_usb_endpoint(serial))
         .collect()
 }
 
@@ -1071,12 +1083,13 @@ mod tests {
     }
 
     #[test]
-    fn config_get_and_save_roundtrip() {
+    fn config_save_roundtrip_success_and_rollback() {
         let engine = engine_for("config");
-        let got = ok_value(call(&engine, "config.get", &json!({})));
-        assert!(got["config"].is_object());
-        assert!(got["issues"].is_array());
-        assert!(got["path"].as_str().map(|text| !text.is_empty()).unwrap_or(false));
+        // config.get 已于 2.8.0 删除：配置快照直接从引擎取（前端只走 app.bootstrap
+        // 拿配置，config.save 返回保存后的快照）。
+        assert!(engine.config_dict().expect("配置应能序列化").is_object());
+        assert!(engine.issues().is_empty(), "默认配置不应有修复问题");
+        assert!(!engine.config_path().display().to_string().is_empty());
 
         let saved = ok_value(call(
             &engine,
@@ -1200,17 +1213,6 @@ mod tests {
     }
 
     #[test]
-    fn engine_state_shape_when_idle() {
-        let engine = engine_for("state");
-        let value = ok_value(call(&engine, "engine.state", &json!({})));
-        assert!(value["state"].is_string());
-        assert_eq!(value["connected"], false);
-        assert_eq!(value["facts"], Value::Null);
-        assert!(value["metrics"].is_object());
-        assert_eq!(value["manual"], false);
-    }
-
-    #[test]
     fn engine_controls_return_ok() {
         let engine = engine_for("controls");
         for method in ["engine.toggle", "engine.panic", "engine.reconnect"] {
@@ -1302,9 +1304,23 @@ mod tests {
             other => panic!("未采集时导出应失败：{other:?}"),
         }
         let run = ok_value(call(&engine, "diagnostics.run", &json!({})));
-        assert_eq!(run["device"]["serial"], "<serial>");
+        // A4：device.serial 是真实序列号（与 src/api/types.ts 一致），
+        // 但给人看的 text / summary / errors 里不能出现它。
+        assert_eq!(run["device"]["serial"], "SIMULATEDPAD");
         assert_eq!(run["summary"].as_array().map(Vec::len), Some(6));
         assert!(run["errors"].is_array());
+        let text = run["text"].as_str().unwrap_or_default();
+        assert!(!text.contains("SIMULATEDPAD"), "diagnostics.txt 正文不得含序列号");
+        assert!(text.contains("<serial>"), "正文应保留打码占位符");
+        let summary = run["summary"].as_array().cloned().unwrap_or_default();
+        assert!(
+            summary.iter().all(|line| !line
+                .as_str()
+                .unwrap_or_default()
+                .contains("SIMULATEDPAD")),
+            "summary 必须脱敏：{summary:?}"
+        );
+        assert_eq!(summary[0], "设备：<serial>（device）");
         // 导出写到临时目录，检查返回 path 与文件落盘。
         let mut dir = std::env::temp_dir();
         dir.push(format!("padlend-diag-export-{}", std::process::id()));

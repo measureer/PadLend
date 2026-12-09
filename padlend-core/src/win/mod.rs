@@ -5,6 +5,7 @@ pub mod desktop;
 pub mod dpi;
 pub mod double_tap;
 pub mod hotkeys;
+pub(crate) mod join;
 pub mod keyboard_hook;
 pub mod mask;
 pub mod process;

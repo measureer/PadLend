@@ -45,6 +45,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::win::join::join_with_timeout;
+
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -105,6 +107,12 @@ pub enum HookError {
     /// 钩子线程 5s 内没有给出结果（Python：键盘钩子线程启动超时）。
     #[error("键盘钩子线程启动超时")]
     InstallTimeout,
+    /// 上一轮 install/uninstall 超时后线程仍活着，句柄已被 detach。
+    ///
+    /// 此时不能再起第二个线程：两者共用同一个 stop 标志，新线程的 clear() 会让旧线程
+    /// 永远收不到退出信号，两份钩子还会在系统钩子链上叠加。
+    #[error("键盘钩子线程尚未退出，拒绝重复安装")]
+    PreviousThreadAlive,
     /// `SetWindowsHookExW` 返回 NULL；错误文本前缀与 Python 一致。
     #[error("SetWindowsHookExW 失败: {source}")]
     SetHook {
@@ -141,6 +149,14 @@ pub fn is_key_message(w_param: u32) -> bool {
         || w_param == WM_KEYUP
         || w_param == WM_SYSKEYDOWN
         || w_param == WM_SYSKEYUP
+}
+
+/// 这次钩子调用是否算「钩子看到了用户按键」（看门狗判据）。
+///
+/// 低级键盘钩子也会带着负的 nCode 被调用（系统要求原样转发），那不代表钩子看到了
+/// 按键；旧实现对所有调用都 record_call，watchdog_stalled 因此永远认为健康。
+pub fn counts_as_hook_call(n_code: i32, w_param: u32) -> bool {
+    n_code == HC_ACTION && is_key_message(w_param)
 }
 
 /// 从 `KBDLLHOOKSTRUCT` 的字段构造 [`KeyEvent`]；不是按键消息时返回 `None`。
@@ -441,9 +457,11 @@ unsafe extern "system" fn hook_proc(n_code: i32, w_param: WPARAM, l_param: LPARA
     }
     // SAFETY: 槽位只在钩子线程存活期内由它写入/清空（见 ThreadCleanup）。
     let ctx = unsafe { &*current };
-    ctx.health.record_call();
 
-    if n_code == HC_ACTION && is_key_message(w_param.0 as u32) {
+    if counts_as_hook_call(n_code, w_param.0 as u32) {
+        // 只有进入按键分支才算「钩子看到了按键」；负 nCode 的转发调用不计入，
+        // 否则 watchdog_stalled 会永远看到 calls 在增长、误判钩子健康。
+        ctx.health.record_call();
         // SAFETY: 低级键盘钩子在 HC_ACTION + 按键消息时保证 lParam 是 KBDLLHOOKSTRUCT。
         let info = unsafe { &*(l_param.0 as *const KBDLLHOOKSTRUCT) };
         if let Some(event) = event_from_raw(
@@ -531,6 +549,11 @@ impl StopFlag {
         *lock(&self.flag) = false;
     }
 
+    /// 是否已经请求停止（钩子线程在装钩子前检查，避免超时返回后仍在吞键）。
+    fn is_set(&self) -> bool {
+        *lock(&self.flag)
+    }
+
     /// 等一个 tick；返回 `true` 表示收到停止信号。
     fn wait_tick(&self, tick: Duration) -> bool {
         let guard = lock(&self.flag);
@@ -571,23 +594,10 @@ impl Drop for ThreadCleanup {
             Ordering::AcqRel,
             Ordering::Acquire,
         );
+        // 线程已经退出，线程 id 不再有效：留着它会让 uninstall()/request_reinstall()
+        // 把消息投给可能被系统复用给无关线程的 id。0 表示「没有可投递的线程」。
+        self.shared.thread_id.store(0, Ordering::Release);
     }
-}
-
-/// 等线程结束，最多 `timeout`；超时后放弃 join（JoinHandle 被 detach）。
-///
-/// 对应 Python 的 `thread.join(timeout)` + `is_alive()`。标准库没有带超时的 join，
-/// 只能轮询 `is_finished()`；5ms 粒度对退出路径足够细。
-fn join_with_timeout(handle: JoinHandle<()>, timeout: Duration) -> bool {
-    let started = Instant::now();
-    while !handle.is_finished() {
-        if started.elapsed() >= timeout {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let _ = handle.join();
-    true
 }
 
 // ---------------------------------------------------------------------------
@@ -639,6 +649,12 @@ impl KeyboardHook {
         if self.thread_alive() {
             return Ok(());
         }
+        // 句柄已经 detach（上一轮 install/uninstall join 超时），但线程还活着：
+        // 共享的 stop 标志会被下面的 clear() 清掉，旧线程将永远收不到退出信号，
+        // 而且两份钩子会同时挂在系统钩子链上。宁可报错，也不制造双线程。
+        if self.health.thread_alive() {
+            return Err(HookError::PreviousThreadAlive);
+        }
 
         self.stop.clear();
         self.health.reset();
@@ -672,6 +688,23 @@ impl KeyboardHook {
                 Err(err)
             }
             Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
+                // 超时绝不能把线程丢下：它稍后可能真的把钩子装上并 set_installed(true)，
+                // 而上层已经按失败走了 FAULT/release，钩子却继续吞键（键盘像坏了）。
+                // 主动叫停并在有界时间内收尾；线程在 set_hook 之前会检查 stop。
+                self.stop.set();
+                if let Some(handle) = self.thread.take() {
+                    let thread_id = self.shared.thread_id();
+                    if thread_id != 0 && !self.api.post_thread_message(thread_id, WM_QUIT) {
+                        eprintln!(
+                            "[keyboard_hook] install_timeout: PostThreadMessageW(WM_QUIT) 失败"
+                        );
+                    }
+                    if !join_with_timeout(handle, JOIN_TIMEOUT) {
+                        // 线程没在期限内退出：句柄 detach，health.thread_alive 仍为 true，
+                        // 下一次 install() 会以 PreviousThreadAlive 拒绝，避免双线程。
+                        eprintln!("[keyboard_hook] install_timeout_thread_alive");
+                    }
+                }
                 Err(HookError::InstallTimeout)
             }
         }
@@ -785,6 +818,15 @@ fn hook_thread_main(
     shared.thread_id.store(thread_id, Ordering::Release);
     health.set_thread_alive(true);
 
+    // 超时路径会先 set(stop) 再 post WM_QUIT；若本线程此时才开始收尾准备，绝不能
+    // 再去装钩子：上层已按安装失败处理，钩子却挂上并 set_installed(true)，会继续
+    // 吞键而没人卸载。先看停止信号，装之前退出。
+    if stop.is_set() {
+        health.mark_startup_error();
+        let _ = ready.send(Err(HookError::InstallTimeout));
+        return;
+    }
+
     // 回调槽必须在 SetWindowsHookExW 之前写好：钩子一挂上就可能立刻回调。
     ACTIVE.store(ctx_addr as *mut HookContext, Ordering::Release);
 
@@ -815,6 +857,9 @@ fn hook_thread_main(
     }
 
     message_loop(api.as_ref(), shared.as_ref(), health.as_ref());
+    // 消息循环结束（WM_QUIT / GetMessage 失败 / 重装失败）→ 叫停看门狗，
+    // 否则 uninstall() 还没走到 join 看门狗时它会一直空转。
+    stop.set();
 }
 
 /// 看门狗主循环（Python `_watchdog_loop`）。
@@ -858,7 +903,12 @@ fn message_loop(api: &dyn KeyboardHookApi, shared: &SharedHook, health: &HookHea
             }
             MessageOutcome::Message(msg) => {
                 if msg.message == WM_APP_REINSTALL {
-                    reinstall_hook(api, shared, health);
+                    // 重装失败不能「线程活着、钩子没了」：直接退出线程，
+                    // ThreadCleanup 兜底 unhook，health.thread_alive 变 false，
+                    // 上层/卸载能看出钩子已经不可用。
+                    if !reinstall_hook(api, shared, health) {
+                        return;
+                    }
                     continue;
                 }
                 api.dispatch(&msg);
@@ -868,7 +918,7 @@ fn message_loop(api: &dyn KeyboardHookApi, shared: &SharedHook, health: &HookHea
 }
 
 /// 在钩子线程原地重装（跨线程只能发消息触发，见 [`KeyboardHook::request_reinstall`]）。
-fn reinstall_hook(api: &dyn KeyboardHookApi, shared: &SharedHook, health: &HookHealth) {
+fn reinstall_hook(api: &dyn KeyboardHookApi, shared: &SharedHook, health: &HookHealth) -> bool {
     if let Some(old) = shared.hook() {
         api.unhook(old);
     }
@@ -881,11 +931,13 @@ fn reinstall_hook(api: &dyn KeyboardHookApi, shared: &SharedHook, health: &HookH
                 "[keyboard_hook] kbd.hook.reinstalled count={}",
                 health.reinstalls()
             );
+            true
         }
         Err(err) => {
             shared.take_hook();
             health.set_installed(false);
             eprintln!("[keyboard_hook] kbd.hook.reinstall_failed err={err}");
+            false
         }
     }
 }
@@ -1193,6 +1245,11 @@ mod tests {
         assert!(!hook.healthy(), "卸载后必须 not healthy");
         assert_eq!(api.set_hook_calls(), 1, "只该 SetWindowsHookExW 一次");
         assert_eq!(api.unhook_calls(), 1, "卸载要真正 UnhookWindowsHookEx");
+        assert_eq!(
+            hook.shared.thread_id(),
+            0,
+            "线程退出后必须清零 thread_id，避免 WM_QUIT 投给被复用的无关线程"
+        );
     }
 
     #[test]
@@ -1234,6 +1291,77 @@ mod tests {
         );
         assert_eq!(err.code(), "E200");
         assert!(!hook.healthy());
+    }
+
+    #[test]
+    fn counts_as_hook_call_only_for_real_key_events() {
+        // 看门狗判据：负 nCode 是系统要求原样转发的调用，鼠标消息也不属于按键。
+        assert!(counts_as_hook_call(HC_ACTION, WM_KEYDOWN));
+        assert!(counts_as_hook_call(HC_ACTION, WM_SYSKEYUP));
+        assert!(!counts_as_hook_call(-1, WM_KEYDOWN));
+        assert!(!counts_as_hook_call(HC_ACTION, 0x0200)); // WM_MOUSEMOVE
+    }
+
+    #[test]
+    fn install_refuses_when_previous_thread_is_alive() {
+        // 复现「install/uninstall join 超时 → 句柄 detach、线程还活着」：
+        // 这时再 install 会 clear stop，让旧线程永远收不到退出信号，还会挂上第二份钩子。
+        let api = Arc::new(FakeApi::default());
+        let mut hook = fake_hook(&api);
+        hook.health.set_thread_alive(true);
+
+        let err = hook.install().expect_err("上一线程未退出时必须拒绝安装");
+        assert!(matches!(err, HookError::PreviousThreadAlive), "实际：{err}");
+        assert_eq!(api.set_hook_calls(), 0, "拒绝安装时不能碰 SetWindowsHookExW");
+
+        hook.uninstall();
+    }
+
+    #[test]
+    fn stop_before_thread_starts_prevents_hook_install() {
+        // install() 超时分支会先 set(stop) 再 post WM_QUIT；钩子线程若在超时之后
+        // 才跑到安装点，必须看到 stop 直接退出，不能「上层已失败、钩子却挂上」。
+        let api = Arc::new(FakeApi::default());
+        let backend: Arc<dyn KeyboardHookApi> = Arc::clone(&api) as Arc<dyn KeyboardHookApi>;
+        let health = Arc::new(HookHealth::new());
+        let shared = Arc::new(SharedHook::default());
+        let stop = Arc::new(StopFlag::default());
+        stop.set();
+        let ctx = Arc::new(HookContext {
+            health: Arc::clone(&health),
+            on_event: Arc::new(|_event| false),
+        });
+        let (ready, _rx) = mpsc::channel();
+
+        hook_thread_main(backend, ctx, Arc::clone(&health), shared, stop, ready);
+
+        assert_eq!(api.set_hook_calls(), 0, "超时后线程不得再安装钩子");
+        assert!(health.startup_failed(), "必须记下安装失败");
+        assert!(!health.thread_alive(), "线程收尾后不能仍标存活");
+    }
+
+    #[test]
+    fn reinstall_failure_stops_thread_and_releases_hook() {
+        // 看门狗重装失败时旧实现只 set_installed(false)：线程活着、钩子没了，
+        // uninstall 的兜底 unhook 也被跳过。现在线程必须退出，让健康位如实反映。
+        let api = Arc::new(FakeApi::default());
+        let mut hook = fake_hook(&api);
+        hook.install().expect("安装");
+        api.fail_set_hook(0x8007_0057u32 as i32); // ERROR_INVALID_PARAMETER
+
+        assert!(hook.request_reinstall(), "重装请求应当投递成功");
+        assert!(
+            wait_until(
+                || !hook.health.thread_alive() && !hook.healthy(),
+                Duration::from_secs(2)
+            ),
+            "重装失败后钩子线程必须退出，不能活着却没钩子"
+        );
+        assert_eq!(hook.shared.thread_id(), 0, "线程退出时必须清零 thread_id");
+        assert_eq!(api.unhook_calls(), 1, "重装前已卸掉旧钩子，不应泄漏");
+
+        hook.uninstall();
+        assert_eq!(api.unhook_calls(), 1, "兜底 unhook 不应重复卸载");
     }
 
     #[test]

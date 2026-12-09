@@ -1,6 +1,6 @@
 /** 设备页：扫描、连接 / 断开、无线添加、记忆设备移除与设备事实展示。 */
 
-import { memo, useCallback } from 'react';
+import { memo, useCallback, useEffect, useState } from 'react';
 import type { DeviceItem } from '../../api/types';
 import { Icon } from '../../components/Icon';
 import { Banner, Button, Card, EmptyState, StatusPill } from '../../components/ui';
@@ -57,12 +57,23 @@ export function DevicesPage() {
   // 只订阅用到的两个 busy 键：其它键（add 等）翻转时不触发本页重渲染（参考 Shell.tsx 的写法）。
   const busyScan = useAppStore((s) => s.busy.scan);
   const busyConnect = useAppStore((s) => s.busy.connect);
+  // 断开是独立动作：用它控制详情卡里的「断开连接」loading，而不是复用 busy.connect（B6-2）。
+  const busyDisconnect = useAppStore((s) => s.busy.disconnect);
   const facts = useAppStore((s) => s.facts);
   const state = useAppStore((s) => s.state);
   const openDialog = useAppStore((s) => s.openDialog);
   const visibleState = presentState(state, facts, Boolean(busyConnect));
   const onSelect = useCallback((serial: string) => setSelected(serial), [setSelected]);
   const chosen = devices.find((d) => d.serial === selected);
+  // 「从列表移除」会真的断开并清掉 config.device.serial，必须二次确认（B6-7）。
+  const [confirmRemove, setConfirmRemove] = useState('');
+  useEffect(() => {
+    if (!confirmRemove) return undefined;
+    // 4 秒没确认就撤回，避免按钮一直停在「确认移除」。
+    const timer = window.setTimeout(() => setConfirmRemove(''), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmRemove]);
+  const removing = chosen ? confirmRemove === chosen.serial : false;
 
   return (
     <div className="page">
@@ -101,12 +112,21 @@ export function DevicesPage() {
               )}
               <Button
                 icon="trash"
-                onClick={() => chosen && void forgetDevice(chosen.serial)}
-                // 在线且已被记住的设备拿到的行是 scan 结果（remembered=false），
-                // 但它带着注册表 id；只用 remembered 判断会让按钮永久灰掉。
-                disabled={!chosen || (!chosen.remembered && !chosen.id)}
+                variant={removing ? 'danger' : 'default'}
+                onClick={() => {
+                  if (!chosen) return;
+                  if (!removing) {
+                    setConfirmRemove(chosen.serial);
+                    return;
+                  }
+                  setConfirmRemove('');
+                  void forgetDevice(chosen.serial);
+                }}
+                // 引擎每条设备都带非空 id（注册表行有 record_id 兜底，扫描行 id=serial），
+                // 旧条件 !remembered && !id 恒为 false；这里只按「有没有选中」禁用。
+                disabled={!chosen}
               >
-                从列表移除
+                {removing ? '确认移除' : '从列表移除'}
               </Button>
             </>
           }
@@ -157,7 +177,13 @@ export function DevicesPage() {
             3. 连接后自动读取真实分辨率与输入参数，不依赖型号。
           </div>
           <div style={{ marginTop: 'var(--sp-5)' }}>
-            <Button variant="danger" icon="unlink" onClick={() => void disconnectDevice()} disabled={!facts}>
+            <Button
+              variant="danger"
+              icon="unlink"
+              onClick={() => void disconnectDevice()}
+              disabled={!facts}
+              loading={Boolean(busyDisconnect)}
+            >
               断开连接
             </Button>
           </div>

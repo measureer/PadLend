@@ -530,7 +530,8 @@ impl Engine {
         if let Some(router) = engine.router.get() {
             *lock(&engine.state) = router.state().as_str().to_string();
         }
-        *lock(&engine.metrics) = engine.current_metrics_value();
+        // metrics 缓存不在这里预填：RouterEvent::Metrics 的推送会写它（见 push_metrics），
+        // 这里再算一次只是把同一份数据抄进缓存 —— 审计 P3 的"无作用写"。
 
         if start_router {
             // auto_connect 的首次连接由 Router::start() 里的 supervisor 线程完成，
@@ -1123,10 +1124,6 @@ impl Engine {
         &self.config_path
     }
 
-    pub fn started(&self) -> bool {
-        self.started.load(Ordering::SeqCst)
-    }
-
     pub fn router(&self) -> Option<&Arc<Router>> {
         self.router.get()
     }
@@ -1140,6 +1137,8 @@ impl Engine {
         self.adb.clone()
     }
 
+    /// 系统 adb 句柄（仅测试用来验证安装路径解析；生产走 [`Self::adb_api`]）。
+    #[cfg(test)]
     pub fn system_adb(&self) -> Option<Arc<Adb>> {
         self.system_adb.clone()
     }
@@ -1191,18 +1190,11 @@ impl Engine {
         self.router.get().map(|router| router.manual()).unwrap_or(false)
     }
 
-    /// 实时指标（Python `dict(router.metrics_snapshot())`）。
-    pub fn current_metrics_value(&self) -> Value {
-        match self.router.get() {
-            Some(router) => router
-                .metrics_snapshot()
-                .to_value()
-                .unwrap_or_else(|_| Value::Null),
-            None => lock(&self.metrics).clone(),
-        }
-    }
-
-    /// 最后一次推送的指标（`engine.state` 用）。
+    /// 最后一次推送的指标（`app.bootstrap` 的 `metrics` 字段）。
+    ///
+    /// 2.8.0 删掉 `engine.metrics` RPC 后，原来配套的 `current_metrics_value()`
+    /// （实时算一份）与这里（读缓存）成了两个入口；实时入口没有调用者，已删。
+    /// 缓存由 RouterEvent::Metrics 推送更新（见 `push_metrics`）。
     pub fn metrics_value(&self) -> Value {
         lock(&self.metrics).clone()
     }
@@ -1250,6 +1242,7 @@ impl Engine {
     }
 
     /// 日志条数（测试用）。
+    #[cfg(test)]
     pub fn log_count(&self) -> usize {
         lock(&self.logs).len()
     }
@@ -1371,24 +1364,14 @@ impl Engine {
         }
     }
 
-    /// 屏幕方向桶：宽高优先，其次 orientation 位。
+    /// 屏幕方向桶：宽高优先，其次 orientation 位（判定在 serializers，与 facts_dict
+    /// 同一份；2.8.0 之前两处逐字重复）。
     pub fn orientation_bucket(&self, facts: Option<&DeviceFacts>) -> String {
         let owned = lock(&self.facts).clone();
         let facts = facts.or(owned.as_ref());
-        let Some(facts) = facts else {
-            return String::new();
-        };
-        if facts.width > 0 && facts.height > 0 {
-            if facts.width >= facts.height {
-                "landscape".to_string()
-            } else {
-                "portrait".to_string()
-            }
-        } else if facts.orientation & 1 == 1 {
-            "portrait".to_string()
-        } else {
-            "landscape".to_string()
-        }
+        facts
+            .map(|facts| serializers::orientation_bucket(facts).to_string())
+            .unwrap_or_default()
     }
 
     /// 事实变化时切换每设备布局（Python `_apply_layout_for_facts`）。
@@ -1722,7 +1705,10 @@ impl Engine {
             if !ours {
                 continue;
             }
-            let mut dto = serializers::device_entry_dict(entry);
+            // id 直接由序列化层写上（有注册表记录用 record.id，没有时用 ep: 端点形式）；
+            // 以前这里先拿 serial 占位、再在下面覆盖，占位值会漏给前端。
+            let record_id = record.as_ref().map(|record| record.id.as_str()).unwrap_or("");
+            let mut dto = serializers::device_entry_dict(entry, record_id);
             let located_entry = located;
             if let Some(entry) = &located_entry {
                 dto["located"] = entry.get("status").cloned().unwrap_or_else(|| json!(""));
@@ -1732,7 +1718,6 @@ impl Engine {
                 if seen_ids.iter().any(|item| item == &record.id) {
                     continue;
                 }
-                dto["id"] = json!(record.id);
                 dto["lastSeen"] = json!(record.last_seen);
                 // 注册表认识的设备，界面上才该显示「已记住」（2.7.1 一并修正：
                 // 以前 scan 结果带着注册表 id 却写死 remembered=false，离线时显示成灰色 offline）。
@@ -1802,6 +1787,52 @@ impl Engine {
         lock(&self.devices).clone()
     }
 
+    /// A3：只刷新「位置」字段，绝不能用空列表覆盖设备列表。
+    ///
+    /// `devices.locate` 与自动重定位只更新注册表里的无线端点与 located 表，并不会
+    /// 重新扫描设备；以前这里调 `publish_devices(&[], "")`，空 entries 让整个列表
+    /// 只剩注册表里的历史离线记录，正在连接的平板会直接从设备页消失（只能手动重扫）。
+    /// 现在保留已有行与在线状态，只把新的 located 结果写回，并在无线端点改名时
+    /// 同步列表里的 serial。
+    fn refresh_located_rows(&self, renamed: &[(String, String)]) -> Vec<Value> {
+        let rows = self.devices_snapshot();
+        // 还没扫过设备：保持空列表，也不广播空快照（会把前端已有列表清空）。
+        if rows.is_empty() {
+            return rows;
+        }
+        let located_map = lock(&self.located).clone();
+        let mut refreshed: Vec<Value> = Vec::with_capacity(rows.len());
+        {
+            let registry = lock(&self.registry);
+            for mut row in rows {
+                let serial = row
+                    .get("serial")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let serial = match renamed.iter().find(|(old, _)| old == &serial) {
+                    Some((_, new)) => {
+                        row["serial"] = json!(new);
+                        new.clone()
+                    }
+                    None => serial,
+                };
+                let located = registry
+                    .find_by_serial(&serial)
+                    .and_then(|record| located_for(&located_map, record))
+                    .or_else(|| located_map.get(&serial).cloned());
+                if let Some(entry) = located {
+                    row["located"] = entry.get("status").cloned().unwrap_or_else(|| json!(""));
+                    row["locatedDetail"] = entry.get("detail").cloned().unwrap_or_else(|| json!(""));
+                }
+                refreshed.push(row);
+            }
+        }
+        *lock(&self.devices) = refreshed.clone();
+        self.emit("devices", json!({ "devices": refreshed, "error": "" }));
+        refreshed
+    }
+
     pub fn located_snapshot(&self) -> BTreeMap<String, Value> {
         lock(&self.located).clone()
     }
@@ -1859,7 +1890,7 @@ impl Engine {
             return self.located_snapshot();
         }
         let (online, moved) = self.relocate_wireless(2.0, 1.0);
-        self.publish_devices(&[], "");
+        self.refresh_located_rows(&moved);
         for (old, new) in &moved {
             self.emit_log("DEVICE", format!("无线地址已更新：{old} → {new}"));
         }
@@ -2067,7 +2098,7 @@ impl Engine {
             return;
         }
         *lock(&self.relocate_at) = Some(Instant::now());
-        let usb_online = if is_wireless_serial(&serial) {
+        let usb_online = if crate::logic::net::is_wireless_endpoint(&serial) {
             false
         } else {
             match self.adb.as_ref() {
@@ -2087,7 +2118,7 @@ impl Engine {
         let (online, moved) = self.relocate_wireless_with(1.2, 1.0, allow_scan);
         if !moved.is_empty() {
             self.relocate_misses.store(0, Ordering::SeqCst);
-            self.publish_devices(&[], "");
+            self.refresh_located_rows(&moved);
             for (old, new) in &moved {
                 self.emit_log("DEVICE", format!("平板换了地址：{old} → {new}（已自动更新）"));
             }
@@ -2142,8 +2173,13 @@ impl Engine {
 
     /// 停止轮询线程、停 Router、释放遮罩（幂等）。
     pub fn shutdown(&self) {
-        if !self.started.swap(false, Ordering::SeqCst) {
-            // 仍旧执行清理：重复调用不会产生副作用。
+        // 幂等：重复调用不会产生副作用；这里只清标记，清理照常执行。
+        self.started.store(false, Ordering::SeqCst);
+        // A14：先把「正常退出」标记删掉，再开始清理。清理中途被外壳强杀时盘上就
+        // 没有 marker，下次启动会强制清理孤儿；以前标记的写/删在最后一步，超时
+        // 被 taskkill 会留下上一轮的 marker，孤儿清理被直接跳过。
+        if !self.simulate {
+            let _ = std::fs::remove_file(self.config_path.with_file_name("exit.clean"));
         }
         // 先卸热键与钩子再停 Router：与 Python teardown 的顺序一致，之后的按键不再进 Router。
         if let Some(mut hotkeys) = lock(&self.hotkeys).take() {
@@ -2160,10 +2196,18 @@ impl Engine {
         if let Some(router) = self.router.get() {
             router.stop();
         }
+        // A14：遮罩释放 / ClipCursor 兜底都不依赖 adb，必须排在可能耗时十几秒的
+        // 会话与 adb 清理之前。以前它们排在最后，外壳 8s 超时强杀时根本没机会跑，
+        // 鼠标会被锁在 1px 边条里（下一批 P1 的 show/hide 时序不受这里影响）。
+        self.mask_release();
+        if !self.simulate {
+            crate::win::mask::unclip_on_exit();
+        }
         // 会话 teardown：pkill 服务端、移除 adb forward、还原 pointer_speed / 熄屏超时。
         // 之前退出只停 Router，平板上被改过的设置永远不还原（P0 兜底链空洞）。
-        // 设备离线时这些 adb 命令可能各等十几秒，而外壳只等 8s 就 taskkill：
-        // 最多等 5s；超时按"没清干净"处理（不写 exit.clean，下次启动强制清理）。
+        // 设备离线时这些 adb 命令可能各等十几秒；外壳只同步等 1.5s 就把剩余等待交给
+        // 后台线程（最多 60s 再强杀，A14），这里最多等 5s；超时按"没清干净"处理
+        // （不写 exit.clean，下次启动强制清理）。
         let session_clean = if let Some(session) = self.session.get() {
             let session = session.clone();
             let (tx, rx) = std::sync::mpsc::channel();
@@ -2189,11 +2233,9 @@ impl Engine {
                 eprintln!("[engine] adb server 已关闭");
             }
         }
-        self.mask_release();
         if !self.simulate {
-            // 兜底：即使 release 走完，也确保不残留 ClipCursor。
-            crate::win::mask::unclip_on_exit();
-            // 正常退出标记：下次启动看到它才跳过孤儿清理。
+            // 正常退出标记：全部清理都完成后才写；下次启动看到它才跳过孤儿清理。
+            // 被强杀时这里不会执行，marker 已在函数开头删掉，下次启动必然强制清理。
             if session_clean {
                 if let Err(err) =
                     std::fs::write(self.config_path.with_file_name("exit.clean"), b"clean\n")
@@ -2202,7 +2244,6 @@ impl Engine {
                 }
             } else {
                 eprintln!("[engine] 会话清理超时：不写正常退出标记，下次启动将强制清理");
-                let _ = std::fs::remove_file(self.config_path.with_file_name("exit.clean"));
             }
         }
     }
@@ -2408,7 +2449,7 @@ fn should_auto_relocate(serial: &str, auto_connect: bool, usb_online: bool) -> b
     if serial.is_empty() {
         return false;
     }
-    if is_wireless_serial(serial) {
+    if crate::logic::net::is_wireless_endpoint(serial) {
         return auto_connect;
     }
     !usb_online
@@ -2457,18 +2498,6 @@ pub fn simulated_adb_output(args: &[&str]) -> String {
     String::new()
 }
 
-/// 无线端点判定：`host:port`、adb 的 `_adb-tls-connect._tcp` 名字，或裸 IP。
-fn is_wireless_serial(serial: &str) -> bool {
-    let serial = serial.trim();
-    if serial.is_empty() {
-        return false;
-    }
-    if serial.contains(':') || serial.contains("_adb-tls") {
-        return true;
-    }
-    serial.parse::<std::net::IpAddr>().is_ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2509,22 +2538,66 @@ mod tests {
     }
 
     #[test]
-    fn wireless_serial_detection_matches_adb_endpoints() {
-        assert!(is_wireless_serial("10.144.144.5:34739"));
-        assert!(is_wireless_serial("adb-AM4NBB5C23001691-xyz._adb-tls-connect._tcp"));
-        assert!(is_wireless_serial("192.168.1.20"));
-        assert!(is_wireless_serial(" 10.0.0.2:5555 "));
-        assert!(!is_wireless_serial("AM4NBB5C23001691"));
-        assert!(!is_wireless_serial(""));
-    }
-
-    #[test]
     fn auto_relocate_is_a_noop_in_simulate_mode() {
         // simulate 下不碰 adb、也不该产生重定位状态（后台线程每 500ms 会调一次）。
         let (engine, _events) = test_engine("relocate");
         engine.maybe_auto_relocate();
         assert!(engine.located_snapshot().is_empty());
         assert!(lock(&engine.relocate_at).is_none());
+        engine.shutdown();
+    }
+
+    #[test]
+    fn located_refresh_keeps_online_rows() {
+        // A3：查找设备 / 自动重定位只更新位置，不能把在线列表覆盖成只剩历史离线记录。
+        let (engine, events) = test_engine("locate-refresh");
+        engine.publish_devices(&[DeviceEntry::new("10.0.0.5:5555", "device")], "");
+        events.lock().unwrap().clear();
+        engine.set_located(
+            "10.0.0.5:5555",
+            json!({ "status": "ok", "detail": "局域网 192.168.1.9:5555" }),
+        );
+        let rows = engine.refresh_located_rows(&[]);
+        assert_eq!(rows.len(), 1, "位置刷新不能丢行：{rows:?}");
+        assert_eq!(rows[0]["state"], "device", "在线状态不能被改写成 offline：{rows:?}");
+        assert_eq!(rows[0]["located"], "ok");
+        assert_eq!(rows[0]["locatedDetail"], "局域网 192.168.1.9:5555");
+        assert_eq!(engine.devices_snapshot().len(), 1, "快照必须同步");
+        let emitted: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        assert_eq!(emitted, vec!["devices"], "只广播一次设备列表");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn located_refresh_renames_wireless_endpoint() {
+        let (engine, _events) = test_engine("locate-rename");
+        engine.publish_devices(&[DeviceEntry::new("10.0.0.5:5555", "device")], "");
+        let rows = engine.refresh_located_rows(&[(
+            "10.0.0.5:5555".to_string(),
+            "10.0.0.9:40000".to_string(),
+        )]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["serial"], "10.0.0.9:40000", "无线端点改名要同步：{rows:?}");
+        assert_eq!(rows[0]["state"], "device");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn located_refresh_before_first_scan_does_not_broadcast_empty_list() {
+        let (engine, events) = test_engine("locate-empty");
+        events.lock().unwrap().clear();
+        let rows = engine.refresh_located_rows(&[]);
+        assert!(rows.is_empty());
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "还没有设备时不能广播空列表去清空前端"
+        );
+        assert!(engine.devices_snapshot().is_empty());
         engine.shutdown();
     }
 

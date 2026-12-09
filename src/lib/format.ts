@@ -79,7 +79,8 @@ export function metricLine(metrics: Metrics, key: 'rate' | 'rtt' | 'cpu'): strin
 }
 
 export function connectedHint(facts: { width: number; height: number; orientation: string } | null, edge: Edge | undefined): string {
-  if (!facts) return '在设备页连接平板 · 命令行仅用于开发验证';
+  // 旧文案提到的 Python 命令行早已移除，别再指路到一个不存在的入口。
+  if (!facts) return '在设备页连接平板 · Ctrl+, 可打开设置';
   const base = `${facts.orientation === 'landscape' ? '横屏' : '竖屏'} ${facts.width}×${facts.height}`;
   return edge
     ? `${base} · 从屏幕${EDGE_LABELS[edge]}边缘滑入平板`

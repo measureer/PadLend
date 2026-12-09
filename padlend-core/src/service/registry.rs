@@ -22,8 +22,7 @@ pub const MAX_MACS: usize = 8;
 
 /// 明显不是硬件序列号的占位值（Python `_INVALID_IDS`）。
 const INVALID_IDS: [&str; 6] = ["", "unknown", "null", "0", "none", "n/a"];
-/// adb mDNS 的临时 serial 后缀：这类值不能当设备身份。
-const VOLATILE_SUFFIXES: [&str; 3] = ["_adb-tls-connect._tcp", "_adb-tls-pairing._tcp", ".tcp"];
+// 2.8.0：mDNS 后缀判定搬进 logic::net（端点判定只剩一份），见 is_wireless_serial。
 
 /// 去空白（Python `normalize_serial` 只做 strip）。
 pub fn normalize_serial(serial: &str) -> String {
@@ -50,13 +49,13 @@ pub fn normalize_mac(value: &str) -> String {
     lowered
 }
 
-/// 是否是无线 adb 地址（含冒号或 mDNS 临时 serial）。
+/// 是否是无线 adb 地址。
+///
+/// 2.8.0 起判定只有 [`crate::logic::net::is_wireless_endpoint`] 一份：这里原本
+/// 只认「冒号 / mDNS 后缀」，裸 IP（`adb connect 192.168.1.5`）算 USB，与引擎
+/// 相反 —— 同一个端点因此能得到两种结论。
 pub fn is_wireless_serial(serial: &str) -> bool {
-    let text = serial.trim();
-    if text.is_empty() {
-        return false;
-    }
-    text.contains(':') || VOLATILE_SUFFIXES.iter().any(|suffix| text.to_lowercase().ends_with(suffix))
+    crate::logic::net::is_wireless_endpoint(serial)
 }
 
 /// 硬件序列号归一化：无效值、无线地址、与无线端点相同的值都不能当身份。

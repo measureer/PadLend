@@ -30,6 +30,13 @@
 //! 没有任何错误）。现在每次打开 / 重建输出流之后枚举一遍本进程的音频会话，
 //! `ISimpleAudioVolume::GetMute` 为真就取消静音并写一行日志；音量被调到 0%
 //! 不自动改（更像有意压低），只提示位置。
+//!
+//! 2.8.0：下面的协议常量是**副本**。唯一真源在
+//! padlend-core/src/tablet/audio.rs:22-28（AUDIO_SAMPLE_RATE / AUDIO_CHANNELS /
+//! AUDIO_BITS / AUDIO_HEADER）；两个 crate 互不依赖（src-tauri 不依赖
+//! padlend-core，仓库根也没有 workspace），无法用 `use` 收敛，只能两侧测试各钉
+//! 一遍 + 注释互指。改一侧必须同步另一侧，否则头校验失败、play_connection 直接
+//! 关连接（见本文件 194-198 行），而控制通道看起来一切正常。
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat, SizedSample, StreamConfig};
@@ -952,6 +959,20 @@ mod tests {
         // 瞬时查不到默认设备：保住现有流等下一轮，别拆掉仅剩的流。
         assert!(!should_rebuild(Some("a"), None, false));
         assert!(!should_rebuild(None, None, false));
+    }
+
+    #[test]
+    fn audio_header_constants_match_the_engine_protocol() {
+        // 与 padlend-core/src/tablet/audio.rs:22-28 的 AUDIO_HEADER 同值：
+        // PLAU + 48000(LE) + 2(LE) + 16(LE)，共 16 字节。两个 crate 无依赖，
+        // 只能靠这条用例 + 两侧注释互指；改一处必须改两处。
+        assert_eq!(MAGIC, b"PLAU");
+        assert_eq!((SAMPLE_RATE, CHANNELS, BITS, HEADER_LEN), (48_000, 2, 16, 16));
+        let mut expected = Vec::from(*MAGIC);
+        expected.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        expected.extend_from_slice(&CHANNELS.to_le_bytes());
+        expected.extend_from_slice(&BITS.to_le_bytes());
+        assert_eq!(expected.len(), HEADER_LEN);
     }
 
     /// 真机用例（默认忽略）：起一条输出流让 WASAPI 为本进程建出会话，把合成器里

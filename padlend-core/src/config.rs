@@ -206,7 +206,12 @@ pub struct DeviceCfg {
     pub prefer_usb: bool,
     /// 启动后自动连接。
     pub auto_connect: bool,
-    /// 服务端端口，合法范围 1024..=65535。
+    /// 服务端端口（用户可配的**单**端口），合法范围 1024..=65535。
+    ///
+    /// 与 `constants::SERVER_PORT_RANGE`（1234..1245）不是一回事：会话总把这个值
+    /// 作为显式端口交给 `adb forward`（见 `tablet::session` 的 `SessionConfig` 与
+    /// `tablet::server` 的 `forward`——显式端口时只试这一个），那个范围只是"没有
+    /// 显式端口"时服务端自动扫描的候选窗口，会话路径走不到。
     pub server_port: i64,
     /// 最近连接过的设备（新的在前，最多 8 条）：设备页用它在离线时也列出来。
     pub known: Vec<String>,
@@ -818,71 +823,17 @@ impl Config {
     }
 
     /// 8.3 契约：返回问题列表，空 = 合法。**不修改对象**。
+    ///
+    /// 2.8.0 之前这里手写了一份规则，与 [`validate_tree`] 并行演进（P1-23/24 就是
+    /// 两份对不上）。现在只有 [`validate_tree`] 一份实现：先把配置落成与
+    /// `config_save` 同形状的 JSON 树，再交给它 —— 两条入口的文案与顺序不可能再
+    /// 分叉。序列化失败按"无问题"处理（本类型的序列化不会失败；读盘时还有
+    /// `repair` 兜底）。
     pub fn validate(&self) -> Vec<String> {
-        let mut problems: Vec<String> = Vec::new();
-
-        if !(1024..=65535).contains(&self.device.server_port) {
-            problems.push("device.server_port 必须在 1024..65535".to_string());
+        match self.to_dict() {
+            Ok(tree) => validate_tree(&tree),
+            Err(_) => Vec::new(),
         }
-        problems.extend(placement_problems(&self.placement, "placement"));
-        for (serial, profiles) in self.layouts.devices.iter() {
-            for (orientation, profile) in profiles.iter() {
-                let prefix = format!("layouts.devices.{serial}.{orientation}");
-                problems.extend(placement_problems(profile, &prefix));
-            }
-        }
-
-        if !(1..=i64::from(C::HID_CLAMP)).contains(&self.motion.hid_clamp) {
-            problems.push("motion.hid_clamp 必须在 1..127".to_string());
-        }
-        if !C::REPORT_HZ_CHOICES
-            .iter()
-            .any(|hz| i64::from(*hz) == self.motion.report_hz)
-        {
-            problems.push("motion.report_hz 必须是 125/250/500/1000 之一".to_string());
-        }
-        if !(0.25..=3.0).contains(&self.motion.gain) {
-            problems.push("motion.gain 必须在 0.25..3.0".to_string());
-        }
-        if self.motion.arm_px < 1 {
-            problems.push("motion.arm_px 必须 ≥1".to_string());
-        }
-        if self.motion.arm_window_ms < 1 {
-            problems.push("motion.arm_window_ms 必须 ≥1".to_string());
-        }
-        if self.motion.exit_overflow_px < 1 {
-            problems.push("motion.exit_overflow_px 必须 ≥1".to_string());
-        }
-        if self.motion.edge_band_px < 1 {
-            problems.push("motion.edge_band_px 必须 ≥1".to_string());
-        }
-        if self.motion.debounce_ms < 0 {
-            problems.push("motion.debounce_ms 不能为负".to_string());
-        }
-        if self.motion.boundary_inset_px < 0 {
-            problems.push("motion.boundary_inset_px 不能为负".to_string());
-        }
-        if !(self.motion.px_per_count == 0.0 || (1.0..=10.0).contains(&self.motion.px_per_count)) {
-            problems.push("motion.px_per_count 必须是 0 或 1.0..10.0".to_string());
-        }
-        // repair 会把负值恢复默认，validate 也必须能报出来（P1-24：以前只有
-        // repair 会改，validate 说"合法"，两份契约对不上）。
-        if self.motion.entry_margin_px < 0 {
-            problems.push("motion.entry_margin_px 不能为负".to_string());
-        }
-
-        if py_strip(&self.keyboard.layout).is_empty() {
-            problems.push("keyboard.layout 不能为空".to_string());
-        }
-        // Python 还检查 passthrough_keys 是否为 list：_section() 之后必然是 list，
-        // Rust 的类型上也不可能，故不移植这条死分支。
-
-        for (key, value) in hotkey_pairs(&self.hotkeys) {
-            if py_strip(value).is_empty() {
-                problems.push(format!("hotkeys.{key} 不能为空"));
-            }
-        }
-        problems
     }
 
     /// 把越界值夹回合法区间/回退默认，并记录 issue（6.9 校验规则）。
@@ -1398,45 +1349,22 @@ fn coerce_str_map(source: &Mapping) -> OrderedMap<String> {
     out
 }
 
-/// 摆位的校验问题（`validate()` 用，纯函数、不修改对象）。
-fn placement_problems(placement: &PlacementCfg, prefix: &str) -> Vec<String> {
-    let mut problems = Vec::new();
-    if !PLACEMENT_EDGES.contains(&placement.edge.as_str()) {
-        problems.push(format!("{prefix}.edge 必须是 left/right/top/bottom"));
-    }
-    if !(SCALE_MIN..=SCALE_MAX).contains(&placement.scale) {
-        problems.push(format!(
-            "{prefix}.scale 必须在 {}..={}",
-            py_float_repr(SCALE_MIN),
-            py_float_repr(SCALE_MAX)
-        ));
-    }
-    if !placement.corner_priority.is_empty()
-        && !PLACEMENT_EDGES.contains(&placement.corner_priority.as_str())
-    {
-        problems.push(format!("{prefix}.corner_priority 必须是合法边或空"));
-    }
-    if !(0.0..=1.0).contains(&placement.offset) {
-        problems.push(format!("{prefix}.offset 必须在 0.0..1.0"));
-    }
-    if placement.span_end <= placement.span_start {
-        problems.push(format!("{prefix}.span_end 必须大于 span_start"));
-    }
-    problems
-}
-
-/// 对"补丁后的 JSON 树"做与 [`Config::validate`] 同口径的只读校验。
+/// 对"补丁后的 JSON 树"做只读校验 —— 全仓唯一的一份配置校验实现。
 ///
 /// `config_save` 的顺序是：补丁合并进 `to_dict()` 的树 → 校验 → `Config::from_mapping`
 /// （后者会 `repair`，把越界值改掉）。所以校验必须在树还"坏"着的时候完成，不能先
 /// 构造成 `Config` 再调 `validate()` —— repair 会把问题吞掉。
 ///
-/// 这份逻辑以前在 `service/serializers.rs` 里手抄了一份，漏了 `px_per_count`、
-/// `entry_margin_px` 和 7 个"操作平板"热键（P1-23/24）。现在只保留这一份，
-/// 文案与 `Config::validate` 逐字一致。
+/// [`Config::validate`] 也直接落到这里（先 `to_dict()` 再校验）。这份逻辑以前还在
+/// `service/serializers.rs` 里手抄过一份，漏了 `px_per_count`、`entry_margin_px`
+/// 和 7 个"操作平板"热键（P1-23/24）。
 pub fn validate_tree(tree: &JsonValue) -> Vec<String> {
     let mut problems: Vec<String> = Vec::new();
 
+    // 这里是"用户可以选哪个 TCP 端口"，不是 `C::SERVER_PORT_RANGE`（1234..1245）：
+    // 会话恒把该值当显式端口交给 `adb forward`（`tablet::server::forward` 对显式
+    // 端口只试这一个），而 `SERVER_PORT_RANGE` 是服务端"没有显式端口"时自动扫描的
+    // 候选窗口——会话路径不走那条分支，所以两者语义不冲突（审计 P3-server_port）。
     if let Some(port) = tree_i64(tree.get("device").and_then(|value| value.get("server_port"))) {
         if !(1024..=65535).contains(&port) {
             problems.push("device.server_port 必须在 1024..65535".to_string());
@@ -1541,7 +1469,7 @@ pub fn validate_tree(tree: &JsonValue) -> Vec<String> {
     problems
 }
 
-/// 摆位树的校验（文案与 [`placement_problems`] 一致）。
+/// 摆位树的校验（文案与 [`Config::validate`] 一致）。
 fn placement_tree_problems(placement: &JsonValue, prefix: &str) -> Vec<String> {
     let mut problems = Vec::new();
     if let Some(edge) = placement.get("edge").and_then(JsonValue::as_str) {
@@ -2674,6 +2602,113 @@ mod tests {
                 .collect();
             assert_eq!(names, ["config.yaml"], "{name}: 残留文件");
         }
+    }
+
+    // -- 2.8.0：默认值 / 校验入口的一致性 ---------------------------------
+    /// YAML 文本 → JSON（只用来比较"形状"：键集合、数值、字符串）。
+    fn yaml_shape(text: &str) -> serde_json::Value {
+        let value: Value = serde_yaml_ng::from_str(text).expect("YAML 应能解析");
+        serde_json::to_value(value).expect("YAML 节点应能转成 JSON")
+    }
+
+    /// P2#1：默认值在 Rust 侧有两份 —— `Config::default()` 与 Python 时代留下的
+    /// `tests/fixtures/config_default_saved.yaml`。fixture 必须与 Default **落盘后
+    /// 的 YAML** 逐字段一致。
+    ///
+    /// 旧测试只比 `to_dict()`，而 `#[serde(default)]` 会把 fixture 里缺失的键默默
+    /// 补成默认值 —— fixture 少了 7 个热键也测不出来。这里直接比 YAML 形状（含键
+    /// 集合），缺一个键就红。
+    #[test]
+    fn default_config_matches_saved_fixture_field_by_field() {
+        let dir = fixtures_dir();
+        let fixture_text = fs::read_to_string(dir.join("config_default_saved.yaml"))
+            .expect("缺少 config_default_saved.yaml");
+        let default_text = Config::default().to_yaml().expect("to_yaml");
+        assert_json_eq(
+            "config_default_saved.yaml",
+            &yaml_shape(&default_text),
+            &yaml_shape(&fixture_text),
+        );
+    }
+
+    /// P2#2：`Config::validate`（内存对象）与 `validate_tree`（config_save 的补丁树）
+    /// 以前是两份并行实现，P1-23/24 就是两份对不上。现在只有 validate_tree 一份实现，
+    /// 每条规则各造一例，断言两条入口给出**完全相同**的问题列表（顺序也要一致）。
+    #[test]
+    fn validate_and_validate_tree_report_the_same_problems() {
+        let mut invalid = Config::default();
+        invalid.device.server_port = 80;
+        invalid.placement.edge = "middle".to_string();
+        invalid.placement.scale = 9.0;
+        invalid.placement.corner_priority = "up".to_string();
+        invalid.placement.offset = 2.0;
+        invalid.placement.span_start = 100;
+        invalid.placement.span_end = 100;
+        let mut bad_profile = PlacementCfg::default();
+        bad_profile.scale = 0.0;
+        invalid.layouts.set("HW1", "landscape", bad_profile);
+        invalid.motion.hid_clamp = 0;
+        invalid.motion.report_hz = 0;
+        invalid.motion.gain = 9.0;
+        invalid.motion.arm_px = 0;
+        invalid.motion.arm_window_ms = 0;
+        invalid.motion.exit_overflow_px = 0;
+        invalid.motion.edge_band_px = 0;
+        invalid.motion.debounce_ms = -1;
+        invalid.motion.boundary_inset_px = -1;
+        invalid.motion.px_per_count = 0.5;
+        invalid.motion.entry_margin_px = -1;
+        invalid.keyboard.layout = "  ".to_string();
+        invalid.hotkeys.toggle = "  ".to_string();
+        invalid.hotkeys.back = String::new();
+
+        let tree = invalid.to_dict().expect("to_dict");
+        let from_config = invalid.validate();
+        let from_tree = validate_tree(&tree);
+        assert_eq!(
+            from_config, from_tree,
+            "Config::validate 与 validate_tree 的结论必须一致"
+        );
+
+        // 每条规则都要真的报出来：两边都漏时"一致"毫无意义。
+        for expected in [
+            "device.server_port 必须在 1024..65535",
+            "placement.edge 必须是 left/right/top/bottom",
+            "placement.scale 必须在 0.1..=4.0",
+            "placement.corner_priority 必须是合法边或空",
+            "placement.offset 必须在 0.0..1.0",
+            "placement.span_end 必须大于 span_start",
+            "layouts.devices.hw1.landscape.scale 必须在 0.1..=4.0",
+            "motion.hid_clamp 必须在 1..127",
+            "motion.report_hz 必须是 125/250/500/1000 之一",
+            "motion.gain 必须在 0.25..3.0",
+            "motion.arm_px 必须 ≥1",
+            "motion.arm_window_ms 必须 ≥1",
+            "motion.exit_overflow_px 必须 ≥1",
+            "motion.edge_band_px 必须 ≥1",
+            "motion.debounce_ms 不能为负",
+            "motion.boundary_inset_px 不能为负",
+            "motion.px_per_count 必须是 0 或 1.0..10.0",
+            "motion.entry_margin_px 不能为负",
+            "keyboard.layout 不能为空",
+            "hotkeys.toggle 不能为空",
+            "hotkeys.back 不能为空",
+        ] {
+            assert!(
+                from_config.contains(&expected.to_string()),
+                "缺少问题「{expected}」：{from_config:?}"
+            );
+        }
+
+        // config_save 的树来自"补丁后的 to_dict()"，不是从 Config 来的：再用反序列化
+        // （不 repair）的形状验证一次，确保"坏"值上两条入口仍一致。
+        let parsed: Config = serde_json::from_value(tree.clone()).expect("树应能反序列化");
+        assert_eq!(parsed.validate(), validate_tree(&tree));
+
+        // 默认配置两条入口都空。
+        assert!(Config::default().validate().is_empty());
+        let default_tree = Config::default().to_dict().expect("to_dict");
+        assert!(validate_tree(&default_tree).is_empty());
     }
 
     // -- Python 值语义 / 边界 ----------------------------------------------

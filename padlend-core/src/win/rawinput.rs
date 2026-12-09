@@ -10,7 +10,7 @@ use std::mem::{size_of, MaybeUninit};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -25,6 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_MESSAGE, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_CLOSE, WM_INPUT, WM_QUIT, WNDCLASSEXW,
 };
+
+use crate::win::join::join_with_timeout;
 
 /// Raw Input 事件计数（与 Python `--debug-raw` 的口径一致）。
 #[derive(Debug, Default)]
@@ -47,13 +49,37 @@ pub struct StatsSnapshot {
 
 const CLASS_NAME: &str = "PadLendRawInput";
 
-/// 服务模式的事件回调：每个解码后的鼠标包都交给它。
+/// 窗口线程私有的上下文：统计 + 可选事件回调。
 ///
-/// 用全局槽而不是窗口用户数据，是为了不动既有的 GWLP_USERDATA 统计绑定；
-/// 进程内只会有一个 Raw Input 源（与 Python 的单实例假设一致）。
-static HANDLER: std::sync::Mutex<
-    Option<std::sync::Arc<dyn Fn(crate::decode::MousePacket) + Send + Sync>>,
-> = std::sync::Mutex::new(None);
+/// 旧实现把 handler 放在全局 `Mutex<Option<Arc<..>>>` 里：`start_with` 写入后永不
+/// 清空（handler 捕获的状态会活到进程结束），`start_with` 之后再 `start` 仍会继续
+/// 回调旧 handler；每个事件还要抢一次全局锁并 clone 一次 Arc。现在 handler 与 stats
+/// 一起挂在窗口的 `GWLP_USERDATA` 上，线程退出时随窗口上下文一起释放；没注册
+/// handler 的 `start()` 天然看不到上一轮的 handler。
+struct RawInputContext {
+    stats: Arc<Stats>,
+    handler: Option<Arc<dyn Fn(crate::decode::MousePacket) + Send + Sync>>,
+}
+
+/// 在窗口上下文存活期间借用它。
+///
+/// 窗口持有上下文的一个强引用；这里 `increment_strong_count` 临时再 +1，把它还原成
+/// 真正的 `Arc` 后使用——即使使用期间窗口被销毁、上下文的那份强引用被释放，
+/// 对象也不会在脚下消失。裸指针只存在 `GWLP_USERDATA` 里，且只由拥有窗口的同一
+/// 线程读写，因此不存在跨线程竞争。
+fn with_context<R>(hwnd: HWND, f: impl FnOnce(&RawInputContext) -> R) -> Option<R> {
+    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RawInputContext;
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: GWLP_USERDATA 里存的是 Arc::into_raw 的结果，窗口强引用保证它有效；
+    // 增加计数后我们手里的 Arc 在 f 执行期间独立成立。
+    unsafe { Arc::increment_strong_count(raw) };
+    let context = unsafe { Arc::from_raw(raw) };
+    let result = f(&context);
+    drop(context);
+    Some(result)
+}
 
 /// `stop()` 等消息线程退出的上限。
 ///
@@ -79,26 +105,32 @@ impl RawInputSource {
     /// 在专用线程上建窗 + 注册 + 泵消息。
     /// 带回调启动：除计数外，把每个解码后的鼠标包交给 handler（服务模式用）。
     pub fn start_with(
-        handler: std::sync::Arc<dyn Fn(crate::decode::MousePacket) + Send + Sync>,
+        handler: Arc<dyn Fn(crate::decode::MousePacket) + Send + Sync>,
     ) -> Result<Self, String> {
-        {
-            let mut slot = HANDLER.lock().unwrap_or_else(|err| err.into_inner());
-            *slot = Some(handler);
-        }
-        Self::start()
+        Self::start_inner(Some(handler))
     }
 
     pub fn start() -> Result<Self, String> {
+        Self::start_inner(None)
+    }
+
+    /// 唯一的启动实现：handler 随上下文交给窗口线程，不再经过全局槽。
+    fn start_inner(
+        handler: Option<Arc<dyn Fn(crate::decode::MousePacket) + Send + Sync>>,
+    ) -> Result<Self, String> {
         let stats = Arc::new(Stats::default());
         let stopped = Arc::new(AtomicBool::new(false));
+        let context = Arc::new(RawInputContext {
+            stats: Arc::clone(&stats),
+            handler,
+        });
         let (tx, rx) = mpsc::channel::<Result<u32, String>>();
 
-        let thread_stats = Arc::clone(&stats);
         let thread_stopped = Arc::clone(&stopped);
         let join = std::thread::Builder::new()
             .name("padlend-rawinput".to_string())
             .spawn(move || {
-                if let Err(err) = run_message_loop(thread_stats, thread_stopped, tx) {
+                if let Err(err) = run_message_loop(context, thread_stopped, tx) {
                     eprintln!("[rawinput] 消息循环退出：{err}");
                 }
             })
@@ -160,17 +192,11 @@ impl RawInputSource {
             eprintln!("[rawinput] PostThreadMessageW(WM_QUIT) 失败：{err}");
         }
         // 有界等待：join() 本身没有超时，线程一旦卡住 Drop 就会挂死整个进程。
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while !join.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        if join.is_finished() {
-            let _ = join.join();
-        } else {
-            // 极端病态：消息线程没在期限内退出。只能 detach（drop JoinHandle 不阻塞）；
-            // 线程仍持有 stats 的 Arc，等它自己退出时回收，不会有人从这里解引用裸指针。
+        // 超时后助手会 detach（drop JoinHandle 不阻塞）；线程仍持有 stats 与窗口
+        // 上下文的 Arc，等它自己退出时回收，不会留下悬垂引用。
+        if !join_with_timeout(join, STOP_TIMEOUT) {
+            // 极端病态：消息线程没在期限内退出。
             eprintln!("[rawinput] stop_timeout");
-            drop(join);
         }
     }
 }
@@ -199,14 +225,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
-}
-
-fn stats_of(hwnd: HWND) -> Option<&'static Stats> {
-    let raw = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize;
-    if raw == 0 {
-        return None;
-    }
-    Some(unsafe { &*(raw as *const Stats) })
 }
 
 /// 设备名（`RIDI_DEVICENAME`）。
@@ -249,21 +267,19 @@ thread_local! {
         std::cell::RefCell::new(Vec::new());
 }
 
-fn on_raw_input(hwnd: HWND, lparam: LPARAM) {
-    let Some(stats) = stats_of(hwnd) else {
-        return;
-    };
+/// 从 `WM_INPUT` 的 `lparam` 解码出一个鼠标包（解码只有 decode.rs 一处实现）。
+fn decode_raw_packet(lparam: LPARAM) -> Option<crate::decode::MousePacket> {
     let handle = HRAWINPUT(lparam.0 as *mut std::ffi::c_void);
     let mut size: u32 = 0;
     let header_size = size_of::<RAWINPUTHEADER>() as u32;
     let probe = unsafe { GetRawInputData(handle, RID_INPUT, None, &mut size, header_size) };
     if probe == u32::MAX || size == 0 {
-        return;
+        return None;
     }
 
     // RAWINPUT 需要 8 字节对齐，用 u64 缓冲而不是 Vec<u8>；缓冲 thread_local 复用。
     let words = (size as usize).div_ceil(size_of::<u64>());
-    let packet = RAW_BUFFER.with(|cell| {
+    RAW_BUFFER.with(|cell| {
         let mut buffer = cell.borrow_mut();
         if buffer.len() < words {
             buffer.resize(words, 0);
@@ -281,53 +297,69 @@ fn on_raw_input(hwnd: HWND, lparam: LPARAM) {
         if got == u32::MAX {
             return None;
         }
-        // 解码只有一处实现（decode.rs），M0 的对拍向量走的也是它。
         let bytes =
             unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u8, size as usize) };
         crate::decode::decode_raw_input(bytes)
-    });
-    let Some(packet) = packet else {
+    })
+}
+
+fn on_raw_input(hwnd: HWND, lparam: LPARAM) {
+    let Some(packet) = decode_raw_packet(lparam) else {
         return;
     };
 
-    // 先喂给服务层回调（锁要立刻释放，回调里会进 router 的锁）。
-    let handler = {
-        let slot = HANDLER.lock().unwrap_or_else(|err| err.into_inner());
-        slot.clone()
-    };
-    if let Some(handler) = handler {
-        static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!(
-                "[rawinput] 首个事件 dx={} dy={} buttons={:#04x} abs={}",
-                packet.x,
-                packet.y,
-                packet.button_flags,
-                packet.is_absolute()
-            );
+    // 统计与回调都从窗口上下文取：没有全局锁，也不会碰到上一轮 start_with 的 handler。
+    let _ = with_context(hwnd, |context| {
+        if let Some(handler) = &context.handler {
+            static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !FIRST.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "[rawinput] 首个事件 dx={} dy={} buttons={:#04x} abs={}",
+                    packet.x,
+                    packet.y,
+                    packet.button_flags,
+                    packet.is_absolute()
+                );
+            }
+            handler(packet);
         }
-        handler(packet);
-    }
 
-    stats.events.fetch_add(1, Ordering::Relaxed);
-    if packet.x != 0 || packet.y != 0 {
-        stats.moves.fetch_add(1, Ordering::Relaxed);
-    }
-    if packet.has_wheel() {
-        stats.wheel.fetch_add(1, Ordering::Relaxed);
-    }
-    if packet.has_button_change() {
-        stats.buttons.fetch_add(1, Ordering::Relaxed);
-    }
-    if packet.is_absolute() {
-        stats.absolute.fetch_add(1, Ordering::Relaxed);
-    }
+        let stats = &context.stats;
+        stats.events.fetch_add(1, Ordering::Relaxed);
+        if packet.x != 0 || packet.y != 0 {
+            stats.moves.fetch_add(1, Ordering::Relaxed);
+        }
+        if packet.has_wheel() {
+            stats.wheel.fetch_add(1, Ordering::Relaxed);
+        }
+        if packet.has_button_change() {
+            stats.buttons.fetch_add(1, Ordering::Relaxed);
+        }
+        if packet.is_absolute() {
+            stats.absolute.fetch_add(1, Ordering::Relaxed);
+        }
+    });
 }
 
 fn run_message_loop(
-    stats: Arc<Stats>,
+    context: Arc<RawInputContext>,
     stopped: Arc<AtomicBool>,
     ready: mpsc::Sender<Result<u32, String>>,
+) -> Result<(), String> {
+    // 启动阶段（发回 Ok(thread_id) 之前）的任何失败都必须回报 start()，否则调用方
+    // 会永远等在 rx.recv() 上——旧实现里 GetModuleHandleW / CreateWindowExW 失败
+    // 就是直接 return，线程静默退出、start() 卡死。
+    let result = run_message_loop_inner(&context, &stopped, &ready);
+    if let Err(err) = &result {
+        let _ = ready.send(Err(err.clone()));
+    }
+    result
+}
+
+fn run_message_loop_inner(
+    context: &Arc<RawInputContext>,
+    stopped: &AtomicBool,
+    ready: &mpsc::Sender<Result<u32, String>>,
 ) -> Result<(), String> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)
@@ -356,7 +388,6 @@ fn run_message_loop(
             // 类名、hInstance、wndproc 都是本进程自己的，复用它是预期行为；
             // 只有其它注册失败才是真错误。
             if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS) {
-                let _ = ready.send(Err(format!("RegisterClassExW 失败：{err}")));
                 return Err("RegisterClassExW 失败".to_string());
             }
         }
@@ -377,8 +408,10 @@ fn run_message_loop(
         )
         .map_err(|err| format!("CreateWindowExW 失败：{err}"))?;
 
-        // 窗口与统计对象一对一绑定：wndproc 从 GWLP_USERDATA 取回指针。
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::as_ptr(&stats) as isize);
+        // 窗口与上下文一对一绑定：wndproc 通过 GWLP_USERDATA 取回上下文。
+        // window_context 是窗口持有的那一份强引用，销毁窗口时归还。
+        let window_context = Arc::into_raw(Arc::clone(context));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, window_context as isize);
 
         let devices = [RAWINPUTDEVICE {
             usUsagePage: 0x01,
@@ -387,8 +420,10 @@ fn run_message_loop(
             hwndTarget: hwnd,
         }];
         if let Err(err) = RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) {
-            let _ = ready.send(Err(format!("RegisterRawInputDevices 失败：{err}")));
-            return Err("RegisterRawInputDevices 失败".to_string());
+            // 与正常退出对称：失败也要销毁窗口、归还上下文强引用，否则窗口泄漏、
+            // 上下文引用计数永远多 1。
+            teardown_window(hwnd, window_context);
+            return Err(format!("RegisterRawInputDevices 失败：{err}"));
         }
 
         let thread_id = windows::Win32::System::Threading::GetCurrentThreadId();
@@ -410,19 +445,31 @@ fn run_message_loop(
 
         // 先注销设备再销毁窗口：注销之后不会再有新的 WM_INPUT，窗口属于本线程，
         // 由本线程销毁（stop() 不再依赖 wndproc 收到 WM_CLOSE）。
-        let remove = [RAWINPUTDEVICE {
-            usUsagePage: 0x01,
-            usUsage: 0x02,
-            dwFlags: RIDEV_REMOVE,
-            hwndTarget: HWND::default(),
-        }];
-        let _ = RegisterRawInputDevices(&remove, size_of::<RAWINPUTDEVICE>() as u32);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-        let _ = DestroyWindow(hwnd);
+        teardown_window(hwnd, window_context);
     }
 
     stopped.store(true, Ordering::SeqCst);
     Ok(())
+}
+
+/// 注销 Raw Input 注册、清空 USERDATA、销毁窗口，并归还窗口持有的上下文强引用。
+///
+/// # Safety
+///
+/// `window_context` 必须是该窗口用 `Arc::into_raw(Arc::clone(context))` 存入的指针，
+/// 且每个窗口只调用一次。
+unsafe fn teardown_window(hwnd: HWND, window_context: *const RawInputContext) {
+    let remove = [RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x02,
+        dwFlags: RIDEV_REMOVE,
+        hwndTarget: HWND::default(),
+    }];
+    let _ = RegisterRawInputDevices(&remove, size_of::<RAWINPUTDEVICE>() as u32);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+    let _ = DestroyWindow(hwnd);
+    // SAFETY: 指针来自 Arc::into_raw，窗口销毁前它一直持有一个强引用；现在归还。
+    drop(Arc::from_raw(window_context));
 }
 
 // ---------------------------------------------------------------------------
@@ -432,6 +479,7 @@ fn run_message_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_NOREMOVE};
 
@@ -495,5 +543,26 @@ mod tests {
         );
         // 幂等：第二次 stop 立即返回。
         source.stop();
+    }
+
+    /// B5-5 回归：handler 由窗口上下文持有，线程退出即释放；不再有全局槽把它
+    /// 永久保活。真实路径不可用时跳过（与上一个用例一致）。
+    #[test]
+    fn handler_is_released_when_source_stops() {
+        let handler: Arc<dyn Fn(crate::decode::MousePacket) + Send + Sync> = Arc::new(|_packet| {});
+        let mut source = match RawInputSource::start_with(Arc::clone(&handler)) {
+            Ok(source) => source,
+            Err(err) => {
+                eprintln!("[rawinput][test] 跳过真实路径：无法启动 Raw Input（{err}）");
+                return;
+            }
+        };
+        assert!(Arc::strong_count(&handler) >= 2, "线程/窗口必须持有 handler");
+        source.stop();
+        assert_eq!(
+            Arc::strong_count(&handler),
+            1,
+            "stop() 之后 handler 必须随窗口上下文一起释放（旧实现会留在全局槽里）"
+        );
     }
 }

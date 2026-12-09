@@ -146,8 +146,11 @@ export const Sidebar = memo(function Sidebar() {
           className={`nav-item ${page === item.id ? 'active' : ''}`}
           aria-current={page === item.id ? 'page' : undefined}
           onClick={() => {
+            // 只在「从别的页面切进设备页」时重新扫描：adb 扫描是秒级外部进程，
+            // 以前连点同一个「设备」标签会叠加多次扫描（B6-13）。
+            const entering = page !== item.id;
             setPage(item.id);
-            if (item.id === 'devices') void actions.refreshDevices();
+            if (item.id === 'devices' && entering) void actions.refreshDevices();
           }}
         >
           <span className="nav-icon"><Icon name={item.icon} size={19} /></span>

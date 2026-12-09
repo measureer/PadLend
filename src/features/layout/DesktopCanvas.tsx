@@ -12,6 +12,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Desktop, DeviceFacts, Edge, Placement } from '../../api/types';
 import { removeLayout } from '../../lib/actions';
+import { attachViewModifiers } from './viewModifiers';
 import {
   clampScale,
   fitBox,
@@ -54,6 +55,21 @@ function segKey(segment: { monitorHandle: number; edge: Edge; spanStart: number;
   return `${segment.monitorHandle}:${segment.edge}:${segment.spanStart}:${segment.spanEnd}`;
 }
 
+/** 摆位是否一模一样：单击、双击预览旋转、按了 Shift 却没拖动都不该产生「未保存」改动（B6-5）。 */
+function samePlacement(a: Placement, b: Placement): boolean {
+  return a.monitorHandle === b.monitorHandle
+    && a.edge === b.edge
+    && a.spanStart === b.spanStart
+    && a.spanEnd === b.spanEnd
+    && a.length === b.length
+    && a.offset === b.offset
+    && a.scale === b.scale
+    && a.cornerPriority === b.cornerPriority;
+}
+
+/** 只给单测用：字段级比较是 B6-5 的核心，单独测比每次都造一遍指针事件便宜。 */
+export const __test__ = { samePlacement };
+
 export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, facts, fitNonce, onPlacementChange }: Props) {
   const frameRef = useRef<HTMLDivElement | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -62,7 +78,7 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
   const viewRef = useRef<View>({ k: 1, tx: 0, ty: 0 });
   /** 用户自己滚轮/平移过视野：此时改窗口大小不要重新铺画面，免得把他看的位置冲掉。 */
   const viewDirtyRef = useRef(false);
-  const dragRef = useRef<{ originX: number; originY: number; placement: Placement; corner: Edge | null; shiftHandled: boolean } | null>(null);
+  const dragRef = useRef<{ originX: number; originY: number; start: Placement; placement: Placement; corner: Edge | null; shiftHandled: boolean } | null>(null);
   const panRef = useRef<{ x: number; y: number; tx: number; ty: number } | null>(null);
   const rafRef = useRef(0);
   const pendingRef = useRef<{ x: number; y: number } | null>(null);
@@ -152,15 +168,8 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
   }, [sizeNonce]);
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === ' ') spaceRef.current = true;
-      if (e.key === 'Shift') shiftRef.current = true;
-      if (e.ctrlKey && e.key === '0') { e.preventDefault(); fitRef.current(); }
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === ' ') spaceRef.current = false;
-      if (e.key === 'Shift') shiftRef.current = false;
-    };
+    // Space/Shift 的置位、复位与「窗口失焦兜底」都在 viewModifiers 里（B6-4）。
+    const detachModifiers = attachViewModifiers(spaceRef, shiftRef, () => fitRef.current());
     const svg = svgRef.current;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
@@ -175,12 +184,9 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
       viewDirtyRef.current = true;
       applyView();
     };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
     svg?.addEventListener('wheel', onWheel, { passive: false });
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
+      detachModifiers();
       svg?.removeEventListener('wheel', onWheel);
       cancelAnimationFrame(rafRef.current);
     };
@@ -288,7 +294,7 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
       return;
     }
     event.currentTarget.setPointerCapture(event.pointerId);
-    dragRef.current = { originX: sceneX, originY: sceneY, placement, corner: placement.cornerPriority, shiftHandled: false };
+    dragRef.current = { originX: sceneX, originY: sceneY, start: placement, placement, corner: placement.cornerPriority, shiftHandled: false };
     setDragging(true);
   }, [placement, toScene]);
 
@@ -300,7 +306,9 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
     const drag = dragRef.current;
     dragRef.current = null;
     setDragging(false);
-    if (drag) onPlacementChange(drag.placement);
+    // 只有摆位字段真的变了才提交：单击平板、双击预览旋转、按 Shift 却没松开鼠标都会走到这里，
+    // 以前无条件提交会把 layoutDirty 置 true，保存按钮一直亮着（B6-5）。
+    if (drag && !samePlacement(drag.start, drag.placement)) onPlacementChange(drag.placement);
   }, [onPlacementChange]);
 
   const closeCtx = useCallback(() => {

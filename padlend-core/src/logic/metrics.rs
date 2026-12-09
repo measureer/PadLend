@@ -174,14 +174,6 @@ impl Metrics {
         Self::with_parts(window_s, clock, NullProcessUsage)
     }
 
-    /// 注入 CPU/内存采样实现。
-    pub fn with_usage<U>(window_s: f64, usage: U) -> Result<Self, MetricsError>
-    where
-        U: ProcessUsage + 'static,
-    {
-        Self::with_parts(window_s, perf_counter, usage)
-    }
-
     /// 同时注入时钟与采样实现。
     pub fn with_parts<F, U>(window_s: f64, clock: F, usage: U) -> Result<Self, MetricsError>
     where

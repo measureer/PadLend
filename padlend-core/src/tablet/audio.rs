@@ -25,6 +25,10 @@ pub const AUDIO_CHANNELS: u32 = 2;
 /// PCM 位深。
 pub const AUDIO_BITS: u32 = 16;
 /// 本机播放器监听的头部：魔数 PLAU + 采样率/声道/位深（小端）。
+///
+/// **这是协议的唯一真源**；播放侧在 src-tauri/src/audio.rs:55-59 有一份副本
+/// （Tauri 外壳不依赖 padlend-core，仓库根也没有 workspace，无法 `use` 过来）。
+/// 改这里必须同步那边，否则播放器头校验失败直接关连接、而控制通道一切正常。
 pub const AUDIO_HEADER: [u8; 16] = build_header();
 /// 连接播放器端口的超时（秒）。
 pub const AUDIO_SINK_CONNECT_TIMEOUT_S: f64 = 2.0;

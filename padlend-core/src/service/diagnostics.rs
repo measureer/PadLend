@@ -53,45 +53,9 @@ pub struct DiagnosticsReport {
     pub pointer_speed: String,
     pub uhid_group: bool,
     pub uhid_open: bool,
-    pub server_jar: String,
     pub server_jar_present: bool,
     pub errors: Vec<String>,
     pub collected_at: String,
-}
-
-/// 解析 `adb devices` 输出（跳过表头与畸形行）。
-pub fn parse_devices(output: &str) -> Vec<DeviceEntry> {
-    const STATES: [&str; 7] = [
-        "device",
-        "offline",
-        "unauthorized",
-        "recovery",
-        "sideload",
-        "bootloader",
-        "host",
-    ];
-    let mut entries: Vec<DeviceEntry> = Vec::new();
-    for line in output.lines() {
-        let line = line.trim_end();
-        if line.trim().is_empty() || line.starts_with('*') || line.starts_with("List of devices") {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(serial) = parts.next() else {
-            continue;
-        };
-        let Some(state) = parts.next() else {
-            continue;
-        };
-        if !STATES.contains(&state) {
-            continue;
-        }
-        if entries.iter().any(|entry| entry.serial == serial) {
-            continue;
-        }
-        entries.push(DeviceEntry::new(serial, state));
-    }
-    entries
 }
 
 /// 从 `dumpsys input` 里取 XScale。
@@ -142,10 +106,6 @@ pub fn parse_uhid_open(text: &str) -> bool {
 pub fn build_report(results: &[CommandResult]) -> DiagnosticsReport {
     let mut report = DiagnosticsReport {
         collected_at: clockfmt::iso_seconds(),
-        server_jar: C::scrcpy_server_jar()
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default(),
         ..DiagnosticsReport::default()
     };
     report.server_jar_present = C::scrcpy_server_jar().exists();
@@ -153,7 +113,8 @@ pub fn build_report(results: &[CommandResult]) -> DiagnosticsReport {
         match result.label.as_str() {
             "adb devices -l" => {
                 report.devices_raw = result.stdout.clone();
-                report.devices = parse_devices(&result.stdout);
+                // 与设备页 / 首次向导共用一份解析（product/model/transport_id 一起留下）。
+                report.devices = crate::logic::adb_devices::parse(&result.stdout);
             }
             "dumpsys input" => {
                 report.dumpsys_input = result.stdout.clone();
@@ -232,6 +193,24 @@ impl DiagnosticsReport {
         ]
     }
 
+    /// 概要行（已脱敏）：RPC 返回值与 GUI 共用，不能只给正文脱敏而把概要原样漏出去（A4）。
+    pub fn redacted_summary(&self) -> Vec<String> {
+        let serials = self.device_serials();
+        self.summary()
+            .iter()
+            .map(|line| redact(line, &serials))
+            .collect()
+    }
+
+    /// 错误行（已脱敏）：adb stderr 里可能带序列号、IP 或用户目录。
+    pub fn redacted_errors(&self) -> Vec<String> {
+        let serials = self.device_serials();
+        self.errors
+            .iter()
+            .map(|line| redact(line, &serials))
+            .collect()
+    }
+
     /// 报告正文（行序与 Python `to_text` 一致）。
     pub fn to_text(&self) -> String {
         let serials = self.device_serials();
@@ -244,15 +223,15 @@ impl DiagnosticsReport {
         lines.push("配置：config.yaml（位于应用配置目录）".to_string());
         lines.push(String::new());
         lines.push("== 概要 ==".to_string());
-        // 概要里第一行带 entry.serial（"设备：<serial>（state）"），必须和正文走同一套
-        // 脱敏；以前直接 extend，序列号从概要漏了出去（P1-12）。
-        for line in self.summary() {
-            lines.push(redact(&line, &serials));
+        // 概要第一行带 entry.serial（"设备：<serial>（state）"）；与 RPC 返回值共用
+        // 同一份脱敏结果，避免两条路径的规则漂移（P1-12、A4）。
+        for line in self.redacted_summary() {
+            lines.push(line);
         }
         if !self.errors.is_empty() {
             lines.push(String::new());
             lines.push("== 错误 ==".to_string());
-            lines.push(redact(&self.errors.join("\n"), &serials));
+            lines.push(self.redacted_errors().join("\n"));
         }
         lines.push(String::new());
         lines.push("== adb devices -l ==".to_string());
@@ -291,14 +270,18 @@ impl DiagnosticsReport {
     }
 
     /// 采集到的设备序列号（脱敏用）。
+    ///
+    /// 不再丢弃短序列号（A5）：短串走 [redact_serials] 的 token 边界匹配，
+    /// 既不会漏掉 `ABC` 这种真序列号，也不会把 `OFFLINE` 拆坏。
     fn device_serials(&self) -> Vec<String> {
         let mut serials: Vec<String> = self
             .devices
             .iter()
-            .map(|entry| entry.serial.clone())
-            .filter(|serial| serial.len() >= 4)
+            .map(|entry| entry.serial.trim().to_string())
+            .filter(|serial| !serial.is_empty())
             .collect();
         serials.sort_by(|left, right| right.len().cmp(&left.len()));
+        serials.dedup();
         serials
     }
 
@@ -317,7 +300,7 @@ impl DiagnosticsReport {
         let readme = "PadLend 诊断包\n\
 包内文件：README.txt（本说明）、diagnostics.txt（脱敏后的诊断报告正文）。\n\
 未包含内容：系统日志、崩溃日志、config.yaml。需要时请另行提供。\n\
-已自动隐藏：设备序列号、IP/MAC 地址、Windows 用户名与用户目录路径。\n\
+已自动隐藏：设备序列号、IP（IPv4/IPv6）/MAC 地址、Windows 用户名与用户目录路径。\n\
 如仍看到隐私内容，请先自行删除再分享。\n";
         let report = self.to_text();
         let archive = zip_store(&[
@@ -408,10 +391,6 @@ fn crc32(data: &[u8]) -> u32 {
 pub fn static_summary() -> String {
     let mut report = DiagnosticsReport {
         collected_at: clockfmt::iso_seconds(),
-        server_jar: C::scrcpy_server_jar()
-            .file_name()
-            .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_default(),
         ..DiagnosticsReport::default()
     };
     report.server_jar_present = C::scrcpy_server_jar().exists();
@@ -439,19 +418,61 @@ pub fn default_export_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
-/// 脱敏：序列号 / MAC / IPv4 / 用户名目录。
+/// 脱敏：序列号 / MAC / IPv4 / IPv6 / 用户名目录。
 pub fn redact(text: &str, serials: &[String]) -> String {
-    let mut out = text.to_string();
-    for serial in serials {
-        if serial.len() >= 4 {
-            out = out.replace(serial, "<serial>");
-        }
-    }
+    let mut out = redact_serials(text, serials);
     out = redact_mac(&out);
     out = redact_ipv4(&out);
+    out = redact_ipv6(&out);
     redact_user_path(&out)
 }
 
+/// 序列号：4 个字符以上整串替换；更短的只在独立 token 处替换。
+///
+/// 短串不能直接 `replace`：`ABC` 会在 `OFFLINE`、`usb:1-1` 里命中，整份报告
+/// 会被改得不可读；而 2.8.0 之前干脆跳过短序列号，等于不脱敏（A5）。
+fn redact_serials(text: &str, serials: &[String]) -> String {
+    let mut out = text.to_string();
+    for serial in serials {
+        let serial = serial.trim();
+        if serial.is_empty() {
+            continue;
+        }
+        if serial.chars().count() >= 4 {
+            out = out.replace(serial, "<serial>");
+        } else {
+            out = replace_token(&out, serial, "<serial>");
+        }
+    }
+    out
+}
+
+/// 只在 needle 两侧都是 token 边界时替换（短序列号专用）。
+fn replace_token(text: &str, needle: &str, replacement: &str) -> String {
+    fn boundary(ch: Option<char>) -> bool {
+        ch.map(|value| {
+            !(value.is_alphanumeric() || matches!(value, ':' | '-' | '_' | '.' | '/' | '\\'))
+        })
+        .unwrap_or(true)
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find(needle) {
+        let before = rest[..index].chars().next_back();
+        let after = rest[index + needle.len()..].chars().next();
+        out.push_str(&rest[..index]);
+        if boundary(before) && boundary(after) {
+            out.push_str(replacement);
+        } else {
+            out.push_str(needle);
+        }
+        rest = &rest[index + needle.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// MAC：`AA:BB:CC:DD:EE:FF` 与 `AA-BB-CC-DD-EE-FF` 都要认（A5：以前只认冒号）。
 fn redact_mac(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -459,13 +480,15 @@ fn redact_mac(text: &str) -> String {
     while index < bytes.len() {
         if index + 17 <= bytes.len() {
             let window = &bytes[index..index + 17];
-            let looks_like_mac = window.iter().enumerate().all(|(offset, byte)| {
-                if offset % 3 == 2 {
-                    *byte == b':'
-                } else {
-                    byte.is_ascii_hexdigit()
-                }
-            });
+            let separator = window[2];
+            let looks_like_mac = (separator == b':' || separator == b'-')
+                && window.iter().enumerate().all(|(offset, byte)| {
+                    if offset % 3 == 2 {
+                        *byte == separator
+                    } else {
+                        byte.is_ascii_hexdigit()
+                    }
+                });
             if looks_like_mac {
                 out.push_str("<MAC>");
                 index += 17;
@@ -508,7 +531,7 @@ fn redact_ipv4(text: &str) -> String {
         }
         if groups == 4 {
             // 数字段必须落在边界上（前面不是数字/点，后面不是数字）。
-            let before_ok = index == 0 || !bytes[index - 1].is_ascii_digit();
+            let before_ok = index == 0 || !(bytes[index - 1].is_ascii_digit() || bytes[index - 1] == b'.');
             let after_ok = cursor >= bytes.len() || !(bytes[cursor].is_ascii_digit() || bytes[cursor] == b'.');
             if before_ok && after_ok {
                 out.push_str("<IP>");
@@ -523,19 +546,163 @@ fn redact_ipv4(text: &str) -> String {
     out
 }
 
-fn redact_user_path(text: &str) -> String {
+/// IPv6（含 `::` 压缩写法与 IPv4 映射地址）。
+///
+/// 只认「含 `::`」或「正好 8 组」的形态：`00:52:32` 这类时间戳、`host:5555`
+/// 这类端口号组数不足，不会被误伤成 `<IP>`（A5）。
+fn redact_ipv6(text: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(index) = rest.find("\\Users\\") {
-        out.push_str(&rest[..index]);
-        out.push_str("\\Users\\<user>");
-        let tail = &rest[index + "\\Users\\".len()..];
-        let end = tail
-            .find(|ch: char| ch == '\\' || ch == '/' || ch.is_whitespace())
-            .unwrap_or(tail.len());
-        rest = &tail[end..];
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        let starts_here = byte.is_ascii_hexdigit() || byte == b':';
+        let left_boundary = index == 0
+            || !(bytes[index - 1].is_ascii_alphanumeric()
+                || matches!(bytes[index - 1], b':' | b'.'));
+        // 单个冒号开头不可能是地址（`:1234` 是端口写法）；`::` 开头才是压缩写法。
+        let lone_colon = byte == b':' && bytes.get(index + 1) != Some(&b':');
+        if starts_here && left_boundary && !lone_colon {
+            if let Some(len) = ipv6_len(&bytes[index..]) {
+                let end = index + len;
+                let right_ok = end >= bytes.len()
+                    || !(bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b':' | b'.'));
+                if right_ok {
+                    out.push_str("<IP>");
+                    index = end;
+                    continue;
+                }
+            }
+        }
+        let ch = text[index..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        index += ch.len_utf8();
     }
-    out.push_str(rest);
+    out
+}
+
+/// 从 `bytes` 开头起匹配一个 IPv6 字面量，返回占用字节数。
+fn ipv6_len(bytes: &[u8]) -> Option<usize> {
+    let mut end = 0;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_hexdigit() || bytes[end] == b':' || bytes[end] == b'.')
+    {
+        end += 1;
+    }
+    // 句末的 `.` / 端口前后的 `:` 不属于地址本身；`::` 结尾是合法写法。
+    while end > 0 && (bytes[end - 1] == b'.' || bytes[end - 1] == b':') {
+        if end >= 2 && bytes[end - 1] == b':' && bytes[end - 2] == b':' {
+            break;
+        }
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    let run = std::str::from_utf8(&bytes[..end]).ok()?;
+    ipv6_literal(run).then_some(end)
+}
+
+fn ipv6_literal(run: &str) -> bool {
+    if run.matches(':').count() < 2 {
+        return false;
+    }
+    match run.split_once("::") {
+        Some((left, right)) => {
+            if right.contains("::") {
+                return false;
+            }
+            let Some(left_groups) = count_ipv6_groups(left, false) else {
+                return false;
+            };
+            let Some(right_groups) = count_ipv6_groups(right, true) else {
+                return false;
+            };
+            let total = left_groups + right_groups;
+            // `::` 至少压缩掉一组 0，所以显式组数必须小于 8。
+            total > 0 && total < 8
+        }
+        // 没有压缩写法时必须正好 8 组（IPv4 结尾算两组）。
+        None => count_ipv6_groups(run, true) == Some(8),
+    }
+}
+
+/// 数冒号分隔的 IPv6 组；`allow_v4_tail` 允许最后一段是 `192.168.1.1`（映射地址）。
+fn count_ipv6_groups(text: &str, allow_v4_tail: bool) -> Option<usize> {
+    if text.is_empty() {
+        return Some(0);
+    }
+    let mut parts: Vec<&str> = text.split(':').collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    let mut count = 0;
+    if allow_v4_tail {
+        if let Some(last) = parts.last() {
+            if last.contains('.') {
+                if !ipv4_tail(last) {
+                    return None;
+                }
+                parts.pop();
+                count += 2;
+            }
+        }
+    }
+    for part in parts {
+        if part.is_empty() || part.len() > 4 || !part.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        count += 1;
+    }
+    Some(count)
+}
+
+/// 点分十进制的四段（每段 0..=255）。
+fn ipv4_tail(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.len() <= 3
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<u16>().map(|value| value <= 255).unwrap_or(false)
+        })
+}
+
+/// 用户目录：`C:\Users\alice`、`C:/users/alice`、`\\Users\bob` 都打码
+/// （A5：以前只认小写 `\Users\` 的反斜杠写法）。
+fn redact_user_path(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let separator = bytes[index];
+        if (separator == b'\\' || separator == b'/')
+            && index + 7 <= bytes.len()
+            && bytes[index + 1..index + 6].eq_ignore_ascii_case(b"Users")
+            && (bytes[index + 6] == b'\\' || bytes[index + 6] == b'/')
+        {
+            out.push(separator as char);
+            out.push_str("Users");
+            out.push(bytes[index + 6] as char);
+            out.push_str("<user>");
+            // 用户名到下一个分隔符 / 空白为止，后续路径原样保留。
+            let mut cursor = index + 7;
+            while cursor < bytes.len() {
+                let ch = text[cursor..].chars().next().unwrap_or(' ');
+                if ch == '\\' || ch == '/' || ch.is_whitespace() {
+                    break;
+                }
+                cursor += ch.len_utf8();
+            }
+            index = cursor;
+            continue;
+        }
+        let ch = text[index..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
     out
 }
 
@@ -576,16 +743,6 @@ mod tests {
                 stderr: String::new(),
             },
         ]
-    }
-
-    #[test]
-    fn parse_devices_keeps_only_state_lines() {
-        let entries = parse_devices(
-            "List of devices attached\nABC\tdevice product:x\nOFF\tunauthorized\n* daemon started\n",
-        );
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].serial, "ABC");
-        assert_eq!(entries[1].state, "unauthorized");
     }
 
     #[test]
@@ -690,6 +847,89 @@ mod tests {
         // 打包内容里同样不能有原始序列号。
         assert!(!text.contains("SIMULATEDPAD"), "zip 内不得出现原始序列号");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_masks_hyphen_mac_and_ipv6() {
+        let text = redact(
+            "mac aa-bb-cc-dd-ee-ff v6 fe80::1a2b:3c4d full 2001:0db8:0000:0000:0000:0000:0000:0001 bracket [2001:db8::1]:5037",
+            &[],
+        );
+        assert!(text.contains("<MAC>"), "连字符 MAC 也要打码：{text}");
+        assert!(!text.contains("aa-bb"), "{text}");
+        assert_eq!(
+            text.matches("<IP>").count(),
+            3,
+            "压缩 / 完整 / 方括号三种 IPv6 形态都要打码：{text}"
+        );
+        assert!(text.contains(":5037"), "地址后的端口可以保留：{text}");
+    }
+
+    #[test]
+    fn redact_keeps_ports_and_timestamps() {
+        let text = redact(
+            "at 2026-12-09T00:52:32 adb host 192.168.1.5:5555 port 5555",
+            &[],
+        );
+        assert!(
+            text.contains("2026-12-09T00:52:32"),
+            "时间戳不能被当成 IPv6：{text}"
+        );
+        assert!(text.contains("<IP>:5555"), "IPv4 打码但端口保留：{text}");
+        assert!(text.contains("port 5555"), "{text}");
+    }
+
+    #[test]
+    fn redact_masks_user_dir_in_any_case_and_slash() {
+        let text = redact(
+            "a C:\\Users\\Alice\\AppData b c:/users/bob/x c \\\\Users\\carol\\y d /USERS/dave/z",
+            &[],
+        );
+        for name in ["Alice", "bob", "carol", "dave"] {
+            assert!(!text.contains(name), "用户名 {name} 应被打码：{text}");
+        }
+        assert_eq!(text.matches("<user>").count(), 4, "{text}");
+    }
+
+    #[test]
+    fn redact_masks_short_serial_only_as_token() {
+        let serials = vec!["ABC".to_string(), "1".to_string()];
+        let text = redact("ABC\tdevice OFFLINE usb:1-1 -> ABC", &serials);
+        assert_eq!(text.matches("<serial>").count(), 2, "{text}");
+        assert!(
+            text.contains("OFFLINE"),
+            "短序列号不能把普通单词拆坏：{text}"
+        );
+        assert!(
+            text.contains("usb:1-1"),
+            "短序列号不能命中总线号：{text}"
+        );
+    }
+
+    #[test]
+    fn rpc_summary_and_errors_are_redacted() {
+        let mut items = results();
+        items.push(CommandResult {
+            label: "connect 192.168.1.5:5555".to_string(),
+            code: 1,
+            stdout: String::new(),
+            stderr: "failed 192.168.1.5:5555 at C:\\Users\\alice\\x\n".to_string(),
+        });
+        let report = build_report(&items);
+        let summary = report.redacted_summary();
+        assert!(
+            summary.iter().all(|line| !line.contains("SIMULATEDPAD")),
+            "diagnostics.run 的 summary 必须脱敏：{summary:?}"
+        );
+        assert!(summary[0].contains("<serial>"), "{summary:?}");
+        let errors = report.redacted_errors();
+        assert!(
+            !errors.iter().any(|line| line.contains("192.168.1.5")),
+            "{errors:?}"
+        );
+        assert!(!errors.iter().any(|line| line.contains("alice")), "{errors:?}");
+        // 内部 summary 仍保留真序列号，脱敏只发生在 RPC 出口。
+        assert!(report.summary()[0].contains("SIMULATEDPAD"));
     }
 
     #[test]

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::constants as C;
@@ -29,27 +30,19 @@ pub const STATE_OFFLINE: &str = "offline";
 /// Windows 上 adb 对未授权设备的另一种状态串（两个 token）。
 pub const STATE_NO_PERMISSIONS: &str = "no permissions";
 
-/// adb 默认的 server 端口。
+/// adb 默认的 server 端口（adb 自己也会读 ANDROID_ADB_SERVER_PORT）。
 const ADB_SERVER_DEFAULT_PORT: u16 = 5037;
 /// 退出时 kill-server 必须快：外壳只等引擎 8s，不能给它 8s 的默认上限。
 const ADB_KILL_SERVER_TIMEOUT_S: f64 = 2.0;
+/// 超时/出错路径上等读线程的上限：adb server 是可能持有管道的孙进程，
+/// kill 只杀 adb 客户端，管道不 EOF 时 read_to_end 永不返回。
+const ABANDONED_READER_WAIT_MS: u64 = 200;
+/// 子进程 stderr 只留末尾这么多字节（错误文案用，别无限涨）。
+const STDERR_TAIL_MAX: usize = 4096;
+/// Drop 里等子进程退出的上限（kill 之后一般立刻返回，但不能无限卡住）。
+const CHILD_REAP_TIMEOUT_MS: u64 = 500;
 /// 参数里需要打码的子命令（配对码不能进日志）。
 const SENSITIVE_SUBCOMMANDS: [&str; 1] = ["pair"];
-/// adb devices 可能出现的状态串。
-const KNOWN_STATES: [&str; 12] = [
-    "device",
-    "offline",
-    "unauthorized",
-    "bootloader",
-    "recovery",
-    "sideload",
-    "rescue",
-    "host",
-    "connecting",
-    "authorizing",
-    "unknown",
-    "no",
-];
 /// 等待设备时检查取消标志的粒度（秒）。
 const CANCEL_POLL_S: f64 = 0.05;
 
@@ -206,11 +199,12 @@ impl DeviceEntry {
         self.state == STATE_DEVICE
     }
 
-    /// 是否是无线 adb 地址（与 Python 的 DeviceEntry.is_wireless 同义）。
+    /// 是否是无线 adb 地址。
+    ///
+    /// 2.8.0 起判定只有 [`crate::logic::net::is_wireless_endpoint`] 一份：这里原本
+    /// 只认「冒号 / _adb-tls-connect / .tcp」，裸 IP 被判成 USB，与引擎相反。
     pub fn is_wireless(&self) -> bool {
-        self.serial.contains(':')
-            || self.serial.contains("_adb-tls-connect")
-            || self.serial.contains(".tcp")
+        crate::logic::net::is_wireless_endpoint(&self.serial)
     }
 
     /// 是否是 USB 设备。
@@ -219,90 +213,13 @@ impl DeviceEntry {
     }
 }
 
-/// 解析 adb devices -l 的输出：畸形行丢弃、重复 serial 只保留第一条、
-/// 剔除 mDNS 造成的"带空格重复项"（与 Python 行为逐条对齐）。
+/// 解析 adb devices -l 的输出。
+///
+/// 实现只有 [`crate::logic::adb_devices::parse`] 一份：2.8.0 之前 service 侧又抄了
+/// 两份（diagnostics 丢属性、api 用 split_whitespace 截断 mDNS serial），
+/// 三处对同一段输出可能给出不同设备表。
 pub fn parse_devices(output: &str) -> Vec<DeviceEntry> {
-    let mut entries: Vec<DeviceEntry> = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-
-    for line in output.lines() {
-        let text = line.trim();
-        if text.is_empty() || text.starts_with('*') || text.to_lowercase().contains("list of devices")
-        {
-            continue;
-        }
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        let mut state_index: Option<usize> = None;
-        let mut state = String::new();
-        for (index, token) in parts.iter().enumerate() {
-            let lowered = token.to_lowercase();
-            // 两个 token 的状态优先判断：no permissions 不能被当成 no。
-            if lowered == "no"
-                && parts
-                    .get(index + 1)
-                    .map(|next| next.eq_ignore_ascii_case("permissions"))
-                    .unwrap_or(false)
-            {
-                state_index = Some(index);
-                state = STATE_NO_PERMISSIONS.to_string();
-                break;
-            }
-            if KNOWN_STATES.contains(&lowered.as_str()) {
-                state_index = Some(index);
-                state = lowered;
-                break;
-            }
-        }
-        let Some(index) = state_index else {
-            continue;
-        };
-        if index == 0 {
-            continue;
-        }
-        let serial = parts[..index].join(" ");
-        if serial.is_empty() || seen.contains(&serial) {
-            continue;
-        }
-        seen.push(serial.clone());
-
-        let mut entry = DeviceEntry {
-            serial,
-            state,
-            ..DeviceEntry::default()
-        };
-        for token in &parts[index + 1..] {
-            if let Some((key, value)) = token.split_once(':') {
-                match key {
-                    "product" => entry.product = value.to_string(),
-                    "model" => entry.model = value.to_string(),
-                    "device" => entry.device = value.to_string(),
-                    "transport_id" => entry.transport_id = value.to_string(),
-                    _ => {}
-                }
-            }
-        }
-        entries.push(entry);
-    }
-
-    // mDNS 会让同一台设备出现两次：带空格的实例名 + 干净的地址。只要干净的
-    // 在线行存在，就丢掉带空格的那条。
-    let cleaned: Vec<DeviceEntry> = entries
-        .iter()
-        .filter(|entry| {
-            if !entry.serial.contains(' ') {
-                return true;
-            }
-            !entries.iter().any(|other| {
-                other.serial != entry.serial
-                    && !other.serial.contains(' ')
-                    && other.online()
-                    && other.model == entry.model
-                    && other.device == entry.device
-            })
-        })
-        .cloned()
-        .collect();
-    cleaned
+    crate::logic::adb_devices::parse(output)
 }
 
 /// 从设备列表里挑一台（纯函数，行为与 Python select_device 一致）。
@@ -422,6 +339,10 @@ pub trait ChildHandle: Send + fmt::Debug {
     fn wait_timeout(&mut self, timeout: Duration) -> bool;
     /// 进程号（诊断用）。
     fn pid(&self) -> Option<u32>;
+    /// 子进程 stderr 的末尾（启动失败文案用；替身默认没有）。
+    fn stderr_tail(&self) -> String {
+        String::new()
+    }
 }
 
 /// 逐行输出型子进程（朝向监听用）。
@@ -434,6 +355,10 @@ pub trait StreamChild: Send + fmt::Debug {
     fn terminate(&mut self);
     /// 强杀。
     fn kill(&mut self);
+    /// 子进程 stderr 的末尾（服务端启动失败时唯一的错误文本；替身默认没有）。
+    fn stderr_tail(&self) -> String {
+        String::new()
+    }
 }
 
 /// 子进程启动抽象：生产用 [SystemRunner]，测试注入替身。
@@ -471,6 +396,76 @@ fn read_all<R: Read>(mut stream: R) -> Vec<u8> {
     let mut buffer: Vec<u8> = Vec::new();
     let _ = stream.read_to_end(&mut buffer);
     buffer
+}
+
+/// 等一个管道读线程结束；`limit` 为 Some 时最多等这么久，超时就放弃（drop 即 detach）。
+///
+/// 正常路径（子进程已退出、管道 EOF）join 立刻返回；只有超时路径需要上限：
+/// Windows 上 adb 客户端拉起的 adb server 是孙进程，可能一直持有管道写端，
+/// 无限等 join 会让 RunnerError::TimedOut 永远构造不出来。
+fn join_reader(handle: Option<JoinHandle<Vec<u8>>>, limit: Option<Duration>) -> Vec<u8> {
+    let Some(handle) = handle else {
+        return Vec::new();
+    };
+    let Some(limit) = limit else {
+        return handle.join().unwrap_or_default();
+    };
+    let deadline = Instant::now() + limit;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            eprintln!("[adb] 子进程管道读线程 {limit:?} 内未结束，放弃等待");
+            return Vec::new();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    handle.join().unwrap_or_default()
+}
+
+/// 抽干 stderr 但只留末尾 [STDERR_TAIL_MAX] 字节。
+fn capture_stderr(mut stream: impl Read, sink: Arc<Mutex<Vec<u8>>>) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                if let Ok(mut guard) = sink.lock() {
+                    guard.extend_from_slice(&chunk[..count]);
+                    let excess = guard.len().saturating_sub(STDERR_TAIL_MAX);
+                    if excess > 0 {
+                        guard.drain(..excess);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 取缓存的 stderr 末尾文本（空串 = 没有输出）。
+fn stderr_tail_text(sink: &Arc<Mutex<Vec<u8>>>) -> String {
+    sink.lock()
+        .map(|guard| String::from_utf8_lossy(&guard).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// kill 之后有上限地等子进程退出（Windows 用 WaitForSingleObject，其它平台轮询）。
+fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
+    #[cfg(windows)]
+    {
+        wait_for_child(child, timeout).unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 /// 把 runner 错误映射成 Python 里对应的异常。
@@ -546,12 +541,16 @@ impl AdbRunner for SystemRunner {
                 }
             }
         };
-        let stdout_bytes = stdout
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default();
-        let stderr_bytes = stderr
-            .and_then(|handle| handle.join().ok())
-            .unwrap_or_default();
+        // 只有超时路径才给 join 上限：正常退出的子进程管道必然 EOF，但 Windows 上
+        // adb 客户端拉起的 adb server 是孙进程，可能一直持有管道写端 —— 不能因为
+        // 它让 RunnerError::TimedOut 永远构造不出来（首次 devices 一超时就卡死 start）。
+        let abandon = if status.is_none() {
+            Some(Duration::from_millis(ABANDONED_READER_WAIT_MS))
+        } else {
+            None
+        };
+        let stdout_bytes = join_reader(stdout, abandon);
+        let stderr_bytes = join_reader(stderr, abandon);
         match status {
             Some(status) => Ok(CommandOutput {
                 returncode: status.code().unwrap_or(-1),
@@ -570,13 +569,21 @@ impl AdbRunner for SystemRunner {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let child = command
+            // 保留 stderr：app_process 起不来时（class 不存在 / 版本不符）这是本地
+            // 唯一的错误文本，丢掉就只能等 30s 握手超时。
+            .stderr(Stdio::piped());
+        let mut child = command
             .spawn()
             .map_err(|error| start_error(program, &error))?;
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let sink = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || capture_stderr(stderr, sink));
+        }
         Ok(Box::new(SystemChild {
             child,
             exited: None,
+            stderr_tail,
         }))
     }
 
@@ -592,11 +599,12 @@ impl AdbRunner for SystemRunner {
         let mut child = command
             .spawn()
             .map_err(|error| start_error(program, &error))?;
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
         if let Some(stderr) = child.stderr.take() {
-            // Python 用 stderr=STDOUT 合并；这里把 stderr 抽干，避免管道写满。
-            std::thread::spawn(move || {
-                let _ = read_all(stderr);
-            });
+            // Python 用 stderr=STDOUT 合并；这里把 stderr 抽干避免管道写满，
+            // 同时留末尾几 KB 供错误文案使用。
+            let sink = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || capture_stderr(stderr, sink));
         }
         let stdout = child
             .stdout
@@ -606,6 +614,7 @@ impl AdbRunner for SystemRunner {
             child,
             stdout: std::io::BufReader::new(stdout),
             exited: None,
+            stderr_tail,
         }))
     }
 }
@@ -615,6 +624,19 @@ impl AdbRunner for SystemRunner {
 struct SystemChild {
     child: Child,
     exited: Option<i32>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Drop for SystemChild {
+    fn drop(&mut self) {
+        // 兜底收尸：持有者漏了 kill 时不能留下挂着 adb 客户端的进程
+        //（它退出才会带走设备端的 app_process），但 Drop 也不能无限等。
+        if self.exited.is_some() || matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = wait_child_bounded(&mut self.child, Duration::from_millis(CHILD_REAP_TIMEOUT_MS));
+    }
 }
 
 impl ChildHandle for SystemChild {
@@ -656,6 +678,10 @@ impl ChildHandle for SystemChild {
     fn pid(&self) -> Option<u32> {
         Some(self.child.id())
     }
+
+    fn stderr_tail(&self) -> String {
+        stderr_tail_text(&self.stderr_tail)
+    }
 }
 
 /// 逐行输出的真实句柄。
@@ -664,6 +690,18 @@ struct SystemStream {
     child: Child,
     stdout: std::io::BufReader<std::process::ChildStdout>,
     exited: Option<i32>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Drop for SystemStream {
+    fn drop(&mut self) {
+        // 与 SystemChild 同理：Drop 必须收尸，但不能无限等。
+        if self.exited.is_some() || matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = wait_child_bounded(&mut self.child, Duration::from_millis(CHILD_REAP_TIMEOUT_MS));
+    }
 }
 
 impl StreamChild for SystemStream {
@@ -703,6 +741,10 @@ impl StreamChild for SystemStream {
     fn kill(&mut self) {
         let _ = self.child.kill();
     }
+
+    fn stderr_tail(&self) -> String {
+        stderr_tail_text(&self.stderr_tail)
+    }
 }
 
 /// server 归属探测（只在第一次需要时做，避免多一次 adb 往返）。
@@ -713,18 +755,52 @@ enum Probe {
     AlwaysListening,
 }
 
+/// adb server 端口：优先 ANDROID_ADB_SERVER_PORT（adb 自己按它连 server，
+/// 探测不跟着走就会对着 5037 误判「没人监听」而把用户的 server 认成自己的）。
+fn server_port() -> u16 {
+    parse_server_port(std::env::var("ANDROID_ADB_SERVER_PORT").ok().as_deref())
+}
+
+/// 解析端口；空串/非法/0 一律回落到默认端口（与 adb 的容错行为一致）。
+fn parse_server_port(raw: Option<&str>) -> u16 {
+    raw.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .unwrap_or(ADB_SERVER_DEFAULT_PORT)
+}
+
+/// 用注入的探针值判断 server 是否在监听（测试不碰真实网络）。
+fn probe_listening(probe: Probe) -> bool {
+    match probe {
+        Probe::Real => server_listening(),
+        Probe::NeverListening => false,
+        Probe::AlwaysListening => true,
+    }
+}
+
 /// adb server 是否已经在监听（对应 Python 的 _server_listening）。
 pub fn server_listening() -> bool {
     use std::net::{SocketAddr, TcpStream};
-    let address = SocketAddr::from(([127, 0, 0, 1], ADB_SERVER_DEFAULT_PORT));
+    let address = SocketAddr::from(([127, 0, 0, 1], server_port()));
     TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
+}
+
+/// 下一个归属状态；None = 维持现状。
+///
+/// 只有「之前认领的那台 server 已经不在了」才重新判定：端口上没有 server 时，
+/// 这条命令重新拉起的确实是我们自己的；一旦端口上已有别人的 server，就永远
+/// 不认领（否则退出时的 kill-server 会掐断 Android Studio 等工具）。
+/// 已知窄窗口：自己的 server 退出后别的工具立刻补上同端口，无法区分，按自己的算。
+fn next_ownership(current: u8, listening: bool) -> Option<u8> {
+    if current != 0 && listening {
+        return None;
+    }
+    Some(if listening { 2 } else { 1 })
 }
 
 /// 记录 adb server 是不是 PadLend 拉起来的（发版审计 P1：只 kill 自己拉起的）。
 fn note_server_ownership(args: &[String], probe: Probe) {
-    if SERVER_OWNED.load(Ordering::SeqCst) != 0 {
-        return;
-    }
     let subcommand = args
         .first()
         .map(|value| value.to_lowercase())
@@ -732,12 +808,10 @@ fn note_server_ownership(args: &[String], probe: Probe) {
     if subcommand == "version" || subcommand == "kill-server" || subcommand == "start-server" {
         return;
     }
-    let listening = match probe {
-        Probe::Real => server_listening(),
-        Probe::NeverListening => false,
-        Probe::AlwaysListening => true,
-    };
-    SERVER_OWNED.store(if listening { 2 } else { 1 }, Ordering::SeqCst);
+    let listening = probe_listening(probe);
+    if let Some(next) = next_ownership(SERVER_OWNED.load(Ordering::SeqCst), listening) {
+        SERVER_OWNED.store(next, Ordering::SeqCst);
+    }
 }
 
 /// 当前 server 归属（None = 还不知道）。
@@ -1459,18 +1533,39 @@ impl Adb {
     }
 
     /// adb kill-server：只杀 PadLend 自己拉起的 server。
+    ///
+    /// 执行前复核端口：我们那台 server 若已自己退出，复位归属并放弃（别把后来
+    /// 补位的别人的 server 当成自己的）；命令失败也不复位，下次退出还能再试。
     pub fn kill_server(&self) -> bool {
         if server_ownership() != Some(true) {
             return false;
         }
-        let _ = self.run(
+        if !probe_listening(self.probe) {
+            force_server_ownership(None);
+            return false;
+        }
+        match self.run(
             &["kill-server"],
             ADB_KILL_SERVER_TIMEOUT_S,
             AdbErrorCode::AdbNotFound,
             false,
-        );
-        force_server_ownership(Some(false));
-        true
+        ) {
+            Ok(output) if output.returncode == 0 => {
+                force_server_ownership(None);
+                true
+            }
+            Ok(output) => {
+                eprintln!(
+                    "[tablet.adb] kill-server 退出码 {}，保留 server 归属",
+                    output.returncode
+                );
+                false
+            }
+            Err(error) => {
+                eprintln!("[tablet.adb] kill-server 失败，保留 server 归属: {}", error.detail);
+                false
+            }
+        }
     }
 
     /// adb shell，返回 trim 过的 stdout。
@@ -1759,6 +1854,9 @@ pub fn to_router_code(code: AdbErrorCode) -> crate::logic::router::ErrorCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SERVER_OWNED 是进程级静态量：涉及它的测试必须串行，否则互相踩。
+    static OWNERSHIP_LOCK: Mutex<()> = Mutex::new(());
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
@@ -1872,6 +1970,19 @@ adb-AM4NBB5C23001691-xn14x2 (2)._adb-tls-connect._tcp device product:CGA-W00 mod
         assert!(entry.online());
         assert!(entry.is_wireless() && !entry.is_usb());
         assert_eq!(entry.transport_id, "3");
+    }
+
+    #[test]
+    fn is_wireless_uses_the_shared_endpoint_rule() {
+        // P2#3：端点判定只剩 logic::net 一份。裸 IP 也算无线（以前这里判成 USB，
+        // 与引擎相反），USB 序列号不受影响。
+        assert!(DeviceEntry::new("10.144.144.5:34567", "device").is_wireless());
+        assert!(DeviceEntry::new("adb-X._adb-tls-connect._tcp", "device").is_wireless());
+        assert!(DeviceEntry::new("adb-X._adb-tls-pairing._tcp", "device").is_wireless());
+        assert!(DeviceEntry::new("192.168.1.20", "device").is_wireless());
+        assert!(!DeviceEntry::new("R58M123ABC", "device").is_wireless());
+        assert!(!DeviceEntry::new("emulator-5554", "device").is_wireless());
+        assert!(DeviceEntry::new("R58M123ABC", "device").is_usb());
     }
 
     #[test]
@@ -2078,27 +2189,129 @@ adb-AM4NBB5C23001691-xn14x2 (2)._adb-tls-connect._tcp device product:CGA-W00 mod
 
     #[test]
     fn kill_server_never_raises_and_only_when_owned() {
+        let _guard = OWNERSHIP_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         force_server_ownership(Some(true));
-        let runner = ScriptRunner::new(vec![rc(1, "")]);
-        let adb = fake_adb(runner.clone());
+        let runner = ScriptRunner::new(vec![rc(0, "")]);
+        let adb = fake_adb(runner.clone()).with_server_probe(true);
         assert!(adb.kill_server());
         assert_eq!(
             runner.calls().last().and_then(|call| call.last().cloned()),
             Some("kill-server".to_string())
         );
-        // 第二次不再执行（归属已置为 false）。
+        // 成功之后归属复位为"未知"，第二次不再执行。
+        assert_eq!(server_ownership(), None);
         assert!(!adb.kill_server());
         force_server_ownership(None);
     }
 
     #[test]
     fn kill_server_skips_when_server_was_already_running() {
+        let _guard = OWNERSHIP_LOCK.lock().unwrap_or_else(|error| error.into_inner());
         force_server_ownership(Some(false));
         let runner = ScriptRunner::new(vec![]);
-        let adb = fake_adb(runner.clone());
+        let adb = fake_adb(runner.clone()).with_server_probe(true);
         assert!(!adb.kill_server());
         assert!(runner.calls().is_empty());
         force_server_ownership(None);
+    }
+
+    #[test]
+    fn kill_server_keeps_ownership_when_the_command_fails() {
+        let _guard = OWNERSHIP_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        force_server_ownership(Some(true));
+        let runner = ScriptRunner::new(vec![rc(1, "")]);
+        let adb = fake_adb(runner).with_server_probe(true);
+        assert!(!adb.kill_server());
+        // 失败不置状态：下次退出还能再试，且不会把归属甩成"别人的"。
+        assert_eq!(server_ownership(), Some(true));
+        force_server_ownership(None);
+    }
+
+    #[test]
+    fn kill_server_skips_and_resets_when_the_port_is_no_longer_listening() {
+        let _guard = OWNERSHIP_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        force_server_ownership(Some(true));
+        // 我们拉起的那台 server 已经自己退了：不能再对着这个端口 kill。
+        let runner = ScriptRunner::new(vec![]);
+        let adb = fake_adb(runner.clone()).without_probe();
+        assert!(!adb.kill_server());
+        assert!(runner.calls().is_empty());
+        assert_eq!(server_ownership(), None);
+        force_server_ownership(None);
+    }
+
+    #[test]
+    fn parse_server_port_honours_the_env_override() {
+        assert_eq!(parse_server_port(None), ADB_SERVER_DEFAULT_PORT);
+        assert_eq!(parse_server_port(Some("")), ADB_SERVER_DEFAULT_PORT);
+        assert_eq!(parse_server_port(Some("   ")), ADB_SERVER_DEFAULT_PORT);
+        // 0 / 非数字 / 越界都回落，别让一个坏环境变量把探测废掉。
+        assert_eq!(parse_server_port(Some("0")), ADB_SERVER_DEFAULT_PORT);
+        assert_eq!(parse_server_port(Some("abc")), ADB_SERVER_DEFAULT_PORT);
+        assert_eq!(parse_server_port(Some("70000")), ADB_SERVER_DEFAULT_PORT);
+        assert_eq!(parse_server_port(Some("5038")), 5038);
+        assert_eq!(parse_server_port(Some(" 5040 ")), 5040);
+    }
+
+    #[test]
+    fn ownership_is_never_claimed_when_a_server_is_already_listening() {
+        // 启动前端口上已有 server：那是别人的，永不认领。
+        assert_eq!(next_ownership(0, true), Some(2));
+        assert_eq!(next_ownership(2, true), None);
+        // 端口空了：这条命令拉起的才是我们的。
+        assert_eq!(next_ownership(0, false), Some(1));
+        assert_eq!(next_ownership(2, false), Some(1));
+        // 自己的 server 还在 / 已退出。
+        assert_eq!(next_ownership(1, true), None);
+        assert_eq!(next_ownership(1, false), Some(1));
+    }
+
+    #[test]
+    fn join_reader_gives_up_after_the_limit() {
+        // 模拟 adb server 孙进程一直持有管道：读线程永远不结束。
+        let handle = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(400));
+            Vec::new()
+        });
+        let started = Instant::now();
+        assert!(join_reader(Some(handle), Some(Duration::from_millis(30))).is_empty());
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "join 必须有上限，实际 {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn join_reader_collects_output_without_limit() {
+        let handle = std::thread::spawn(|| b"ok".to_vec());
+        assert_eq!(join_reader(Some(handle), None), b"ok".to_vec());
+        assert!(join_reader(None, None).is_empty());
+    }
+
+    /// A1：超时后必须能构造 TimedOut 返回，而不是卡在读线程 join 上。
+    /// 用 `cmd /c ping` 复现"孙进程持有管道"：kill 只杀 cmd，ping 还握着写端。
+    #[cfg(windows)]
+    #[test]
+    fn system_runner_timeout_returns_timed_out_with_a_live_grandchild() {
+        let started = Instant::now();
+        let result = SystemRunner.run(
+            &[
+                "cmd".to_string(),
+                "/c".to_string(),
+                "ping -n 5 127.0.0.1".to_string(),
+            ],
+            Duration::from_millis(150),
+        );
+        assert!(
+            matches!(result, Err(RunnerError::TimedOut(_))),
+            "result={result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "超时后必须及时返回，实际 {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

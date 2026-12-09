@@ -21,8 +21,8 @@ export interface Backend {
   checkUpdate(): Promise<{ tag: string; release: unknown }>;
   setCloseToTray(enabled: boolean): Promise<void>;
   setTrayState(captured: boolean, connected: boolean, device: string): Promise<void>;
+  /** 唯一的退出入口：引擎收尾 + 关服务 + 退出进程都在这里完成。 */
   shutdown(): Promise<void>;
-  quitApp(): Promise<void>;
 }
 
 function normalizeError(error: unknown): Error {
@@ -117,12 +117,11 @@ class TauriBackend implements Backend {
   }
 
   async shutdown(): Promise<void> {
-    await this.call('app.shutdown').catch(() => undefined);
-    await invoke('service_shutdown').catch(() => undefined);
-  }
-
-  async quitApp(): Promise<void> {
-    await invoke('quit_app');
+    // 先让引擎自己收尾（app.shutdown 走 RPC 表，不再裸写字符串）；再交给外壳
+    // 关服务并退出进程。以前这里还单独 invoke('service_shutdown')，与 quit_app
+    // 内部的 bridge.shutdown() 重复执行，壳侧最多要白等 8 秒。
+    await this.call(RPC.appShutdown).catch(() => undefined);
+    await invoke('quit_app').catch(() => undefined);
   }
 }
 
@@ -140,6 +139,7 @@ export const backend: Backend = isTauri ? new TauriBackend() : new MockBackend()
 /** 业务方法名集中在这里，避免字符串散落在各页面。 */
 export const RPC = {
   bootstrap: 'app.bootstrap',
+  appShutdown: 'app.shutdown',
   configSave: 'config.save',
   devicesScan: 'devices.scan',
   devicesLocate: 'devices.locate',

@@ -119,12 +119,12 @@ fn int_field(data: &Value, key: &str) -> i32 {
     }
 }
 
-/// `facts_dict`：未连接 → null；型号下划线换空格、朝向按宽高优先。
-pub fn facts_dict(facts: Option<&DeviceFacts>) -> Value {
-    let Some(facts) = facts else {
-        return Value::Null;
-    };
-    let orientation = if facts.width > 0 && facts.height > 0 {
+/// 屏幕方向桶：宽高优先，其次 orientation 位。
+///
+/// 2.8.0 之前这里与 `engine::orientation_bucket` 逐字重复（每设备布局用一份、
+/// facts DTO 用一份），改边界时容易只改一边。现在只有这一份。
+pub fn orientation_bucket(facts: &DeviceFacts) -> &'static str {
+    if facts.width > 0 && facts.height > 0 {
         if facts.width >= facts.height {
             "landscape"
         } else {
@@ -134,7 +134,15 @@ pub fn facts_dict(facts: Option<&DeviceFacts>) -> Value {
         "portrait"
     } else {
         "landscape"
+    }
+}
+
+/// `facts_dict`：未连接 → null；型号下划线换空格、朝向按宽高优先。
+pub fn facts_dict(facts: Option<&DeviceFacts>) -> Value {
+    let Some(facts) = facts else {
+        return Value::Null;
     };
+    let orientation = orientation_bucket(facts);
     json!({
         "serial": facts.serial,
         "model": facts.model.replace('_', " "),
@@ -148,10 +156,21 @@ pub fn facts_dict(facts: Option<&DeviceFacts>) -> Value {
 }
 
 /// `device_entry_dict`：adb 扫描到的一台设备（未与注册表合并前的默认值）。
-pub fn device_entry_dict(entry: &DeviceEntry) -> Value {
+///
+/// `id` 必须是注册表的稳定设备 id（`hw:…` / `ep:…`，见 `registry::record_id`）。
+/// 2.8.0 之前这里先把 serial 当 id、再由 engine 覆盖成 record.id —— 中间态会把原始
+/// 序列号当 id 下发（`id` 未脱敏），注册表还没收录的设备更是只有一个裸序列号。
+/// 现在由调用方直接给：有记录用 record.id，没有时退回端点形式 `ep:<serial 小写>`。
+pub fn device_entry_dict(entry: &DeviceEntry, id: &str) -> Value {
+    let id = id.trim();
+    let id = if id.is_empty() {
+        format!("ep:{}", entry.serial.trim().to_lowercase())
+    } else {
+        id.to_string()
+    };
     json!({
         "serial": entry.serial,
-        "id": entry.serial,
+        "id": id,
         "state": entry.state,
         "model": entry.model.replace('_', " "),
         "transport": if entry.is_wireless() { "无线" } else { "USB" },
@@ -534,12 +553,64 @@ mod tests {
     fn device_entry_dict_marks_wireless_transport() {
         let mut entry = DeviceEntry::new("sim:5555", "device");
         entry.model = "Simulated_Tablet".to_string();
-        let value = device_entry_dict(&entry);
+        let value = device_entry_dict(&entry, "ep:sim:5555");
         assert_eq!(value["transport"], "无线");
         assert_eq!(value["online"], true);
         assert_eq!(value["model"], "Simulated Tablet");
-        assert_eq!(value["id"], "sim:5555");
+        assert_eq!(value["id"], "ep:sim:5555");
         assert_eq!(value["remembered"], false);
+    }
+
+    #[test]
+    fn device_entry_id_is_the_registry_id_not_the_serial() {
+        // 2.8.0 之前 id 先用 serial 占位、再由 engine 覆盖：占位值会漏给前端。
+        let mut entry = DeviceEntry::new("R58M123ABC", "device");
+        entry.model = "SM_T970".to_string();
+        let value = device_entry_dict(&entry, "hw:r58m123abc");
+        assert_eq!(value["serial"], "R58M123ABC");
+        assert_eq!(value["id"], "hw:r58m123abc");
+        assert_ne!(value["id"], value["serial"], "id 不能是原始序列号");
+        assert!(value["id"].as_str().unwrap().starts_with("hw:"));
+    }
+
+    #[test]
+    fn device_entry_id_falls_back_to_endpoint_form() {
+        // 没有注册表记录时也要给一个稳定 id：端点形式，仍不是裸 serial。
+        let entry = DeviceEntry::new("SIMULATEDPAD", "device");
+        let value = device_entry_dict(&entry, "");
+        assert_eq!(value["id"], "ep:simulatedpad");
+        assert_ne!(value["id"], value["serial"]);
+    }
+
+    #[test]
+    fn orientation_bucket_prefers_width_over_orientation_bit() {
+        // 宽高比边界：相等算横屏；orientation 位只在宽高未知时兜底。
+        let mut facts = facts();
+        assert_eq!(orientation_bucket(&facts), "landscape"); // 1707x1067
+        facts.width = facts.height; // 1067x1067
+        facts.orientation = 1; // 即使竖屏位为 1，宽 == 高也算横屏
+        assert_eq!(orientation_bucket(&facts), "landscape");
+        facts.width -= 1; // 1066x1067：宽高比 0.998…
+        assert_eq!(orientation_bucket(&facts), "portrait");
+        facts.width += 2; // 1068x1067：宽高比 1.0009…
+        assert_eq!(orientation_bucket(&facts), "landscape");
+        // 宽高缺失时才看 orientation 位。
+        facts.width = 0;
+        facts.height = 0;
+        assert_eq!(orientation_bucket(&facts), "portrait");
+        facts.orientation = 0;
+        assert_eq!(orientation_bucket(&facts), "landscape");
+    }
+
+    #[test]
+    fn facts_dict_orientation_matches_the_shared_bucket() {
+        let mut facts = facts();
+        facts.width = 0;
+        facts.height = 0;
+        facts.orientation = 1;
+        assert_eq!(facts_dict(Some(&facts))["orientation"], "portrait");
+        facts.orientation = 0;
+        assert_eq!(facts_dict(Some(&facts))["orientation"], "landscape");
     }
 
     #[test]

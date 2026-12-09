@@ -53,9 +53,13 @@ export function SetupWizard() {
 
   const finish = async () => {
     setBusy(true);
-    await wizardFinish(autoConnect, closeToTray);
-    setBusy(false);
-    close();
+    try {
+      // wizardFinish 只在保存成功时自己关对话框；这里不能再无条件 close，
+      // 否则保存失败也把向导关掉，用户既看不到错误也没法重试（B6-12）。
+      await wizardFinish(autoConnect, closeToTray);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const stateLabel = (value: CheckState) => ({ idle: '尚未检测', running: '检测中 …', ok: '检测通过', warn: '需要处理' })[value];
@@ -72,7 +76,15 @@ export function SetupWizard() {
           <Button variant="ghost" onClick={close}>取消</Button>
           <Button icon="chevronLeft" disabled={step === 0} onClick={() => setStep((n) => n - 1)}>上一步</Button>
           {step < STEPS.length - 1 ? (
-            <Button variant="primary" icon="chevronRight" onClick={() => setStep((n) => n + 1)}>下一步</Button>
+            <Button
+              variant="primary"
+              icon="chevronRight"
+              // 检测中（或正在保存）不许翻页：旧版能连点「下一步」跳过后面的检测（B6-12）。
+              disabled={busy || states[step] === 'running'}
+              onClick={() => setStep((n) => n + 1)}
+            >
+              下一步
+            </Button>
           ) : (
             <Button variant="primary" icon="check" loading={busy} onClick={() => void finish()}>完成</Button>
           )}
@@ -113,11 +125,11 @@ export function SetupWizard() {
               <div className="field-control"><Toggle checked={autoConnect} label="启动时自动连接平板" onChange={setAutoConnect} /></div>
             </div>
             <div className="field-row">
-              <div><div className="field-label">连接后自动进入托盘</div><div className="field-hint">关闭窗口不退出，图标通常被 Windows 11 收在任务栏右下角的「^」里。</div></div>
+              <div><div className="field-label">关闭窗口时最小化到托盘</div><div className="field-hint">勾选后点窗口 X 只收进托盘继续运行、不退出；图标通常被 Windows 11 收在任务栏右下角的「^」里。</div></div>
               <div className="field-control"><Toggle checked={closeToTray} label="关闭窗口时最小化到托盘" onChange={setCloseToTray} /></div>
             </div>
             <div className="help-block">
-              热键：Ctrl+Alt+S 手动接管 / 交还；Ctrl+Alt+Q 急停。<br />
+              热键：{config.hotkeys.toggle || 'Ctrl+Alt+S'} 手动接管 / 交还；{config.hotkeys.panic || 'Ctrl+Alt+Q'} 急停（可在设置页改）。<br />
               顶栏 ⋯ →「运行诊断…」可以采集并导出脱敏诊断包。
             </div>
           </div>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { defaultConfig } from '../api/mock';
+import { defaultConfig } from '../lib/defaults';
 import {
   SETTING_GROUPS,
   readField,
@@ -12,9 +12,9 @@ const gainField = SETTING_GROUPS[0].fields[0];
 const reportField = SETTING_GROUPS[0].fields[1];
 
 describe('声明式设置 schema', () => {
-  it('覆盖 23 个可编辑字段，且每个字段都有提示文案', () => {
+  it('覆盖 22 个可编辑字段，且每个字段都有提示文案', () => {
     const fields = SETTING_GROUPS.flatMap((group) => group.fields);
-    expect(fields).toHaveLength(23);
+    expect(fields).toHaveLength(22);
     expect(fields.every((field) => field.hint.length > 0)).toBe(true);
     expect(fields.map((f) => f.id)).toContain('close_to_tray');
     expect(fields.map((f) => f.id)).not.toContain('clipboard');
@@ -133,6 +133,59 @@ describe('声明式设置 schema', () => {
     expect(problems).toContain('motion.gain 必须在 0.25..3.0');
     expect(problems).toContain('hotkeys.toggle 不能为空');
     expect(problems).toContain('device.server_port 必须在 1024..65535');
+  });
+
+  it('默认配置通过校验，快捷键占位符来自同一份默认值', () => {
+    const config = defaultConfig();
+    expect(validateConfig(config)).toEqual([]);
+    const toggle = SETTING_GROUPS.flatMap((group) => group.fields).find((field) => field.id === 'toggle');
+    expect(toggle?.placeholder).toBe(config.hotkeys.toggle);
+  });
+
+  it('补齐 Rust 的 entry_margin_px / corner_priority / layouts 校验', () => {
+    const config = defaultConfig();
+    config.motion.entry_margin_px = -1;
+    config.placement.corner_priority = 'diagonal';
+    config.layouts.devices['SerialA'] = {
+      landscape: {
+        monitor: '', edge: 'top', span_start: 10, span_end: 500,
+        offset: 0.25, scale: 0.5, corner_priority: 'left',
+      },
+      portrait: {
+        monitor: '', edge: 'left', span_start: 0, span_end: 100,
+        offset: 0.5, scale: 5, corner_priority: '',
+      },
+    };
+
+    const problems = validateConfig(config);
+    expect(problems).toContain('motion.entry_margin_px 不能为负');
+    expect(problems).toContain('placement.corner_priority 必须是合法边或空');
+    expect(problems).toContain('layouts.devices.SerialA.portrait.scale 必须在 0.1..=4.0');
+    // 合法的 landscape 档不能被别的档连坐。
+    expect(problems.filter((p) => p.startsWith('layouts.devices.SerialA.landscape'))).toEqual([]);
+  });
+
+  it('layouts 的 span / offset 也按 Rust 文案逐项报错', () => {
+    const config = defaultConfig();
+    config.layouts.devices['SerialB'] = {
+      landscape: {
+        monitor: '', edge: 'right', span_start: 80, span_end: 0,
+        offset: 2, scale: 1, corner_priority: '',
+      },
+    };
+
+    const problems = validateConfig(config);
+    expect(problems).toContain('layouts.devices.SerialB.landscape.span_end 必须大于 span_start');
+    expect(problems).toContain('layouts.devices.SerialB.landscape.offset 必须在 0.0..1.0');
+  });
+
+  it('不再校验 passthrough_keys 的数组类型（Rust 类型上不可达）', () => {
+    const config = defaultConfig();
+    // @ts-expect-error 模拟坏 JSON 树里缺失该键
+    config.keyboard.passthrough_keys = undefined;
+
+    const problems = validateConfig(config);
+    expect(problems.some((problem) => problem.includes('passthrough_keys'))).toBe(false);
   });
 
   it('设置页补丁不会覆盖按设备方向保存的 layouts', () => {

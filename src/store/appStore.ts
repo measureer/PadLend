@@ -1,7 +1,7 @@
 /** 单一状态源。按字段订阅（zustand selector），任何一次事件只重渲染相关组件。 */
 
 import { create } from 'zustand';
-import { defaultConfig } from '../api/mock';
+import { defaultConfig } from '../lib/defaults';
 import { APP_VERSION } from '../lib/version';
 import type { UpdateResult } from '../lib/updates';
 import type {
@@ -51,7 +51,6 @@ interface AppStore {
   theme: Theme;
   page: PageId;
   state: string;
-  connected: boolean;
   facts: DeviceFacts | null;
   metrics: Metrics;
   desktop: Desktop;
@@ -81,7 +80,6 @@ interface AppStore {
   setMetrics(metrics: Metrics): void;
   setDesktop(desktop: Desktop): void;
   setPlacement(placement: Placement | null, dirty?: boolean): void;
-  setLayoutDirty(dirty: boolean): void;
   /** 引擎确认删除当前设备/方向的布局档后：换成回退摆位并清掉未保存标记。 */
   removeLayout(placement: Placement | null): void;
   setDevices(devices: DeviceItem[], error?: string): void;
@@ -121,7 +119,6 @@ export const useAppStore = create<AppStore>()((set) => ({
   theme: 'dark',
   page: 'devices',
   state: '',
-  connected: false,
   facts: null,
   metrics: {},
   desktop: EMPTY_DESKTOP,
@@ -153,7 +150,6 @@ export const useAppStore = create<AppStore>()((set) => ({
       simulated: data.simulated,
       theme: data.theme,
       state: data.state,
-      connected: data.connected,
       facts: data.facts,
       metrics: data.metrics,
       desktop: data.desktop,
@@ -166,11 +162,10 @@ export const useAppStore = create<AppStore>()((set) => ({
   setTheme: (theme) => set({ theme }),
   setConfig: (config, issues) => set({ config, configIssues: issues ?? [] }),
   setState: (state) => set({ state }),
-  setFacts: (facts) => set({ facts, connected: facts !== null }),
+  setFacts: (facts) => set({ facts }),
   setMetrics: (metrics) => set({ metrics }),
   setDesktop: (desktop) => set({ desktop }),
   setPlacement: (placement, dirty = true) => set({ placement, layoutDirty: placement ? dirty : false }),
-  setLayoutDirty: (layoutDirty) => set({ layoutDirty }),
   removeLayout: (placement) => set({ placement, layoutDirty: false }),
   setDevices: (devices, error) =>
     set((s) => {

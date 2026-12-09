@@ -9,10 +9,13 @@
 //! 3. TabletSession：握手、UHID 创建、发送队列 + 1000Hz 批量 flush、健康检查、
 //!    重连、朝向监听、六步清理（teardown）。
 //!
-//! 线程模型（DESIGN 6.1.4）：send_mouse/send_key 只把编码后的报文压进有界队列，
-//! 真正的 socket 写由 sender_frame() 在锁外完成；这样 Raw Input 钩子线程永远不会
-//! 被网络 IO 阻塞，也不会在锁内做 IO（PITFALLS 4.2）。Router 若自己驱动发送，
-//! 必须周期性调用 sender_frame()；默认 start() 会拉起一个 1000Hz 的 flusher 线程。
+//! 线程模型（DESIGN 6.1.4）：send_mouse/send_key 只把编码后的报文压进有界队列；
+//! 出队、拼帧与 socket 写都由 flusher 线程完成（写时持 send_buffer 锁，但绝不
+//! 持 queue 锁）。Raw Input 钩子线程因此永远不会被网络 IO 阻塞（PITFALLS 4.2）。
+//! 注意 send_quiet（UHID 创建/销毁）与 sender_frame 写的是同一条控制 socket，
+//! 两者共用一把 socket_write 锁：一次报文必须整段写进 TCP 流，否则字符交错会让
+//! 服务端解析错位（2.8.0 P0）。Router 若自己驱动发送，必须周期性调用
+//! sender_frame()；默认 start() 会拉起一个 1000Hz 的 flusher 线程。
 //!
 //! 顺序约束：
 //! * 音频通道先于控制通道握手（PITFALLS 2.6）；
@@ -24,7 +27,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -186,8 +189,6 @@ const ORIENTATION_REFRESH_MIN_GAP_S: f64 = 2.5;
 /// 统一压到 30s —— 失败也要在用户下一次压线之前重新问一次。
 const ORIENTATION_BACKOFF_MAX_S: f64 = 30.0;
 
-/// 朝向监听重启等待（秒）。
-const ORIENTATION_RESTART_S: f64 = 2.0;
 /// 候选地址 TCP 探测超时（秒）。
 const CANDIDATE_PROBE_TIMEOUT_S: f64 = 0.6;
 /// 候选地址 adb connect 超时（秒）。
@@ -195,6 +196,8 @@ const CANDIDATE_CONNECT_TIMEOUT_S: f64 = 4.0;
 /// 旧版朝向监听脚本（1.x 时代在平板上常驻一条 adb shell 循环）。
 ///
 /// 2.0.2 起不再使用：改成 PC 侧按 ORIENTATION_POLL_S 跑一次 ORIENTATION_VIEWPORT_SH。
+/// 代码里没有任何调用者；保留是因为 docs/PITFALLS.md 第 24.3 节直接引用这个名字
+/// 作历史说明（「带 grep -m1 的版本从 1.7 起就没人用了」）。
 pub const ORIENTATION_SCRIPT: &str = "while true; do dumpsys input 2>/dev/null | grep -m1 'Viewport.*orientation='; sleep 1; done";
 
 /// 朝向查询：跑一次 `dumpsys input`，从 InputDispatcher 的 Viewport 行里取 orientation=。
@@ -802,7 +805,6 @@ pub fn audio_sink_port_from_env() -> Option<u16> {
     }
 }
 
-/// 判断 serial 是否像无线地址（与 DeviceEntry::is_wireless 同义）。
 /// 读设备的 Android API 等级（getprop ro.build.version.sdk）。
 ///
 /// 读不到（模拟设备、命令超时）时返回 None：调用方保持原设置，不因为一次
@@ -816,10 +818,6 @@ fn android_api_level(adb: &Arc<dyn AdbApi>) -> Option<i32> {
         .map(str::trim)
         .find(|line| !line.is_empty() && line.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|line| line.parse::<i32>().ok())
-}
-
-fn looks_wireless(serial: &str) -> bool {
-    serial.contains(':') || serial.contains("_adb-tls-connect") || serial.contains(".tcp")
 }
 
 /// 会话构造器（依赖全部可注入，测试不碰真 adb / 真 socket / 真时钟）。
@@ -949,7 +947,8 @@ impl SessionBuilder {
             orientation: Mutex::new(None),
             orientation_stop: Mutex::new(None),
             flusher: Mutex::new(None),
-            flusher_stop: Arc::new(AtomicBool::new(false)),
+            flusher_epoch: AtomicU64::new(0),
+            socket_write: Mutex::new(()),
             link_ok: AtomicBool::new(true),
             pointer_ok: AtomicBool::new(true),
             link: Mutex::new(None),
@@ -998,11 +997,6 @@ impl TabletSession {
         attempts: Option<usize>,
     ) -> Result<Option<DeviceFacts>, SessionError> {
         self.core.reconnect(attempts)
-    }
-
-    /// 刷新设备事实（旋转后调用）。
-    pub fn refresh(&self) -> Result<DeviceFacts, SessionError> {
-        self.core.refresh_facts()
     }
 
     /// 当前设备事实。
@@ -1078,15 +1072,6 @@ impl TabletSession {
         self.core.set_clipboard(text, 0)
     }
 
-    /// 写平板剪贴板并带序列号。
-    pub fn set_clipboard_with_sequence(
-        &self,
-        text: &str,
-        sequence: u64,
-    ) -> Result<(), SessionError> {
-        self.core.set_clipboard(text, sequence)
-    }
-
     /// 请求取消进行中的 start()（只置取消标志，清理交给 stop）。
     pub fn request_cancel(&self) -> bool {
         self.core.closing.store(true, Ordering::SeqCst);
@@ -1148,20 +1133,10 @@ impl TabletSession {
 
     /// 批量写出当前队列（最多 MAX_BATCH 条）；返回写成功的条数。
     ///
-    /// Router 若自己驱动发送节拍，必须周期性调用本方法；否则报文会一直留在队列里。
+    /// **仅测试用**：生产发送由内部 flusher 线程自己取队列写 socket（2.8.0 的写锁
+    /// 与代际就是为它加的），Router 不再直接驱动发送节拍，也不调用本方法。
     pub fn sender_frame(&self) -> Result<usize, SessionError> {
         self.core.sender_frame()
-    }
-
-    /// 状态文件目录（诊断用）。
-    pub fn state_dir(&self) -> PathBuf {
-        self.core.store.dir().to_path_buf()
-    }
-
-    /// 附录 C.2 的诊断项（全部 best-effort；历史：1.x 由 tools/probe.py 消费）。
-    pub fn diagnostics(&self) -> Vec<(String, String)> {
-        let adb = self.core.dev_adb_clone().unwrap_or_else(|| self.core.adb.clone());
-        self.core.probe_diagnostics(&adb)
     }
 }
 
@@ -1442,8 +1417,13 @@ struct SessionCore {
     receiver_stop: Mutex<Option<Arc<AtomicBool>>>,
     orientation: Mutex<Option<JoinHandle<()>>>,
     orientation_stop: Mutex<Option<Arc<AtomicBool>>>,
-    flusher: Mutex<Option<JoinHandle<()>>>,
-    flusher_stop: Arc<AtomicBool>,
+    /// 发送线程句柄 + 它私有的停止旗标 + 代际（旧线程不会被新一轮 start 复活）。
+    flusher: Mutex<Option<FlusherHandle>>,
+    /// 发送线程的代际：start/stop 各 +1，旧线程写的每一帧都要先核对。
+    flusher_epoch: AtomicU64,
+    /// 控制 socket 的写锁：send_quiet 与 sender_frame 共用，保证一次报文写完
+    /// 才轮到下一帧（两条 TCP 写交错会让服务端解析错位）。
+    socket_write: Mutex<()>,
     /// 2.0.4：最近一次 adb 心跳是否通（true=通）。路由线程只读这个值。
     link_ok: AtomicBool,
     /// 2.0.4：最近一次 pointer_speed 复查是否通过。
@@ -1465,6 +1445,14 @@ impl fmt::Debug for SessionCore {
             .field("serial", &self.facts_clone().map(|facts| facts.serial))
             .finish()
     }
+}
+
+/// 发送线程的句柄：每代一个私有 stop 旗标（2.8.0 之前是同一个 Arc，新一轮
+/// start 把它 store(false) 会把还在退出的旧线程复活）。
+struct FlusherHandle {
+    handle: JoinHandle<()>,
+    stop: Arc<AtomicBool>,
+    epoch: u64,
 }
 
 /// 可超时地等待线程结束；返回是否在超时前结束。
@@ -2352,7 +2340,9 @@ impl SessionCore {
                 return Ok(self.adb.with_serial(&entry.serial));
             }
         }
-        if !looks_wireless(serial) {
+        // 端点判定只有 logic::net 一份（P2#3）：裸 IP、host:port、mDNS 名都算无线；
+        // USB serial 不命中。此前这里与 DeviceEntry::is_wireless 各写一份、规则还不同。
+        if !crate::logic::net::is_wireless_endpoint(serial) {
             let detail = match found {
                 Some(entry) => format!("USB 设备 {serial} 当前状态是 {}", entry.state),
                 None => format!("USB 设备 {serial} 未出现在 adb devices"),
@@ -2512,29 +2502,6 @@ impl SessionCore {
             pointer_speed,
             hardware_serial,
         })
-    }
-
-    /// 附录 C.2 的诊断项（全部 best-effort；历史：1.x 由 tools/probe.py 消费）。
-    pub fn probe_diagnostics(&self, adb: &Arc<dyn AdbApi>) -> Vec<(String, String)> {
-        let checks: [(&str, &[&str]); 5] = [
-            ("density", &["wm", "density"]),
-            ("pointer_speed", &["settings", "get", "system", "pointer_speed"]),
-            ("uhid_groups", &["id"]),
-            ("uhid_open", &["exec 3<>/dev/uhid && echo OPEN_OK"]),
-            (
-                "input_scales",
-                &["dumpsys input | grep -E 'Pointer Speed:|XScale:|YScale:'"],
-            ),
-        ];
-        let mut out = Vec::new();
-        for (key, args) in checks {
-            let value = match adb.shell(args, C::ADB_SHELL_TIMEOUT) {
-                Ok(text) => text.trim().to_string(),
-                Err(error) => format!("<失败: {}>", error.detail),
-            };
-            out.push((key.to_string(), value));
-        }
-        out
     }
 
     // -- pointer_speed / 熄屏超时 -----------------------------------------
@@ -2701,20 +2668,6 @@ impl SessionCore {
         }
     }
 
-    fn refresh_facts(&self) -> Result<DeviceFacts, SessionError> {
-        let _guard = self.lock_lifecycle();
-        let Some(adb) = self.dev_adb_clone() else {
-            return Err(SessionError::offline("尚未 start，没有可刷新的设备事实"));
-        };
-        let facts = self.read_facts(&adb)?;
-        self.set_facts(Some(facts.clone()));
-        eprintln!(
-            "[tablet.session] 设备事实已刷新: {}x{} orientation={}",
-            facts.width, facts.height, facts.orientation
-        );
-        Ok(facts)
-    }
-
     // -- 握手与通道 --------------------------------------------------------
 
     /// 握手一条 scrcpy 通道。
@@ -2746,8 +2699,20 @@ impl SessionCore {
                 Err(HandshakeFailure::Protocol(error)) => return Err(error),
                 Err(HandshakeFailure::Retry(message)) => {
                     if Instant::now() >= deadline {
+                        // 本地 adb 客户端的 stderr 往往就是 app_process 起不来的
+                        // 唯一证据（class 不存在 / 版本不符），别让用户只能看到
+                        // 一句"连接超时"再去猜。
+                        let server_tail = self
+                            .server_clone()
+                            .map(|server| server.stderr_tail())
+                            .unwrap_or_default();
+                        let hint = if server_tail.is_empty() {
+                            String::new()
+                        } else {
+                            format!("；服务端输出: {server_tail}")
+                        };
                         return Err(SessionError::handshake(format!(
-                            "连接 {label}通道 127.0.0.1:{port} 失败（已重试 {}s）: {message}",
+                            "连接 {label}通道 127.0.0.1:{port} 失败（已重试 {}s）: {message}{hint}",
                             self.config_snapshot().handshake_retry_timeout
                         )));
                     }
@@ -3127,7 +3092,15 @@ impl SessionCore {
             }
             return Ok(false);
         };
-        match socket.write_all(payload) {
+        // 与 sender_frame 共用写锁：整段报文必须在锁内一次写完。
+        let written = {
+            let _write = self
+                .socket_write
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            socket.write_all(payload)
+        };
+        match written {
             Ok(()) => {
                 self.failures.store(0, Ordering::SeqCst);
                 self.sent.fetch_add(1, Ordering::SeqCst);
@@ -3192,6 +3165,25 @@ impl SessionCore {
     /// 2.2.0：同一帧的所有报文拼进复用缓冲后一次 write_all，避免每帧
     /// new 一个 Vec<Vec<u8>> 并为每条报文各做一次系统调用。
     fn sender_frame(&self) -> Result<usize, SessionError> {
+        self.sender_frame_checked(None)
+    }
+
+    /// 发送线程专用：代际不符就放弃（旧线程绝不能把旧帧写进新会话的 socket）。
+    fn sender_frame_for(&self, epoch: u64) -> Result<usize, SessionError> {
+        self.sender_frame_checked(Some(epoch))
+    }
+
+    fn epoch_matches(&self, epoch: Option<u64>) -> bool {
+        match epoch {
+            Some(epoch) => self.flusher_epoch.load(Ordering::SeqCst) == epoch,
+            None => true,
+        }
+    }
+
+    fn sender_frame_checked(&self, epoch: Option<u64>) -> Result<usize, SessionError> {
+        if !self.epoch_matches(epoch) {
+            return Ok(0);
+        }
         let mut batch: [Option<Vec<u8>>; C::MAX_BATCH] = std::array::from_fn(|_| None);
         let mut count = 0usize;
         if let Ok(mut guard) = self.queue.lock() {
@@ -3217,7 +3209,19 @@ impl SessionCore {
         for item in batch.iter().take(count).flatten() {
             buffer.extend_from_slice(item);
         }
-        match socket.write_all(&buffer) {
+        let written = {
+            let _write = self
+                .socket_write
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            // 拿到写锁后再核对一次代际：stop_flusher 也在这把锁里换代，
+            // 所以这里通过之后，本轮写一定发生在换代之前。
+            if !self.epoch_matches(epoch) {
+                return Ok(0);
+            }
+            socket.write_all(&buffer)
+        };
+        match written {
             Ok(()) => {
                 self.failures.store(0, Ordering::SeqCst);
                 self.sent.fetch_add(count as i64, Ordering::SeqCst);
@@ -3253,13 +3257,21 @@ impl SessionCore {
         let Some(shared) = self.shared() else {
             return;
         };
-        let stop = Arc::clone(&self.flusher_stop);
-        stop.store(false, Ordering::SeqCst);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = Arc::clone(&stop);
+        // 与写者互斥地换代：上一代线程即使还没退出，它的写前核对也会立刻失败。
+        let epoch = {
+            let _write = self
+                .socket_write
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.flusher_epoch.fetch_add(1, Ordering::SeqCst) + 1
+        };
         let spawn = thread::Builder::new()
             .name("padlend-sender".to_string())
             .spawn(move || {
-                while !stop.load(Ordering::SeqCst) {
-                    match shared.sender_frame() {
+                while !stop_for_thread.load(Ordering::SeqCst) {
+                    match shared.sender_frame_for(epoch) {
                         Ok(written) if written > 0 => {
                             // 2.5.7：报文之间留出平板排空 evdev 环的时间。一整帧
                             // 的 burst 从 router 队列里成串下来，写得太密会被内核
@@ -3272,13 +3284,13 @@ impl SessionCore {
                         Err(_) => thread::sleep(Duration::from_millis(5)),
                         _ => {}
                     }
-                    shared.wait_for_sender_work(&stop);
+                    shared.wait_for_sender_work(&stop_for_thread);
                 }
             });
         match spawn {
             Ok(handle) => {
                 if let Ok(mut guard) = self.flusher.lock() {
-                    *guard = Some(handle);
+                    *guard = Some(FlusherHandle { handle, stop, epoch });
                 }
             }
             Err(error) => eprintln!("[tablet.session] 发送线程启动失败: {error}"),
@@ -3286,14 +3298,34 @@ impl SessionCore {
     }
 
     fn stop_flusher(&self) {
-        self.flusher_stop.store(true, Ordering::SeqCst);
+        // 先把自己的一代作废：某一帧即使已经通过写前核对，也会因为拿到写锁后
+        // 再核对而放弃（换代也在同一把锁里做）。这样旧线程不可能写新会话。
+        {
+            let _write = self
+                .socket_write
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.flusher_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        let entry = self.flusher.lock().ok().and_then(|mut guard| guard.take());
+        let Some(entry) = entry else {
+            return;
+        };
+        entry.stop.store(true, Ordering::SeqCst);
         // 发送线程可能正阻塞在 queue_cv 上，必须叫醒它才能及时 join。
         self.queue_cv.notify_all();
-        let handle = self.flusher.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(handle) = handle {
-            if handle.thread().id() != thread::current().id() {
-                join_thread(handle, Duration::from_secs(1));
-            }
+        if entry.handle.thread().id() == thread::current().id() {
+            return;
+        }
+        // join 上限必须大于一次 socket 写（SOCKET_SEND_TIMEOUT），否则写阻塞中的
+        // 旧线程会被放弃 join；放弃之后靠代际保证它不再写新 socket。
+        let grace = Duration::from_secs_f64(C::SOCKET_SEND_TIMEOUT + 0.5);
+        if !join_thread(entry.handle, grace) {
+            eprintln!(
+                "[tablet.session] 发送线程 {}ms 内未退出（epoch {}），已放弃 join",
+                grace.as_millis(),
+                entry.epoch
+            );
         }
     }
 
@@ -3484,7 +3516,6 @@ impl SessionCore {
                 }
             }
         }
-        let _ = ORIENTATION_RESTART_S;
         eprintln!("[tablet.session] 朝向监听已停止");
     }
 
@@ -3602,7 +3633,9 @@ impl SessionCore {
         self.restore_pointer_speed();
         self.restore_keep_screen_on();
         if let Some(server) = &server {
-            if !server.verify_clean(2.0) {
+            // 第一次校验给内核一点异步摘除 UHID 的时间（短窗口），别把正常退出
+            // 误判成幽灵设备；补刀之后再给完整窗口，把残余设备判实。
+            if !server.verify_clean(0.6) {
                 eprintln!(
                     "[tablet.session] 清理校验失败：{}",
                     server.verify_detail()
@@ -4920,6 +4953,164 @@ mod tests {
         );
         worker.join().expect("等待线程应退出");
     }
+    /// 记录"两条报文是否在写中途重叠"的假 socket：每次写睡 3ms 放大竞争窗口。
+    #[derive(Debug)]
+    struct InterleaveSocket {
+        inside: AtomicBool,
+        overlaps: AtomicUsize,
+        bytes: Mutex<Vec<u8>>,
+    }
+
+    impl InterleaveSocket {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inside: AtomicBool::new(false),
+                overlaps: AtomicUsize::new(0),
+                bytes: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn overlaps(&self) -> usize {
+            self.overlaps.load(Ordering::SeqCst)
+        }
+
+        fn written_len(&self) -> usize {
+            self.bytes.lock().map(|guard| guard.len()).unwrap_or(0)
+        }
+    }
+
+    impl SocketIo for InterleaveSocket {
+        fn read(&self, _buffer: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "没有数据"))
+        }
+
+        fn write_all(&self, data: &[u8]) -> io::Result<()> {
+            if self.inside.swap(true, Ordering::SeqCst) {
+                self.overlaps.fetch_add(1, Ordering::SeqCst);
+            }
+            thread::sleep(Duration::from_millis(3));
+            if let Ok(mut guard) = self.bytes.lock() {
+                guard.extend_from_slice(data);
+            }
+            self.inside.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn set_read_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_write_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn shutdown(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A2：send_quiet 与 sender_frame 写同一条控制 socket，必须整段串行。
+    #[test]
+    fn concurrent_writers_never_interleave_on_the_control_socket() {
+        let harness = harness();
+        let socket = InterleaveSocket::new();
+        if let Ok(mut guard) = harness.session.core.sock.lock() {
+            *guard = Some(socket.clone());
+        }
+        harness.session.core.sock_broken.store(false, Ordering::SeqCst);
+        let core = Arc::clone(&harness.session.core);
+
+        let direct = {
+            let core = Arc::clone(&core);
+            thread::spawn(move || {
+                let payload = vec![0xABu8; 256];
+                for _ in 0..8 {
+                    core.send_quiet(&payload, false).expect("直接写应当成功");
+                }
+            })
+        };
+        let queued = {
+            let core = Arc::clone(&core);
+            thread::spawn(move || {
+                for _ in 0..8 {
+                    core.enqueue(vec![0xCDu8; 256]);
+                    core.sender_frame().expect("批量写应当成功");
+                }
+            })
+        };
+        direct.join().expect("直接写线程应退出");
+        queued.join().expect("批量写线程应退出");
+
+        assert_eq!(socket.overlaps(), 0, "两条报文在 socket 上重叠了（写锁失效）");
+        assert_eq!(socket.written_len(), 16 * 256);
+    }
+
+    /// A2：换代之后旧 flusher 的帧必须被丢弃，不能写进新会话的 socket。
+    #[test]
+    fn stale_flusher_epoch_drops_frames_instead_of_writing() {
+        let harness = harness();
+        let socket = FakeSocket::new(Vec::new());
+        if let Ok(mut guard) = harness.session.core.sock.lock() {
+            *guard = Some(socket.clone());
+        }
+        harness.session.core.enqueue(vec![1, 2, 3]);
+        let epoch = harness.session.core.flusher_epoch.load(Ordering::SeqCst);
+        // 模拟 stop_flusher 换代（此时旧线程可能还卡在写里）。
+        harness
+            .session
+            .core
+            .flusher_epoch
+            .fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            harness.session.core.sender_frame_for(epoch).expect("不应报错"),
+            0
+        );
+        assert!(socket.written().is_empty());
+        // 旧代连队列都不该碰，报文留给新会话发送线程。
+        assert_eq!(harness.session.pending_len(), 1);
+    }
+
+    #[test]
+    fn stop_flusher_retires_the_previous_generation() {
+        let mut config = SessionConfig::default();
+        config.serial = "S1".to_string();
+        let harness = harness_with(FakeFactory::new(0), config);
+        // 测试默认关掉 auto_flush，这里手工打开，验证真实的起停路径。
+        harness.session.core.auto_flush.store(true, Ordering::SeqCst);
+        harness.session.core.start_flusher();
+        let first = harness.session.core.flusher_epoch.load(Ordering::SeqCst);
+        assert!(first > 0, "起线程必须换代");
+        assert!(harness
+            .session
+            .core
+            .flusher
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false));
+        harness.session.core.stop_flusher();
+        assert!(harness
+            .session
+            .core
+            .flusher
+            .lock()
+            .map(|guard| guard.is_none())
+            .unwrap_or(false));
+        assert!(
+            harness.session.core.flusher_epoch.load(Ordering::SeqCst) > first,
+            "停线程也必须换代"
+        );
+        // 再起一条（旧线程不能因为共用 stop 旗标被复活）。
+        harness.session.core.start_flusher();
+        assert!(harness
+            .session
+            .core
+            .flusher
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false));
+        harness.session.core.stop_flusher();
+    }
+
     #[test]
     fn receiver_loop_handles_messages_split_across_reads() {
         fn clipboard_packet(text: &str) -> Vec<u8> {
@@ -5144,16 +5335,6 @@ mod tests {
             .core
             .apply_orientation("Viewport INTERNAL: displayId=0, orientation=0");
         assert_eq!(seen.lock().map(|g| g.len()).unwrap_or(0), 1);
-    }
-
-    #[test]
-    fn refresh_facts_reloads_screen_size() {
-        let harness = harness();
-        harness.session.connect().expect("应当启动");
-        harness.adb.set_shell("wm size", "Physical size: 800x600");
-        let facts = harness.session.refresh().expect("应当刷新");
-        assert_eq!(facts.width, 600);
-        assert_eq!(facts.height, 800);
     }
 
     #[test]

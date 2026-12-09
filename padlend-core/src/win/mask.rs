@@ -46,6 +46,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -54,13 +55,17 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
-use windows::core::{BOOL, PCWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    CloseHandle, GetLastError, COLORREF, FILETIME, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT,
+    WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClipCursor,
     GetCursorInfo, GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, PeekMessageW, PostMessageW,
@@ -646,6 +651,19 @@ fn run_mask_message_loop(idle: &mut dyn FnMut()) {
 // 孤儿遮罩清理
 // ---------------------------------------------------------------------------
 
+/// 进程身份：可执行文件路径 + 创建时间（FILETIME，100ns 单位）。
+///
+/// A15：以前只凭窗口类名 + 标题就 `TerminateProcess`，同机的第二个 PadLend 实例
+/// （或刚好启动中的 sidecar）会被误杀；它被强杀时跳过自己的 `UnhookWindowsHookEx`、
+/// `ClipCursor(None)` 与指针速度恢复，可能留下光标锁在边条、平板指针 2.5x。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    /// 进程镜像的完整路径（Win32 可能带 `\\?\` 前缀）。
+    pub image: PathBuf,
+    /// 进程创建时间（FILETIME，100ns；越小越早）。
+    pub created: u64,
+}
+
 /// 孤儿清理用到的平台调用（Python 测试 monkeypatch 了 `_user32` / `_kernel32`）。
 pub trait OrphanApi {
     /// 按类名 + 标题查找窗口。
@@ -658,6 +676,10 @@ pub trait OrphanApi {
     fn post_close(&self, hwnd: isize) -> bool;
     /// `ClipCursor(None)`（无条件）。
     fn unclip(&self);
+    /// 进程的镜像路径与创建时间；拿不到（已退出 / 权限不足）返回 `None`。
+    fn process_identity(&self, pid: u32) -> Option<ProcessIdentity>;
+    /// 本进程的身份；拿不到返回 `None`（此时不清理，见 [is_our_stale_process]）。
+    fn self_identity(&self) -> Option<ProcessIdentity>;
     /// `OpenProcess(PROCESS_TERMINATE)` + TerminateProcess + CloseHandle`；成功返回 true。
     fn terminate_process(&self, pid: u32) -> bool;
     /// 轮询等待（真实实现睡 50ms；测试替身直接返回，对应 pytest 里被 monkeypatch 的
@@ -702,6 +724,14 @@ impl OrphanApi for Win32OrphanApi {
         let _ = unsafe { ClipCursor(None) };
     }
 
+    fn process_identity(&self, pid: u32) -> Option<ProcessIdentity> {
+        process_identity_of(pid)
+    }
+
+    fn self_identity(&self) -> Option<ProcessIdentity> {
+        process_identity_of(std::process::id())
+    }
+
     fn terminate_process(&self, pid: u32) -> bool {
         match unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
             Ok(handle) => {
@@ -712,6 +742,56 @@ impl OrphanApi for Win32OrphanApi {
             Err(_) => false,
         }
     }
+}
+
+/// 读取一个进程的身份（镜像路径 + 创建时间）。
+///
+/// `PROCESS_QUERY_LIMITED_INFORMATION` 对同用户进程都够用，也不需要 `SeDebugPrivilege`。
+fn process_identity_of(pid: u32) -> Option<ProcessIdentity> {
+    let handle: HANDLE = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let identity = (|| {
+        let mut buffer = [0u16; 32_768];
+        let mut length = buffer.len() as u32;
+        unsafe {
+            QueryFullProcessImageNameW(
+                handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut length,
+            )
+            .ok()?;
+        }
+        let image = PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize]));
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe {
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user).ok()?;
+        }
+        let created = ((creation.dwHighDateTime as u64) << 32) | creation.dwLowDateTime as u64;
+        Some(ProcessIdentity { image, created })
+    })();
+    let _ = unsafe { CloseHandle(handle) };
+    identity
+}
+
+/// 路径归一：去掉 Win32 的 `\\?\` 前缀，统一反斜杠与大小写。
+fn normalize_image_path(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    text.to_ascii_lowercase()
+}
+
+/// A15 的核心判定（纯函数，便于用假数据覆盖）。
+///
+/// 只有「镜像路径与本进程相同」且「创建时间早于本进程」的进程才算我们自己的旧实例：
+/// 同机第二个 PadLend 实例创建得更晚，正在启动的 sidecar 同理；镜像路径不同的进程
+/// 根本不是我们的引擎。身份信息缺失时调用方应当放弃清理。
+fn is_our_stale_process(candidate: &ProcessIdentity, ours: &ProcessIdentity) -> bool {
+    candidate.created < ours.created
+        && normalize_image_path(&candidate.image) == normalize_image_path(&ours.image)
 }
 
 /// 收掉上一个 sidecar 留下的遮罩窗口，返回其 PID（没有则 `None`）。
@@ -732,6 +812,21 @@ pub fn cleanup_orphan_mask_with(api: &dyn OrphanApi) -> Option<u32> {
     let hwnd = api.find_window(WINDOW_CLASS_NAME, WINDOW_TITLE)?;
     let pid = api.window_process_id(hwnd);
     if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    // A15：动手之前先确认这个窗口属于「我们自己的旧进程」。只凭类名 + 标题就
+    // TerminateProcess，会误杀同机的第二个 PadLend 实例或启动中的 sidecar。
+    // 身份读不到 / 归属不明时保守返回：不 hide、不 post_close、不 terminate，
+    // 光标解锁由调用方（engine 启动路径的 unclip_on_exit）兜底。
+    let (Some(candidate), Some(ours)) = (api.process_identity(pid), api.self_identity()) else {
+        eprintln!("[mask] 遮罩窗口 pid={pid} 的进程身份不可读，保守起见不清理");
+        return None;
+    };
+    if !is_our_stale_process(&candidate, &ours) {
+        eprintln!(
+            "[mask] 遮罩窗口 pid={pid} 不是本程序的旧进程（{}），跳过清理",
+            candidate.image.display()
+        );
         return None;
     }
     eprintln!("[mask] 发现孤儿遮罩窗口 hwnd={hwnd} pid={pid}，执行清理");
@@ -2575,6 +2670,10 @@ mod tests {
         posts: AtomicUsize,
         unclips: AtomicUsize,
         terminated: Mutex<Vec<u32>>,
+        /// 窗口所属进程的身份（`None` = 读不到）。
+        identity: Mutex<Option<ProcessIdentity>>,
+        /// 本进程的身份（`None` = 读不到）。
+        own_identity: Mutex<Option<ProcessIdentity>>,
     }
 
     impl FakeOrphanApi {
@@ -2584,6 +2683,14 @@ mod tests {
                 post_clears: AtomicBool::new(true),
                 hwnd: 123,
                 pid,
+                identity: Mutex::new(Some(ProcessIdentity {
+                    image: PathBuf::from("C:/Apps/PadLend/padlend-core.exe"),
+                    created: 1_000,
+                })),
+                own_identity: Mutex::new(Some(ProcessIdentity {
+                    image: PathBuf::from("C:/Apps/PadLend/padlend-core.exe"),
+                    created: 2_000,
+                })),
                 ..Default::default()
             }
         }
@@ -2616,6 +2723,14 @@ mod tests {
 
         fn unclip(&self) {
             self.unclips.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn process_identity(&self, _pid: u32) -> Option<ProcessIdentity> {
+            self.identity.lock().unwrap().clone()
+        }
+
+        fn self_identity(&self) -> Option<ProcessIdentity> {
+            self.own_identity.lock().unwrap().clone()
         }
 
         fn terminate_process(&self, pid: u32) -> bool {
@@ -2655,5 +2770,80 @@ mod tests {
         assert_eq!(cleanup_orphan_mask_with(&api), None);
         assert_eq!(api.hides.load(Ordering::SeqCst), 0);
         assert_eq!(api.unclips.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cleanup_orphan_mask_skips_newer_instance() {
+        // A15：同机第二个实例（比本进程晚启动）不是孤儿，碰它会把对方的光标保护拆掉。
+        let api = FakeOrphanApi::new(4242);
+        *api.identity.lock().unwrap() = Some(ProcessIdentity {
+            image: PathBuf::from("C:/Apps/PadLend/padlend-core.exe"),
+            created: 9_000,
+        });
+
+        assert_eq!(cleanup_orphan_mask_with(&api), None);
+        assert_eq!(api.hides.load(Ordering::SeqCst), 0);
+        assert_eq!(api.posts.load(Ordering::SeqCst), 0);
+        assert!(api.terminated.lock().unwrap().is_empty());
+        assert_eq!(api.unclips.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cleanup_orphan_mask_skips_foreign_image() {
+        let api = FakeOrphanApi::new(4242);
+        *api.identity.lock().unwrap() = Some(ProcessIdentity {
+            image: PathBuf::from("C:/Elsewhere/padlend-core.exe"),
+            created: 1_000,
+        });
+
+        assert_eq!(cleanup_orphan_mask_with(&api), None);
+        assert_eq!(api.hides.load(Ordering::SeqCst), 0);
+        assert!(api.terminated.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cleanup_orphan_mask_skips_unknown_identity() {
+        // 拿不到身份就不动手：宁可留下一张遮罩窗口（下一次启动还会再试），
+        // 也不能误杀正在启动的 sidecar。
+        let api = FakeOrphanApi::new(4242);
+        *api.identity.lock().unwrap() = None;
+
+        assert_eq!(cleanup_orphan_mask_with(&api), None);
+        assert_eq!(api.hides.load(Ordering::SeqCst), 0);
+        assert!(api.terminated.lock().unwrap().is_empty());
+
+        let api = FakeOrphanApi::new(4242);
+        *api.own_identity.lock().unwrap() = None;
+        assert_eq!(cleanup_orphan_mask_with(&api), None);
+        assert_eq!(api.hides.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn orphan_identity_normalizes_paths_and_requires_earlier_creation() {
+        let ours = ProcessIdentity {
+            image: PathBuf::from(r"C:\Program Files\PadLend\padlend-core.exe"),
+            created: 2_000,
+        };
+        let candidate = ProcessIdentity {
+            image: PathBuf::from(r"\\?\C:\Program Files\PADLEND\padlend-core.exe"),
+            created: 1_000,
+        };
+        assert!(
+            is_our_stale_process(&candidate, &ours),
+            "路径大小写 / 分隔符 / \\?\\ 前缀差异不算不同镜像"
+        );
+        let later = ProcessIdentity {
+            image: candidate.image.clone(),
+            created: 2_000,
+        };
+        assert!(
+            !is_our_stale_process(&later, &ours),
+            "创建时间不早于本进程的实例不能杀"
+        );
+        let foreign = ProcessIdentity {
+            image: PathBuf::from(r"C:\Other\padlend-core.exe"),
+            created: 1_000,
+        };
+        assert!(!is_our_stale_process(&foreign, &ours));
     }
 }

@@ -11,8 +11,8 @@
  * 「快捷键「…」无效」日志仍以引擎为准。
  */
 
-/** 修饰键的显示名（顺序即录制顺序）。 */
-export const MODIFIERS = ['Ctrl', 'Alt', 'Shift', 'Win'] as const;
+/** 修饰键的显示名（顺序即录制顺序）。仅本文件使用，不对外导出。 */
+const MODIFIERS = ['Ctrl', 'Alt', 'Shift', 'Win'] as const;
 
 /** 修饰键 code → 显示名（用于识别「连按两下同一个修饰键」）。 */
 export function modifierNameFromCode(code: string | undefined): string | null {

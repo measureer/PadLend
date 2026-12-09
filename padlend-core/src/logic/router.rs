@@ -45,7 +45,7 @@ use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::thread::{self, JoinHandle, ThreadId};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,16 @@ use crate::logic::geometry::{
 use crate::logic::metrics::{Metrics, NullProcessUsage, Snapshot};
 use crate::logic::state::{can_transition, State};
 use crate::tablet::keymap::{Keymap, VK_NAME_TO_CODE};
+
+// 三处"连续失败"阈值目前共用 constants::CONSECUTIVE_WRITE_FAILURES 的数值，
+// 但语义各自独立。constants.rs 不在本批次改动范围，故在这里具名区分，
+// 避免再把写失败 / 健康检查 / adb 复查混成一个概念（数值不变）。
+/// 写报文连续失败多少次判定链路已死。
+const WRITE_FAILURE_LIMIT: u32 = C::CONSECUTIVE_WRITE_FAILURES;
+/// 健康检查连续失败多少次判定设备掉线。
+const HEALTH_FAILURE_LIMIT: u32 = C::CONSECUTIVE_WRITE_FAILURES;
+/// adb 链路复查连续失败多少次判定 socket 已断。
+const ADB_LINK_FAILURE_LIMIT: u32 = C::CONSECUTIVE_WRITE_FAILURES;
 
 // ---------------------------------------------------------------------------
 // 错误码与异常（core/errors.py）
@@ -309,8 +319,8 @@ pub enum CursorQuery {
     Position(i32, i32),
     /// 有查询能力但本次读不到（保持上次位置，不累加相对位移）。
     Unavailable,
-    /// 桌面层没有绝对光标源（退回累加相对位移，仅测试替身会出现）。
-    #[allow(dead_code)] // 由 DesktopPort 实现方按需返回，模块内没有构造点。
+    /// 桌面层没有绝对光标源（退回累加 Raw Input 相对位移）。
+    /// `DesktopPort::cursor_pos` 的默认实现就返回它，不是死代码。
     Unsupported,
 }
 
@@ -358,6 +368,9 @@ pub trait SessionPort: Send + Sync + fmt::Debug {
     }
 
     /// 请求会话把 pointer_speed 归零；None = 不支持。
+    ///
+    /// 扩展面：生产 Router 当前不调用（2.0.4 起指针速度复查走会话后台缓存）；
+    /// 模拟会话与诊断/测试仍实现并调用它。
     fn ensure_pointer_speed(&self) -> Option<Result<(), RouterError>> {
         None
     }
@@ -447,6 +460,8 @@ pub trait SessionPort: Send + Sync + fmt::Debug {
     /// 连 dumpsys 都不跑；可入口 warp 要的是指针真值，而真值只要发过一条位移报文
     /// 就被作废（session.rs 的 note_pointer_moved）。两条判据不一致，入口就会退化
     /// 成 230 条归零扫屏。实现方必须在同一次 `dumpsys input` 里把两者都刷新掉。
+    /// 扩展面：生产 Router 当前不调用（入口改用 `fresh_facts`）；
+    /// 会话实现与测试保留，便于单独验证"facts 与真值一起刷新"的语义。
     fn fresh_entry_facts(&self, max_age_s: f64, timeout_s: f64) -> Option<DeviceFacts> {
         self.fresh_facts(max_age_s, timeout_s)
     }
@@ -459,6 +474,8 @@ pub trait SessionPort: Send + Sync + fmt::Debug {
     /// 的机会。与 `fresh_entry_facts` 一样是**有界阻塞**，只在这一下调用；
     /// 拿不到（没有 adb / 设备不提供真值通道 / 超时）就返回 None，Router 保持
     /// 原模型，行为不比修复前更差。默认只看缓存：测试替身没有 adb 通道。
+    /// 扩展面：生产 Router 当前不调用（出口门控读 `pointer_truth` 缓存）；
+    /// 会话实现与测试保留。
     fn fresh_exit_truth(&self, _timeout_s: f64) -> Option<(f64, f64)> {
         self.pointer_truth(C::POINTER_FACT_MAX_AGE_S)
     }
@@ -483,6 +500,7 @@ pub trait SessionPort: Send + Sync + fmt::Debug {
     /// hoveringPointers —— 入口只能靠 230 条归零扫屏（0.46s，指针先甩到
     /// 左上角再回来）。先发 1 个计数，紧接着的补查就能读到真值，入口从
     /// 真值直接 warp，不再扫屏。默认 false：测试替身没有"指针存在性"。
+    /// 扩展面：生产 Router 当前不调用；会话实现与测试保留。
     fn prime_pointer(&self) -> bool {
         false
     }
@@ -810,8 +828,6 @@ pub struct CursorEstimator {
     pub y: f64,
     /// 小数残差（防慢速拖动丢步）。
     residual: [f64; 2],
-    /// 最近一次实际发出的 HID 计数。
-    last_report: (i32, i32),
     /// 2.6.0：绝对位置是否来自真值（`sync_to` 设、`reset` 清）。
     ///
     /// 只有它为 true 时入口才能跳过"大计数顶边"直接 warp —— 否则模型坐标只是
@@ -834,7 +850,6 @@ impl CursorEstimator {
             x: 0.0,
             y: 0.0,
             residual: [0.0, 0.0],
-            last_report: (0, 0),
             synced: false,
         })
     }
@@ -857,11 +872,6 @@ impl CursorEstimator {
     /// 当前位置。
     pub fn position(&self) -> (f64, f64) {
         (self.x, self.y)
-    }
-
-    /// 最近一次发出的 HID 计数。
-    pub fn last_report(&self) -> (i32, i32) {
-        self.last_report
     }
 
     /// 替换比例（校准后运行期生效）。
@@ -940,7 +950,6 @@ impl CursorEstimator {
         self.x += f64::from(cx) * self.scale;
         self.y += f64::from(cy) * self.scale;
         self.clamp();
-        self.last_report = (cx, cy);
         (cx, cy)
     }
 
@@ -969,9 +978,6 @@ impl CursorEstimator {
             out.push((cx, cy));
         }
         self.clamp();
-        if let Some(last) = out.last().copied() {
-            self.last_report = last;
-        }
         out
     }
 
@@ -1020,9 +1026,6 @@ impl CursorEstimator {
         self.y = ty;
         self.residual = [0.0, 0.0];
         self.clamp();
-        if let Some(last) = out.last().copied() {
-            self.last_report = last;
-        }
         out
     }
 }
@@ -1268,12 +1271,8 @@ struct ExitGate {
     quiet_since: Option<f64>,
     /// 上次请求补查的时刻。
     last_request_at: f64,
-    /// 已经请求过几次补查。
-    requests: u8,
     /// 门控期间累计的用户位移（原始 PC 像素）。
     held: (i64, i64),
-    /// 累计位移发生时的按键位图（补发时用）。
-    held_buttons: i32,
 }
 
 /// 全部可变状态（对应 Python Router 的实例字段，除发送队列/线程/回调）。
@@ -1342,7 +1341,8 @@ struct Inner {
     /// 2.6.6：出口门控（模型到边后等真值再决定是否交还）。
     exit_gate: Option<ExitGate>,
     /// 2.6.6：本次连接是否成功读到过指针真值。第一次穿屏、还没采到样本时
-    /// 门控没有意义（等也等不到），直接走模型判定。
+    /// 门控没有意义（等也等不到），直接走模型判定。断开/换设备/新连接时清零
+    /// （P1：否则重连后的首次出口会空等满 0.45s）。
     truth_seen: bool,
     /// 2.6.0：入口 burst 的实测放大倍率（1.0 = 与模型一致）。
     ///
@@ -1516,26 +1516,13 @@ fn resolve_passthrough(config: &Config) -> HashSet<i32> {
     resolved
 }
 
-/// 名字 → VK；优先用 tablet::keymap::VK_NAME_TO_CODE，缺失时退回内置表。
+/// 名字 → VK：唯一来源是 [`VK_NAME_TO_CODE`]（含通用修饰名与左右修饰名）。
+///
+/// 这里曾另存一份 12 条的内置兜底表，与本表逐项重复；两份表一旦漂移，同一个
+/// passthrough_keys 会在 router（透传判定）与 keymap（按键转发）得到不同答案，
+/// 而「兜底」实际永远走不到 —— 那 12 个名字本来就在 VK_NAMES 里。
 fn lookup_vk_name(name: &str) -> Option<i32> {
-    if let Some(vk) = VK_NAME_TO_CODE.get(name).copied() {
-        return Some(vk);
-    }
-    Some(match name {
-        "VK_LWIN" => 0x5B,
-        "VK_RWIN" => 0x5C,
-        "VK_APPS" => 0x5D,
-        "VK_LCONTROL" => 0xA2,
-        "VK_RCONTROL" => 0xA3,
-        "VK_LSHIFT" => 0xA0,
-        "VK_RSHIFT" => 0xA1,
-        "VK_LMENU" => 0xA4,
-        "VK_RMENU" => 0xA5,
-        "VK_CONTROL" => 0x11,
-        "VK_SHIFT" => 0x10,
-        "VK_MENU" => 0x12,
-        _ => return None,
-    })
+    VK_NAME_TO_CODE.get(name).copied()
 }
 
 // ---------------------------------------------------------------------------
@@ -1613,6 +1600,32 @@ impl fmt::Debug for Router {
             .field("manual", &inner.manual)
             .field("connected", &inner.facts.is_some())
             .finish()
+    }
+}
+
+/// 连接进行中标志的 RAII 守卫（P0·A8）。
+///
+/// `connect_in_progress` 只由看护线程在发起连接前置位、由 `connect_once` 复位。
+/// 连接尝试会跑会话/ADB 调用，异常时 panic 会被 `guard_thread_step` 兜住，
+/// 但那样就绕过了所有正常返回路径上的复位 —— 标志永真之后 `connect_due`
+/// 永远为假，一次连接期 panic 就把路由器永久钉在 FAULT。用 Drop 兜底：无论
+/// 正常返回还是展开，离开 `connect_once` 时都复位。
+///
+/// Drop 里再取一次 Inner 锁是安全的：panic 一定发生在会话调用期间，此时
+/// `connect_once` 没有持 Inner 锁（锁序恒为 Inner → Queue）。
+struct ConnectInProgressGuard<'a> {
+    router: &'a Router,
+}
+
+impl<'a> ConnectInProgressGuard<'a> {
+    fn new(router: &'a Router) -> Self {
+        Self { router }
+    }
+}
+
+impl Drop for ConnectInProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.router.lock_inner().connect_in_progress = false;
     }
 }
 
@@ -2208,6 +2221,8 @@ impl Router {
             self.abort_capture(&mut inner, &mut events, "device.connect");
             inner.facts = None;
             inner.estimator = None;
+            // P1：换连接后旧真值不再代表本次会话。
+            inner.truth_seen = false;
         }
         self.dispatch(events);
         self.stop_session_for_device();
@@ -2240,6 +2255,8 @@ impl Router {
             self.abort_capture(&mut inner, &mut events, "device.disconnect");
             inner.facts = None;
             inner.estimator = None;
+            // P1：真值只对"本次连接"有意义，断开后下次连上要重新等一份。
+            inner.truth_seen = false;
         }
         self.dispatch(events);
         self.stop_session_for_device();
@@ -2272,6 +2289,8 @@ impl Router {
                 self.change_state(&mut inner, &mut events, State::Idle, "panic");
             }
             self.release_mask("panic");
+            // P0·A10：急停的最后一组全松必须排在所有旧报文之后。
+            self.clear_send_queue();
             self.send_keyboard_zero();
             self.send_mouse_release();
             self.reset_keymap(&mut inner);
@@ -2889,12 +2908,28 @@ impl Router {
 
     /// 角落优先边：摆位优先，其次配置（Python _corner_priority）。
     fn corner_priority(&self, inner: &Inner) -> Option<Edge> {
-        if let Some(placement) = inner.placement.as_ref() {
-            if let Some(edge) = placement.corner_priority {
-                return Some(edge);
-            }
+        self.corner_priority_from(inner.placement.as_ref(), true)
+    }
+
+    /// 角落优先边的唯一取值来源。
+    ///
+    /// `placed_falls_back_to_config` 决定"有摆位但没写偏好"时是否退回配置边：
+    /// - 角落裁决退回配置边（Python _corner_priority，界面设置照常生效）；
+    /// - 重锚定保留 `None`，不把配置边写进新摆位；否则拓扑变化一次，界面上
+    ///   原本"无偏好"的 corner_priority 会突然变成具体边。
+    fn corner_priority_from(
+        &self,
+        placement: Option<&Placement>,
+        placed_falls_back_to_config: bool,
+    ) -> Option<Edge> {
+        match placement {
+            Some(placement) => match placement.corner_priority {
+                Some(edge) => Some(edge),
+                None if placed_falls_back_to_config => self.config_edge_opt(),
+                None => None,
+            },
+            None => self.config_edge_opt(),
         }
-        self.config_edge_opt()
     }
 
     /// 配置里的吸附边（解析失败返回 None）。
@@ -3122,6 +3157,8 @@ impl Router {
         }
         inner.arm_accum = 0.0;
         inner.overflow = 0.0;
+        // P0·A10：故障后不再补发任何排队报文（全松之后出现旧按键 = 平板粘键）。
+        self.clear_send_queue();
         self.release_mask("fault");
         if was_captured {
             self.send_keyboard_zero();
@@ -3148,6 +3185,8 @@ impl Router {
                 self.change_state(inner, events, State::Idle, reason);
             }
         }
+        // P0·A10：中止（stop/急停/切设备）同样作废队列，全松之后再无旧报文。
+        self.clear_send_queue();
         self.release_mask(reason);
         self.send_keyboard_zero();
         self.send_mouse_release();
@@ -3778,6 +3817,10 @@ impl Router {
         if inner.state != State::Captured {
             return;
         }
+        // P0·A10：交还（含门控出口、手动、故障/看护路径的最外层调用）先把队列
+        // 里还没发出去的报文全部作废，再发全松。否则全松之后 drain 还会把旧
+        // 报文排出去，平板粘住按键或出现迟到点击。
+        self.clear_send_queue();
         inner.exit_gate = None;
         // 交还即结束指针校准的计数窗口（结果保留，前端读得到）。
         inner.calib_active = false;
@@ -3902,7 +3945,6 @@ impl Router {
         if let Some(gate) = inner.exit_gate.as_mut() {
             gate.held.0 = gate.held.0.saturating_add(i64::from(ev.dx));
             gate.held.1 = gate.held.1.saturating_add(i64::from(ev.dy));
-            gate.held_buttons = inner.buttons;
         }
         if wheel != 0 {
             // 滚轮不推进指针、也不作废真值样本，照常转发。
@@ -3914,9 +3956,14 @@ impl Router {
 
     /// 2.6.6：把门控期间攒下的位移补发出去（按 HID 上限拆包，经同一估计器记账）。
     ///
-    /// 门控期间模型没动，这里仍要从**当前**模型位置出发把位移补走，否则用户手
-    /// 已经移动了、模型还停在原处，下一次判定会整段偏掉。总位移不丢，只是分成
-    /// 多条 ≤ HID_CLAMP 的报文发出。
+    /// 只在**继续接管**的出口调用：门控被按键取消、或真值确认仍在屏内（模型跑快）。
+    /// 这两种情况状态还是 CAPTURED，报文会被下一帧 drain 正常发出，模型也跟着走；
+    /// 否则用户手已经移动了、模型还停在原处，下一次判定会整段偏掉。
+    ///
+    /// P0·A11：两个交还出口（真值确认贴边、门控超时）都**不补发** —— begin_return
+    /// 立刻切 RETURNING，drain 只发接管期的报文，此刻补发到不了平板，却会把
+    /// 没送到的位移记进模型（门控"总位移不丢"的旧注释是假的）。交还后这段位移
+    /// 也没有意义：用户已经离开平板。
     fn replay_gate_movement(&self, inner: &mut Inner, held: (i64, i64), buttons: i32) {
         if held.0 == 0 && held.1 == 0 {
             return;
@@ -3974,9 +4021,7 @@ impl Router {
             deadline: now + C::EXIT_GATE_TIMEOUT_S,
             quiet_since: None,
             last_request_at: now - C::EXIT_GATE_RETRY_S,
-            requests: 0,
             held: (0, 0),
-            held_buttons: 0,
         });
         inner.overflow = 0.0;
         rdebug!("cap.exit gate start");
@@ -4087,16 +4132,17 @@ impl Router {
                     gate.held.0,
                     gate.held.1
                 );
-                let held = gate.held;
-                self.replay_gate_movement(&mut inner, held, 0);
+                // P0·A11：超时按模型交还，攒下的位移不补发（与真值确认贴边
+                // 分支一致）—— 交还后 drain 只发接管期报文，这里入队只会被作废。
                 self.begin_return(&mut inner, &mut events, "exit", true, None);
                 drop(inner);
                 self.dispatch(events);
                 return;
             }
-            if now - gate.last_request_at >= C::EXIT_GATE_RETRY_S && gate.requests < 8 {
+            // P1：0.45s 的窗口按 0.08s 重试只有约 6 次，旧的 `requests < 8`
+            // 上限永远达不到；deadline 已是唯一上界，这里只保留节流。
+            if now - gate.last_request_at >= C::EXIT_GATE_RETRY_S {
                 gate.last_request_at = now;
-                gate.requests += 1;
                 inner.exit_gate = Some(gate);
                 drop(inner);
                 let _ = self.session.request_pointer_refresh();
@@ -4107,6 +4153,22 @@ impl Router {
     }
 
     // -- 发送队列 ----------------------------------------------------------
+
+    /// 作废队列里所有待发报文（P0·A10：交还/故障/中止路径）。
+    ///
+    /// 与入队共用同一把 Queue 锁，所以要么某条报文已经入队（随后被清掉），
+    /// 要么它排在清空之后 —— 不会出现"清空之后又冒出一条旧报文"。
+    /// 必须在 send_keyboard_zero / send_mouse_release 之前调用：这两条全松报文
+    /// 绕过队列直写，队列里剩下的按下/移动报文一旦被 drain 排出，平板就会在
+    /// 「全松」之后收到旧输入（粘键、迟到点击）。
+    fn clear_send_queue(&self) {
+        let mut queue = self.lock_queue();
+        if !queue.is_empty() {
+            let dropped = queue.len();
+            queue.clear();
+            rdebug!("send.queue_clear dropped={dropped}");
+        }
+    }
 
     /// 入队一条普通鼠标报告（对应 Python _queue_mouse_locked）。
     ///
@@ -4206,7 +4268,10 @@ impl Router {
                 }
                 continue;
             }
-            if (message.dx != 0 || message.dy != 0) && !captured {
+            // P0·A10：非接管期一律不发。原来只丢「有位移」的报文，按键报文
+            // （dx=dy=0）能穿过去 —— 交还后队列里的按下报告会在全松之后落到
+            // 平板，用户松开鼠标了平板上还按着。
+            if !captured {
                 continue;
             }
             out.push(message);
@@ -4314,6 +4379,51 @@ impl Router {
         out
     }
 
+    /// 入口/出口学 warp 比例共用的守卫 + EMA 平滑（P2#11）。
+    ///
+    /// `delta` 是本段 warp 的实际沿边位移（用户自己的移动已按模型记账减掉），
+    /// `counts` 是 warp 播报的沿边计数，`user` 是用户贡献的计数，`at` 是真值
+    /// 沿边坐标，`limit` 是该轴屏幕长度。返回 `(观测比例, 平滑后比例, serial)`
+    /// 表示已写进 `inner.warp_ratio`；落盘由调用方负责（入口在锁外落盘）。
+    /// `tag` 只用于区分日志（入口 ""，出口 " exit"）。
+    fn warp_ratio_sample(
+        inner: &mut Inner,
+        delta: f64,
+        counts: i64,
+        user: i64,
+        at: f64,
+        limit: f64,
+        tag: &str,
+    ) -> Option<(f64, f64, String)> {
+        if counts.abs() < 20 || delta.abs() < 120.0 {
+            return None;
+        }
+        if user.abs() * 5 > counts.abs() {
+            rdebug!("cap.warp_ratio{tag} skip user_counts={user} burst={counts}");
+            return None;
+        }
+        // 撞边：真实位移被截断，学出来会偏小。
+        if limit > 0.0 && (at <= 1.0 || at >= limit - 2.0) {
+            return None;
+        }
+        let ratio = delta / counts as f64;
+        if !ratio.is_finite() || !(0.5..=12.0).contains(&ratio) {
+            return None;
+        }
+        let smoothed = match inner.warp_ratio {
+            Some(previous) => previous * 0.5 + ratio * 0.5,
+            None => ratio,
+        };
+        let smoothed = smoothed.clamp(0.5, 12.0);
+        inner.warp_ratio = Some(smoothed);
+        let serial = inner
+            .facts
+            .as_ref()
+            .map(|facts| facts.serial.clone())
+            .unwrap_or_default();
+        Some((ratio, smoothed, serial))
+    }
+
     /// 2.6.2：从入口 warp 的实际位移反解真实 px/计数（下一次 warp 直接用）。
     ///
     /// 只在同时满足以下条件时学，避免把噪声当成比例：
@@ -4361,33 +4471,13 @@ impl Router {
             truth.0,
             truth.1
         );
-        if counts.abs() < 20 || delta.abs() < 120.0 {
-            return;
-        }
-        if user.abs() * 5 > counts.abs() {
-            rdebug!("cap.warp_ratio skip user_counts={user} burst={counts}");
-            return;
-        }
-        if limit > 0.0 && (at <= 1.0 || at >= limit - 2.0) {
-            return;
-        }
-        let ratio = delta / counts as f64;
-        if !ratio.is_finite() || !(0.5..=12.0).contains(&ratio) {
-            return;
-        }
-        let mut inner = self.lock_inner();
-        let smoothed = match inner.warp_ratio {
-            Some(previous) => previous * 0.5 + ratio * 0.5,
-            None => ratio,
+        let learned = {
+            let mut inner = self.lock_inner();
+            Self::warp_ratio_sample(&mut inner, delta, counts, user, at, limit, "")
         };
-        let smoothed = smoothed.clamp(0.5, 12.0);
-        inner.warp_ratio = Some(smoothed);
-        let serial = inner
-            .facts
-            .as_ref()
-            .map(|facts| facts.serial.clone())
-            .unwrap_or_default();
-        drop(inner);
+        let Some((ratio, smoothed, serial)) = learned else {
+            return;
+        };
         // 2.6.3：学到的比例落盘，下次启动的第一次入口不用再猜。
         self.session.save_warp_ratio(&serial, smoothed);
         rdebug!(
@@ -4443,32 +4533,11 @@ impl Router {
             truth.0,
             truth.1
         );
-        if counts.abs() < 20 || total.abs() < 120.0 {
+        let Some((ratio, smoothed, serial)) =
+            Self::warp_ratio_sample(inner, total, counts, user, at, limit, " exit")
+        else {
             return;
-        }
-        if user.abs() * 5 > counts.abs() {
-            rdebug!("cap.warp_ratio exit skip user_counts={user} burst={counts}");
-            return;
-        }
-        // 撞边：真实位移被截断，学出来会偏小。
-        if limit > 0.0 && (at <= 1.0 || at >= limit - 2.0) {
-            return;
-        }
-        let ratio = total / counts as f64;
-        if !ratio.is_finite() || !(0.5..=12.0).contains(&ratio) {
-            return;
-        }
-        let smoothed = match inner.warp_ratio {
-            Some(previous) => previous * 0.5 + ratio * 0.5,
-            None => ratio,
         };
-        let smoothed = smoothed.clamp(0.5, 12.0);
-        inner.warp_ratio = Some(smoothed);
-        let serial = inner
-            .facts
-            .as_ref()
-            .map(|facts| facts.serial.clone())
-            .unwrap_or_default();
         // 2.6.3：落盘，下次启动的第一次入口直接用。
         self.session.save_warp_ratio(&serial, smoothed);
         rdebug!(
@@ -4759,7 +4828,8 @@ impl Router {
         // 2.6.0：空闲期先把真值搬进估计器（入口 warp 的起点靠它）。
         self.sync_pointer_truth();
         let messages = self.drain();
-        if !messages.is_empty() {
+        // P1：只有 rdebug 真开着才为日志多遍历三趟（正常路径零额外开销）。
+        if !messages.is_empty() && router_debug_enabled() {
             let bursts = messages.iter().filter(|message| message.burst).count();
             let dx: i32 = messages.iter().map(|message| message.dx).sum();
             let dy: i32 = messages.iter().map(|message| message.dy).sum();
@@ -4872,7 +4942,7 @@ impl Router {
             }
             inner.write_failures += 1;
             failures = inner.write_failures;
-            if failures < C::CONSECUTIVE_WRITE_FAILURES {
+            if failures < WRITE_FAILURE_LIMIT {
                 rdebug!("sender.write_failed failures={failures} err={err}");
                 return;
             }
@@ -4977,7 +5047,11 @@ impl Router {
     }
 
     /// 执行一次（可能阻塞的）连接/重连（对应 Python _connect_once）。
+    ///
+    /// P0·A8：复位 `connect_in_progress` 不能只写在正常返回路径上 —— 连接期
+    /// panic 会被 `guard_thread_step` 吞掉，标志必须由 RAII 守卫兜底复位。
     fn connect_once(&self) {
+        let _in_progress = ConnectInProgressGuard::new(self);
         let mut facts: Option<DeviceFacts> = None;
         let mut error: Option<RouterError> = None;
         let mut healthy = false;
@@ -5008,6 +5082,9 @@ impl Router {
                 }
                 self.emit_metrics(&mut events);
             } else if healthy && facts.is_some() {
+                // P1：新连接（含自动重连）之前采到的真值不属于本次会话，
+                // 不清零会让首次出口门控空等满 0.45s。
+                inner.truth_seen = false;
                 inner.facts = facts;
                 self.recover(&mut inner, &mut events);
                 self.emit_metrics(&mut events);
@@ -5091,7 +5168,7 @@ impl Router {
             return;
         }
         inner.health_failures += 1;
-        if inner.health_failures >= C::CONSECUTIVE_WRITE_FAILURES {
+        if inner.health_failures >= HEALTH_FAILURE_LIMIT {
             let failures = inner.health_failures;
             self.fault(
                 inner,
@@ -5152,6 +5229,8 @@ impl Router {
                 inner.entry_user_model = (0.0, 0.0);
                 inner.entry_fix_synced = false;
                 inner.entry_fix_trusted = false;
+                // P1：facts 被清空 = 新一次连接，指针真值也要重新采。
+                inner.truth_seen = false;
                 inner.facts = Some(facts);
                 return false;
             }
@@ -5170,6 +5249,8 @@ impl Router {
             inner.entry_user_model = (0.0, 0.0);
             inner.entry_fix_synced = false;
             inner.entry_fix_trusted = false;
+            // P1：换设备后上一台的真值不能算进本次连接。
+            inner.truth_seen = false;
         }
         let changed = facts.width != old.width
             || facts.height != old.height
@@ -5309,10 +5390,7 @@ impl Router {
                 best = *candidate;
             }
         }
-        let corner_priority = match &old {
-            Some(placement) => placement.corner_priority,
-            None => self.config_edge_opt(),
-        };
+        let corner_priority = self.corner_priority_from(old.as_ref(), false);
         // 2.5.0：重锚定只换边段，保留用户调过的显示缩放；
         // 新摆位默认 1.0（真实像素）。
         let scale = match &old {
@@ -5366,7 +5444,7 @@ impl Router {
             return;
         }
         inner.adb_link_failures += 1;
-        if inner.adb_link_failures >= C::CONSECUTIVE_WRITE_FAILURES {
+        if inner.adb_link_failures >= ADB_LINK_FAILURE_LIMIT {
             let failures = inner.adb_link_failures;
             inner.adb_link_failures = 0;
             self.fault(
@@ -5517,6 +5595,10 @@ impl Router {
     ///
     /// 键盘钩子必须用这个版本，否则用户在接管状态下按 Ctrl+Alt+S 交还、Ctrl+Alt+Q 急停
     /// 都没有反应（PITFALLS 22）。
+    ///
+    /// 关键不变量：**同一个按键的抬起必须跟它的按下用同一个决定**（PITFALLS 20）。
+    /// 返回 true 表示钩子吞掉该键、PC 收不到；因此只有报文真的转发成功（或本来就
+    /// 不转发）时才允许返回 true —— 发送失败一律放行，并且把 suppress 记账回滚。
     pub fn on_key_action(&self, event: &KeyEvent) -> (bool, Option<HotkeyAction>) {
         if event.down {
             // 键盘操作可能伴随窗口切换；趁 IDLE/RETURNING 时刷新一次绝对光标。
@@ -5539,6 +5621,13 @@ impl Router {
         };
         // 发送在 Router 锁外：socket 写阻塞绝不能拖住鼠标 Raw Input（PITFALLS 2.5）。
         if let Err(err) = self.session.send_key(modifier, &usages) {
+            // P0·A9：报文没发出去，这次按下实际是放行给 PC 的，记账必须跟着回滚。
+            // 否则抬起时 `passed_keys` 里已经没有这个键（prepare_key 按"接管中"记账时
+            // 会 remove），于是「按下放行、抬起被吞」，Windows 认为该键一直按着
+            // （PITFALLS 20：左 Alt 卡住、字母全变菜单快捷键）。
+            if event.down {
+                self.lock_inner().passed_keys.insert(event.vk);
+            }
             self.note_write_failure(&err);
             return (false, hotkey);
         }
@@ -5857,12 +5946,30 @@ fn timer_period_begin(_period_ms: u32) -> bool {
 #[cfg(not(windows))]
 fn timer_period_end(_period_ms: u32) {}
 
+/// winmm 计时函数签名。
+#[cfg(windows)]
+type WinmmTimerFn = unsafe extern "system" fn(u32) -> u32;
+
 /// 从 winmm.dll 动态解析 timeBeginPeriod / timeEndPeriod。
 ///
-/// crate 没有启用 Win32_Media feature（不允许改 Cargo.toml），因此用 LibraryLoader 动态取地址；
-/// winmm 常驻不卸载（进程级计时精度，句柄泄漏一次可忽略）。
+/// crate 没有启用 Win32_Media feature（不允许改 Cargo.toml），因此用 LibraryLoader
+/// 动态取地址；winmm 是系统常驻模块，LoadLibraryW 的引用计数不递减也没关系，
+/// 但解析只做一次（P1：以前 begin/end 每次进出都 LoadLibraryW+GetProcAddress）。
 #[cfg(windows)]
-fn load_winmm_timer(name: &str) -> Option<unsafe extern "system" fn(u32) -> u32> {
+fn load_winmm_timer(name: &str) -> Option<WinmmTimerFn> {
+    static BEGIN: OnceLock<Option<WinmmTimerFn>> = OnceLock::new();
+    static END: OnceLock<Option<WinmmTimerFn>> = OnceLock::new();
+    let slot = match name {
+        "timeBeginPeriod" => &BEGIN,
+        "timeEndPeriod" => &END,
+        _ => return None,
+    };
+    *slot.get_or_init(|| resolve_winmm_timer(name))
+}
+
+/// 真正做一次 LoadLibraryW + GetProcAddress（只由 `load_winmm_timer` 调一次）。
+#[cfg(windows)]
+fn resolve_winmm_timer(name: &str) -> Option<WinmmTimerFn> {
     use windows::core::{PCSTR, PCWSTR};
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -5871,10 +5978,10 @@ fn load_winmm_timer(name: &str) -> Option<unsafe extern "system" fn(u32) -> u32>
     let symbol: Vec<u8> = name.bytes().chain(std::iter::once(0u8)).collect();
     let address = unsafe { GetProcAddress(module, PCSTR(symbol.as_ptr())) }?;
     let raw: unsafe extern "system" fn() -> isize = address;
-    Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(u32) -> u32>(raw) })
+    Some(unsafe {
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, WinmmTimerFn>(raw)
+    })
 }
-
-
 
 /// 测试专用：探测 Router 状态锁是否空闲（用于验证键盘发送在锁外，PITFALLS 2.5）。
 #[cfg(test)]
@@ -5901,6 +6008,7 @@ mod tests {
     use std::sync::Weak;
 
     use crate::logic::geometry::{Edge, EdgeSegment, MonitorInfo, Placement, Rect};
+    use crate::win::desktop::resolve_corner_segments;
 
     /// GetCursorPos 必须在 Inner 锁外调用（2.2.0 热路径）。
     /// 每个 Raw Input 事件不得再向桌面端口克隆整套显示器列表。
@@ -6065,6 +6173,10 @@ mod tests {
         link_ok: Mutex<bool>,
         /// 接下来多少次 send_mouse 直接 panic（P0-4 线程护栅注入用）。
         panic_sends: AtomicI32,
+        /// 接下来多少次 start 直接 panic（P0·A8 连接期 panic 注入用）。
+        start_panics: AtomicI32,
+        /// 接下来多少次 send_key 直接失败（P0·A9 键盘下发失败注入用）。
+        fail_key_sends: AtomicI32,
         /// 接下来多少次 health 直接 panic（P0-4 线程护栅注入用）。
         health_panics: AtomicI32,
         /// refresh_orientation 被调用次数（2.5.x 贴边预热）。
@@ -6193,6 +6305,16 @@ mod tests {
             self.health_panics.store(count, Ordering::SeqCst);
         }
 
+        /// 注入 count 次 start panic（验证连接期 panic 之后标志能复位）。
+        fn set_start_panics(&self, count: i32) {
+            self.start_panics.store(count, Ordering::SeqCst);
+        }
+
+        /// 注入 count 次键盘写失败（验证返回值与 suppress 记账一致）。
+        fn set_fail_key_sends(&self, count: i32) {
+            self.fail_key_sends.store(count, Ordering::SeqCst);
+        }
+
         /// 计数器快照。
         fn count(&self, counter: &AtomicI32) -> i32 {
             counter.load(Ordering::SeqCst)
@@ -6247,6 +6369,11 @@ mod tests {
                         );
                     }
                 }
+            }
+            let remaining = self.fail_key_sends.load(Ordering::SeqCst);
+            if remaining > 0 {
+                self.fail_key_sends.store(remaining - 1, Ordering::SeqCst);
+                return Err(RouterError::new(ErrorCode::SocketBroken, "模拟键盘写失败"));
             }
             lock_mutex(&self.key_reports).push((modifier, usages.to_vec()));
             Ok(())
@@ -6337,6 +6464,11 @@ mod tests {
 
         fn start(&self) -> Result<DeviceFacts, RouterError> {
             self.start_calls.fetch_add(1, Ordering::SeqCst);
+            let panics = self.start_panics.load(Ordering::SeqCst);
+            if panics > 0 {
+                self.start_panics.store(panics - 1, Ordering::SeqCst);
+                panic!("模拟连接期 panic");
+            }
             if let Some(code) = *lock_mutex(&self.start_error) {
                 return Err(RouterError::new(code, "模拟 start 失败"));
             }
@@ -6561,33 +6693,8 @@ mod tests {
             priority: Option<Edge>,
         ) -> Option<EdgeSegment> {
             lock_mutex(&self.corner_calls).push((delta, priority));
-            if segments.is_empty() {
-                return None;
-            }
-            if segments.len() == 1 {
-                return Some(segments[0]);
-            }
-            let mut scored: Vec<(i32, EdgeSegment)> = segments
-                .iter()
-                .map(|segment| {
-                    let (nx, ny) = segment.edge.outward_normal();
-                    (delta.0 * nx + delta.1 * ny, *segment)
-                })
-                .collect();
-            scored.sort_by(|left, right| right.0.cmp(&left.0));
-            let top = scored[0];
-            let second = scored.get(1).map(|item| item.0).unwrap_or(0);
-            let top_score = top.0;
-            let ratio = f64::from(top_score - second) / f64::from(top_score.max(1));
-            if top_score > 0 && ratio > C::CORNER_DIRECTION_RATIO {
-                return Some(top.1);
-            }
-            if let Some(edge) = priority {
-                if let Some(found) = segments.iter().find(|segment| segment.edge == edge) {
-                    return Some(*found);
-                }
-            }
-            Some(top.1)
+            // P2#8：测试替身不再自己实现一份打分，直接复用生产裁决。
+            resolve_corner_segments(segments, delta, priority)
         }
 
         fn exterior_segments(&self) -> Vec<EdgeSegment> {
@@ -6764,6 +6871,33 @@ mod tests {
         cfg.placement.corner_priority = "right".to_string();
         cfg.device.auto_connect = true;
         cfg
+    }
+
+    #[test]
+    fn passthrough_names_resolve_through_the_single_keymap_table() {
+        // 这 12 个名字曾由 router 的私有兜底表提供（与 tablet::keymap 各存一份）。
+        // 兜底已删，全部改走 VK_NAME_TO_CODE，这里钉住它们仍可解析、且没有第二份表。
+        let names = [
+            ("VK_LWIN", 0x5B),
+            ("VK_RWIN", 0x5C),
+            ("VK_APPS", 0x5D),
+            ("VK_LCONTROL", 0xA2),
+            ("VK_RCONTROL", 0xA3),
+            ("VK_LSHIFT", 0xA0),
+            ("VK_RSHIFT", 0xA1),
+            ("VK_LMENU", 0xA4),
+            ("VK_RMENU", 0xA5),
+            ("VK_CONTROL", 0x11),
+            ("VK_SHIFT", 0x10),
+            ("VK_MENU", 0x12),
+        ];
+        let mut cfg = Config::default();
+        cfg.keyboard.passthrough_keys = names.iter().map(|(name, _)| name.to_string()).collect();
+        let resolved = resolve_passthrough(&cfg);
+        for (name, vk) in names {
+            assert!(resolved.contains(&vk), "{name} 应解析成 {vk:#04X}");
+        }
+        assert_eq!(resolved.len(), names.len());
     }
 
     /// 默认摆位：显示器 1 的右边缘（等价 make_placement）。
@@ -8376,9 +8510,13 @@ mod tests {
     }
 
     /// P0-4：sender 线程被注入 panic 后仍继续出帧（不会永久静默停摆）。
+    ///
+    /// P0·A10 起非接管期不再转发任何队列报文（交还后旧报文一律作废），所以存活
+    /// 探针必须先接管，再靠真实报文判断 sender 还在出帧。
     #[test]
     fn sender_loop_survives_injected_panics() {
         let rig = make_rig(test_config());
+        rig.capture_manually();
         rig.session.set_panic_sends(3);
         let worker = Arc::clone(&rig.router);
         let handle = std::thread::spawn(move || worker.sender_loop());
@@ -8458,6 +8596,54 @@ mod tests {
             Some(Edge::Right),
             "角落裁决不得改写已保存的摆位"
         );
+    }
+
+    /// P2#8：测试替身与生产 `DesktopMap` 共用同一份角落打分/裁决。
+    /// 同一组输入（段集合 × 位移 × 优先边）必须逐位同输出，防止两处再次漂移。
+    #[test]
+    fn fake_desktop_corner_rules_match_production() {
+        let map = crate::win::desktop::DesktopMap::from_monitors(vec![monitor_one()]);
+        let rig = make_rig(test_config());
+        let right = right_segment();
+        let top = EdgeSegment::new(1, Edge::Top, 0, 1921).expect("顶边段合法");
+        let left = EdgeSegment::new(1, Edge::Left, 0, 1080).expect("左边段合法");
+        let bottom = EdgeSegment::new(1, Edge::Bottom, 0, 1921).expect("底边段合法");
+        let segment_sets = [
+            Vec::new(),
+            vec![right],
+            vec![right, top],
+            vec![right, top, left, bottom],
+        ];
+        let deltas = [
+            (0, 0),
+            (1, 1),
+            (-1, 0),
+            (0, -1),
+            (-1, -1),
+            (-10, -9),
+            (-100, -1),
+            (10, 9),
+            (5, -5),
+            (100, 1),
+        ];
+        let priorities = [
+            None,
+            Some(Edge::Left),
+            Some(Edge::Top),
+            Some(Edge::Right),
+            Some(Edge::Bottom),
+        ];
+        for segments in &segment_sets {
+            for delta in deltas {
+                for priority in priorities {
+                    assert_eq!(
+                        rig.desktop.resolve_corner(segments, delta, priority),
+                        map.resolve_corner(segments, delta, priority),
+                        "segments={segments:?} delta={delta:?} priority={priority:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// 溢出出口：只有贴入口边向外推才累计，达到阈值后交还并去抖。
@@ -8941,6 +9127,12 @@ mod tests {
         assert!((placement.offset - 0.5).abs() < 1e-9);
         // 已有摆位保留了用户调过的缩放，不被重锚定重置。
         assert_eq!(placement.scale, 0.75);
+        // P2#8：重锚定沿用旧摆位自己的角落偏好；旧摆位没写偏好时保持 None，
+        // 不得退回配置边（否则界面上的 corner_priority 会从空变成 right）。
+        assert_eq!(
+            placement.corner_priority, None,
+            "重锚定不得凭空写入配置的角落优先边"
+        );
     }
 
     /// CAPTURED 期间拓扑变化 → 先交还再校验摆位。
@@ -8999,6 +9191,35 @@ mod tests {
             0,
             "用户断开后不得自动重连"
         );
+    }
+
+    /// P1：truth_seen 只对"本次连接"有效 —— 新连接、断开、换设备都要清零，
+    /// 否则重连后的首次出口门控会空等满 0.45s。
+    #[test]
+    fn truth_seen_resets_on_disconnect_and_new_connection() {
+        let rig = make_rig(test_config());
+        rig.router.connect_device(Some("serial-2"));
+        rig.inner(|inner| inner.truth_seen = true);
+
+        // 新连接（connect_once 成功分支）：不得沿用发起连接前的标记。
+        rig.tick();
+        assert!(rig.router.facts().is_some(), "应已连上");
+        assert!(!rig.inner(|inner| inner.truth_seen), "新连接后必须清零");
+
+        // 断开：下次连上之前不可能再有真值。
+        rig.inner(|inner| inner.truth_seen = true);
+        rig.router.disconnect_device();
+        assert!(!rig.inner(|inner| inner.truth_seen), "断开后必须清零");
+
+        // 换设备（serial 变化）：apply_facts 也要清零。
+        rig.inner(|inner| {
+            inner.facts = Some(default_facts());
+            inner.truth_seen = true;
+        });
+        let mut other = default_facts();
+        other.serial = "serial-3".to_string();
+        rig.router.on_session_facts(other);
+        assert!(!rig.inner(|inner| inner.truth_seen), "换设备后必须清零");
     }
 
     /// 切换设备：先 FAULT，supervisor 再连上新设备。
@@ -9247,5 +9468,177 @@ mod tests {
         assert_eq!(rig.router.placement().map(|item| item.segment.span_start), Some(100));
         assert_eq!(rig.router.state(), State::Idle);
         assert!(!rig.router.manual());
+    }
+
+    // -- P0 修复回归（A8 / A9 / A10 / A11） --------------------------------
+
+    /// P0·A8：连接期 panic 也必须复位 connect_in_progress。
+    ///
+    /// connect_once 原来只在正常返回路径上清零标志；panic 被 guard_thread_step
+    /// 吞掉之后标志永真，connect_due 永远是假 —— 一次连接期崩溃就把路由器永久
+    /// 钉在 FAULT，自动重连彻底失效。
+    #[test]
+    fn connect_panic_resets_in_progress_and_reconnects() {
+        let rig = make_rig(test_config());
+        rig.session.set_facts(None);
+        rig.router.connect_device(Some("FAKE0001"));
+        assert_eq!(rig.router.state(), State::Fault);
+        rig.session.set_start_panics(1);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rig.router.tick_supervisor()
+        }));
+        assert!(outcome.is_err(), "连接期 panic 应从 tick_supervisor 冒泡");
+        assert!(
+            !rig.inner(|inner| inner.connect_in_progress),
+            "panic 之后连接标志必须复位"
+        );
+        // 会话恢复：下一次看护周期必须还能再发起连接，而不是被标志卡住。
+        rig.session.set_facts(Some(default_facts()));
+        rig.tick();
+        assert_eq!(rig.router.state(), State::Idle, "panic 之后必须能重新连上");
+    }
+
+    /// P0·A9：键盘下发失败时返回值必须与 suppress 记账一致。
+    ///
+    /// 按下按 suppress=true 记账（放行会 remove 该键），发送却失败并返回 false
+    /// （放行给 PC）：若不同步回滚记账，抬起时 passed_keys 里没有这个键，会被
+    /// 当成"接管中"吞掉 —— 「按下放行、抬起被吞」，Windows 认为键一直按着
+    /// （PITFALLS 20）。
+    #[test]
+    fn send_key_failure_leaves_no_stuck_key() {
+        let rig = make_rig(test_config());
+        rig.capture_manually();
+        rig.session.clear_keys();
+        rig.session.set_fail_key_sends(1);
+        assert!(
+            !rig.router.on_key(&KeyEvent::new(0x41, 0, false, true)),
+            "下发失败的按下必须放行"
+        );
+        assert!(rig.session.keys().is_empty(), "失败的报文不得记成已发送");
+        assert!(
+            !rig.router.on_key(&KeyEvent::new(0x41, 0, false, false)),
+            "按下被放行的键，抬起也必须放行（否则 PC 侧卡键）"
+        );
+        assert!(rig.session.keys().is_empty(), "配对的抬起不得转发给平板");
+
+        // 成功路径保持原语义：按下被吞、抬起也吞。
+        rig.session.clear_keys();
+        assert!(rig.router.on_key(&KeyEvent::new(0x42, 0, false, true)));
+        assert_eq!(rig.session.keys().len(), 1, "成功的按下要转发给平板");
+        assert!(rig.router.on_key(&KeyEvent::new(0x42, 0, false, false)));
+    }
+
+    /// P0·A10：交还时队列必须清空，全松之后不得再冒出旧报文。
+    #[test]
+    fn return_clears_pending_send_queue() {
+        let rig = make_rig(test_config());
+        rig.capture_manually();
+        rig.flush();
+        // 排一条"按下"报文（dx=dy=0，原来 drain 不会丢它）。
+        rig.raw_buttons(0, 0, 1);
+        assert!(!rig.router.lock_queue().is_empty(), "应已排队一条按下报文");
+        rig.clear_reports();
+        rig.router.toggle_manual();
+        assert_eq!(rig.router.state(), State::Returning);
+        assert!(rig.router.lock_queue().is_empty(), "交还后发送队列必须清空");
+        rig.frame();
+        assert_eq!(
+            rig.reports(),
+            vec![(0, 0, 0, 0)],
+            "交还后只能出现全松报文，排队旧报文不得补发"
+        );
+    }
+
+    /// P0·A10：非接管期 drain 一条报文都不发（原来只丢"有位移"的）。
+    #[test]
+    fn drain_drops_all_messages_outside_capture() {
+        let rig = make_rig(test_config());
+        assert_eq!(rig.router.state(), State::Idle);
+        rig.router.queue_mouse(1, 0, 0, 0);
+        assert!(!rig.router.lock_queue().is_empty());
+        assert!(
+            rig.router.drain().is_empty(),
+            "非接管期不得排出按键报文（全松之后出现按下 = 平板粘键）"
+        );
+    }
+
+    /// P0·A10：故障路径同样作废队列（全松之前先清掉排队报文）。
+    #[test]
+    fn fault_clears_pending_send_queue() {
+        let rig = make_rig(test_config());
+        rig.capture_manually();
+        rig.flush();
+        rig.raw_buttons(0, 0, 1);
+        assert!(!rig.router.lock_queue().is_empty());
+        let mut events: Vec<RouterEvent> = Vec::new();
+        {
+            let mut inner = rig.router.lock_inner();
+            rig.router
+                .fault(&mut inner, &mut events, ErrorCode::SocketBroken, "测试故障");
+        }
+        rig.router.dispatch(events);
+        assert_eq!(rig.router.state(), State::Fault);
+        assert!(rig.router.lock_queue().is_empty(), "故障后队列必须清空");
+    }
+
+    /// P0·A11：门控超时交还时，攒下的位移不补发。
+    ///
+    /// 补发发生在 begin_return 之前，紧接着状态就切到 RETURNING，而 drain 只发
+    /// 接管期报文 —— 这些位移根本到不了平板，却会把没送到的位移记进模型。所以
+    /// 两个交还出口一致地不补发（旧注释"总位移不丢"不成立）。
+    #[test]
+    fn exit_gate_timeout_discards_held_movement() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((500.0, 1450.0)));
+        rig.desktop.set_cursor(Some((1919, 500)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        rig.session.set_pointer_truth(None);
+        // 从入口边推出去，开始门控；先把这条位移报文发出去，门控才进入静置等待。
+        rig.raw(-200, 0);
+        assert!(rig.router.exit_gate_for_test(), "推过入口边应立即开始门控");
+        rig.frame();
+        // 门控期间用户又往回挪：这段位移只累计、不补发。
+        rig.raw(50, 0);
+        let before = rig.router.estimator().expect("应有估计器").position();
+        for _ in 0..12 {
+            rig.frame_after(0.05);
+        }
+        assert_ne!(rig.router.state(), State::Captured, "超时后应按模型交还");
+        let after = rig.router.estimator().expect("应有估计器").position();
+        assert_eq!(after, before, "没送到平板的位移不得计入模型");
+        assert!(rig.router.lock_queue().is_empty(), "交还时队列必须清空");
+        rig.clear_reports();
+        rig.frame();
+        assert!(rig.reports().is_empty(), "交还后不得再补发旧位移");
+    }
+
+    /// P0·A11：门控被按键取消（继续接管）时，攒下的位移必须真的补发到平板。
+    #[test]
+    fn exit_gate_cancel_replays_held_movement_to_tablet() {
+        let rig = make_rig(test_config());
+        rig.session.set_pointer_truth(Some((500.0, 1450.0)));
+        rig.desktop.set_cursor(Some((1919, 500)));
+        rig.raw(5, 0);
+        rig.raw(200, 0);
+        assert_eq!(rig.router.state(), State::Captured, "应进入 CAPTURED");
+        rig.settle();
+        rig.raw(-200, 0);
+        assert!(rig.router.exit_gate_for_test(), "推过入口边应立即开始门控");
+        rig.frame();
+        rig.raw(50, 0);
+        rig.clear_reports();
+        rig.raw_buttons(0, 0, 1);
+        assert_eq!(rig.router.state(), State::Captured, "按键按下应留在平板上");
+        rig.settle();
+        let reports = rig.reports();
+        let dx: i32 = reports.iter().map(|report| report.1).sum();
+        assert_eq!(dx, 50, "取消门控后攒下的位移必须补发，实得 {reports:?}");
+        assert!(
+            reports.iter().any(|report| report.0 == 1),
+            "取消门控时按下的按键也要发出去，实得 {reports:?}"
+        );
     }
 }

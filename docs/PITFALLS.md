@@ -385,7 +385,7 @@
 ### 6.1 托盘退出只隐藏窗口，进程还在
 
 - **现象**：点托盘「退出」后窗口消失，但进程还在；再启动提示已在运行、端口被占。
-- **触发条件**：`ui.close_to_tray=true`（**非默认**，用户在设置/向导里显式开启）时点退出。默认是 `false`（`config.py:141`），所以这是「开了托盘模式」才会踩到的坑。
+- **触发条件**：`ui.close_to_tray=true`（1.2.0 当时**非默认**，用户在设置/向导里显式开启）时点退出。当时默认是 `false`（`config.py:141`），所以这是「开了托盘模式」才会踩到的坑；**2.5.4 起默认已改为 `true`**（现 `config.rs` 的 `UiConfig::default`），行号也以 1.2.0 当时的位置为准。
 - **根因**：1.1.2 及更早，托盘退出走前端 `window.close()`；`lib.rs` 的 `CloseRequested` 看到 `close_to_tray` 就 `prevent_close()` + `hide()`，根本没有退出。窗口关闭和进程退出被混成了同一个动作。
 - **修法**：1.2.0 增加显式 `quit_app` 命令（`src-tauri/src/commands.rs:50-53`）：先 `bridge.shutdown()` 同步停 sidecar，再 `app.exit(0)`；托盘 `quit` 直接走同一路径（`src-tauri/src/tray.rs:68-72`），前端 `quitApp()` 也改为调它（`src/lib/actions.ts:309-315`），不再 `window.close()`。关窗（X）仍按 `close_to_tray` 分支：`false`（默认）停 sidecar 后退出，`true` 才隐藏。
 - **如何验证 / 回归**：托盘退出后任务管理器无 `PadLend.exe`/`padlend-service.exe`，`exit.clean` 更新，下次启动正常；`close_to_tray=true` 时点 X 只应隐藏、托盘可唤回，默认 `false` 时点 X 应退出且 sidecar 同步停（`lib.rs:52-67` 的两个分支各测一次）。
@@ -1818,3 +1818,82 @@ pointer_speed`；失败时再补一条 `settings put` + 再读一次。每个 `a
 | 如何验证 / 回归 | cargo test（padlend-core）：628 passed / 10 ignored。新增 `anchored_entry_yields_to_user_movement_without_learned_ratio`（比例未学习 + 真值离边 5px：用户一动 `entry_fix` 立即清空；时钟未走完宽限，旧实现必挂）。真机回归待做：快速从显示器穿入平板确认不再回拽（指针仍会被甩到底部停住 —— 那是 S5/ABS 的活）；`PADLEND_ROUTER_DEBUG=1` 应见 `cap.entry snap along ...` 与 `cap.fix cancel user-move ... trusted=true`。 |
 | 版本 | 2.7.1（未发布） |
 | 教训 | **「落点可信」与「比例缓存存在」是两回事**：纠偏的收手时机应跟着本次入口的误差来源走，而不是跟着一个只影响兜底路径的缓存走；warp_ratio_state.json 会被用户主动清掉，「比例未学习」必须是良性的初始态而不是降级态。**采纳调研建议前先过一遍现有守卫**：s1-s6 文档提议的「learn_warp_ratio 改学法线轴」没过撞边检查 —— 法线 warp 落点永远贴边、位移被 PointerController 夹边截断，`learn_warp_ratio` 现有的撞边守卫拒绝的正是这种样本；锚定路径根本不消费比例，兜底路径沿边计数大、落点 mid-edge 不撞边，现有学习能自愈，学习侧无需改。 |
+
+## 54. 2.8.0：首次 `devices` 一超时，`session.start` 就永久卡住、取消按钮无效（2026-12-09）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 新机器第一次连接平板，界面一直停在「正在连接」，点取消也没反应；进程还在，只能强杀。日志里连 `adb devices` 的超时错误都没有。 |
+| 触发条件 | `adb devices -l` 本身超时（server 首次拉起、机器上杀软拦截、USB 驱动异常都行），且 adb server 进程留在后台持有管道。 |
+| 相关文件 | `padlend-core/src/tablet/adb.rs`（`join_reader`、`CommandRunner::run` 的超时分支） |
+| 根因 | 超时分支只 `child.kill(); child.wait();`，随后 `handle.join()` **没有上限**。Windows 上 kill 只杀 adb 客户端，读管道的是 adb server（孙进程），它不退，`read_to_end` 就永不返回 —— `RunnerError::TimedOut` 这条错误根本没机会被构造出来，上层 `session.start` 于是永久阻塞。代码里紧邻的注释还写着「不能无限等」，实现却没兑现。 |
+| 修法 | `join_reader` 最多等 200ms（`ABANDONED_READER_WAIT_MS`），等不到就 detach 读线程直接返回 `TimedOut`；线程留着让它慢慢收尾，不再让调用方为它陪葬。 |
+| 如何验证 / 回归 | `cargo test`（padlend-core）新增超时后不等读线程的用例；手工用 `cmd /c ping -n 30 127.0.0.1` 冒充持有管道的孙进程，确认 `devices` 在超时点返回错误、取消按钮立即生效。 |
+| 版本 | 2.8.0（未发布） |
+| 教训 | **「有超时」不是写了一个超时枚举就叫有超时**：只要从发起命令到返回错误的路径上有一处无界 join/read，那个超时值就永远无法兑现。杀了子进程不等于关掉管道 —— 管道另一端可能是别人家的常驻进程。 |
+
+## 55. 2.8.0：连接期一次 panic 之后，自动重连永久失效（`connect_in_progress` 永真）（2026-12-09）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 平板偶发连接异常后，界面一直 FAULT；拔插 USB、重开无线、点「重连」都没用，只有重启 PadLend 才能再连上。 |
+| 触发条件 | 连接过程中发生 panic（第三方调用、索引越界、锁中毒等），被 `guard_thread_step` 的 `catch_unwind` 吞掉。 |
+| 相关文件 | `padlend-core/src/logic/router.rs`（`connect_once`、`ConnectInProgressGuard`、`connect_due`） |
+| 根因 | `connect_in_progress` 在进入连接前置 true，只在 `connect_once` 正常走到末尾才清零；panic 展开时那行永远不会执行，标志永真，而 `connect_due` 的条件里有 `&& !inner.connect_in_progress` —— 于是「有空闲就重连」这条路径被自己的标志堵死。`catch_unwind` 保证了进程不死，却把状态留在了半个坑里。 |
+| 修法 | 改成 RAII 守卫（`ConnectInProgressGuard`），`connect_once` 第一行构造，Drop 里无条件复位；正常返回与 panic 展开走同一条清理路径。 |
+| 如何验证 / 回归 | 新增守卫在 panic 后复位的单测；router 子集 96 例全绿。 |
+| 版本 | 2.8.0（未发布） |
+| 教训 | **为了「不崩」而吞掉 panic，就必须同时保证被中断的代码段没有必须执行的收尾**。凡是「置标志 → 干活 → 清标志」的形式，只要中间可能 panic，正确写法就是 RAII，而不是在每个正常出口补一行。 |
+
+## 56. 2.8.0：键盘下发失败一次，PC 上那个键就永久「按着」（suppress 记账与返回值矛盾）（2026-12-09）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 接管期间某次按键后，PC 上像卡了键：输入法一直出大写、拖拽停不下来，必须再按一下同一个键才恢复。平板侧无异常。 |
+| 触发条件 | `send_key` 下发失败（socket 瞬断、写超时）恰好发生在按下事件。 |
+| 相关文件 | `padlend-core/src/logic/router.rs`（`prepare_key`、`send_key`、`passed_keys`） |
+| 根因 | 按下时先按 `suppress=true` 记账（`passed_keys` 记下这个键已被吞），随后 `send_key` 失败却 `return (false, hotkey)` 让按下事件放行给 PC；抬手事件仍按「已吞」处理被 suppress 掉 —— PC 收到按下、收不到抬起，于是永远认为键是按着的。同一函数里紧挨着的注释写的就是「按下抬手必须一致」，实现却在失败路径上破了这条不变量。 |
+| 修法 | 下发失败时先把 `passed_keys` 里刚记下的键回滚，再返回 false，让按下与抬起走同一条「放行给 PC」的路径。 |
+| 如何验证 / 回归 | 新增「按下下发失败 → 抬手也必须放行」的单测（旧实现必挂）。 |
+| 版本 | 2.8.0（未发布） |
+| 教训 | **吞键计数是一份「PC 侧真实状态」的镜像，失败路径必须同时改镜像和转发决定**。只要有一处 `return` 绕过了回滚，用户看到的就是操作系统级卡键 —— 这种缺陷在测试里只要不构造下发失败就永远看不见。 |
+
+## 57. 2.8.0：交还/急停之后，已排队的报文仍然打到平板（平板粘键、迟到点击）（2026-12-09）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 按 Ctrl+Alt+S 交还或 Ctrl+Alt+Q 急停后，平板偶尔还冒出一次点击/滚轮；正在拖拽时更明显，松手之后又拖了一段。 |
+| 触发条件 | 交还瞬间发送队列里还压着按键/鼠标报文；或从平板边缘快速划出时，出口门控把位移 replay 进队列后立刻切到 RETURNING。 |
+| 相关文件 | `padlend-core/src/logic/router.rs`（`clear_send_queue`、`begin_return`、`fault`、`abort_capture`、`emergency_stop`、`drain_send_queue`、`replay_gate_movement`） |
+| 根因 | 两条独立缺陷：① 全仓没有任何地方清空发送队列，`send_mouse_release` 还绕过队列直接写 socket —— 「全松」报文先到，队列里的旧报文后到；② 出口门控的成功分支完全不 replay，失败分支 replay 之后又立刻 `begin_return` 切状态，drain 把位移丢掉，注释里的「总位移不丢」从未成立。 |
+| 修法 | 新增 `clear_send_queue`（与入队同一把锁）在 `begin_return`/`fault`/`abort_capture`/`emergency_stop` 全松之前调用；drain 改成「未捕获就直接丢」；出口门控两个分支统一为「不补发」，删掉超时分支的 replay 并改正文档。 |
+| 如何验证 / 回归 | 新增「交还前队列被清空」「drain 在未捕获时不发送」用例；router 子集 96 例全绿。残余：drain 取出报文到写出之间的窄窗口仍可能漏一条（已从整队重放缩小到单条，记入 CHANGELOG 已知问题）。 |
+| 版本 | 2.8.0（未发布） |
+| 教训 | **「先发全松、再切状态」只有在队列是空的时才成立**：任何异步发送路径都必须定义「放弃」动作，否则状态机切走了、旧报文还在路上。也再次印证：注释承诺的语义（总位移不丢）要在两个分支上都成立才算数。 |
+
+## 58. 2.8.0：键盘钩子安装超时后，状态显示 FAULT、键盘却还在被吞（热键线程抢状态）（2026-12-09）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 高负载下偶发「接管点不动、PC 键盘也没反应」；重启才好。日志显示钩子安装超时/FAULT，但按键确实被拦下了。 |
+| 触发条件 | 钩子安装线程启动慢（安装超时先行返回），或热键 stop 的 join 超时。 |
+| 相关文件 | `padlend-core/src/win/keyboard_hook.rs`、`padlend-core/src/win/hotkeys.rs`、`padlend-core/src/win/join.rs` |
+| 根因 | ① 热键注册表是进程级共享：stop 的 join 超时后，旧线程后来仍会 `mem::take` 走 `registered`，新线程看到的是空表；`thread_id` 从不清零。② 钩子 install 超时分支既不 take 也不 join，线程过一会儿照样 `SetWindowsHookEx` 成功 —— 状态已判 FAULT，钩子却在吞键；`health` 又只看状态不看线程。 |
+| 修法 | 热键改成「每线程一份代际」：清理只注销自己的 id、只清自己的 `thread_id`，start 遇残留返回 `PreviousThreadAlive`；install 超时分支置停止标志 + `WM_QUIT` + 有界 join，线程在 `set_hook` 前检查停止标志，`health` 残留则拒绝再 install；`ThreadCleanup` 退出时用 compare_exchange 清自己的 `thread_id`；三处 `join_with_timeout` 收敛成 `win/join.rs` 一份。 |
+| 如何验证 / 回归 | `win::` 127 passed / 8 ignored（新增 stop 后不误清新线程、超时后不再 install、看门狗重装失败退出等用例）。 |
+| 版本 | 2.8.0（未发布） |
+| 教训 | **「超时」必须伴随对后台线程的处置**：只把结果标成失败，线程还在跑，就等于让状态和现实分叉。共享静态状态在跨线程重启时最容易出这种事 —— 代际/所有权比加锁更能说明「这条状态属于谁」。 |
+
+## 59. 2.8.0：退出被外壳 8 秒强杀，遮罩没释放、上一次的 exit.clean 还在（2026-12-09）
+
+| 项 | 内容 |
+| --- | --- |
+| 现象 | 退出 PadLend 后光标偶尔被锁在屏幕边缘、平板指针速度没恢复；下次启动遮罩残留、幽灵 UHID 也没被清。 |
+| 触发条件 | 机器上 adb 慢/平板掉线：引擎清理要走 5 秒会话超时 + 每台设备 3 秒 `adb disconnect`，超过外壳 8 秒等待。 |
+| 相关文件 | `padlend-core/src/service/engine.rs`（shutdown、exit.clean marker）、`src-tauri/src/bridge.rs`（关停等待与 `taskkill`） |
+| 根因 | 清理顺序把「本机资源」（遮罩释放、ClipCursor 解锁）排在「慢网络清理」之后，8 秒到点外壳 `taskkill /T /F`，遮罩与光标就留在半清理状态；`exit.clean` marker 也在最后才写/删，被强杀时上一轮的 marker 仍在，下次启动据此跳过孤儿清理。另外三个退出入口各自发一次 `app.shutdown`，`quit_app` 还同步阻塞主线程。 |
+| 修法 | 先释放遮罩、解锁光标，再做有超时的 adb 清理；marker 在清理开始时删除、全部成功才写；外壳关停只发一次、无条件关 stdin（EOF 兜底）、主线程最多等 1.5 秒、后台最多 60 秒再 `taskkill /T /F`；`service_shutdown`/`quit_app`/托盘退出/关窗统一走 `shutdown_bridge`，等待移到后台线程。 |
+| 如何验证 / 回归 | 新增 mark-order 与「全部成功才写 marker」用例；外壳 12 例全绿；残余风险：外壳先退出时看门狗随进程消失，靠引擎 stdin EOF 收尾 + 下次启动的孤儿清理兜底。 |
+| 版本 | 2.8.0（未发布） |
+| 教训 | **清理要按「本机可控 → 对外有超时」排序**：把可能卡 3 秒的网络调用放在释放光标之前，等于把用户最在意的副作用押在别人身上。还有一个常见的误判：审计里「上一轮 marker 仍在」这条其实不成立（启动即删），真正的窟窿是顺序 —— 回读代码比相信结论更重要。 |
+

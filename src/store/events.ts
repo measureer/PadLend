@@ -23,9 +23,6 @@ async function handleTrayAction(action: string): Promise<void> {
     case 'copy-diagnostics':
       await actions.copyStaticDiagnostics();
       break;
-    case 'open-logs':
-      await actions.openPath('logs');
-      break;
     case 'about':
       // 1.7.7 起「关于」是页面而不是对话框：切页即可，窗口已经在放出来之前唤到前台。
       s().setPage('about');
@@ -37,9 +34,7 @@ async function handleTrayAction(action: string): Promise<void> {
     case 'wizard':
       s().openDialog('wizard');
       break;
-    case 'quit':
-      await actions.quitApp();
-      break;
+    // 'quit' 与 'open-logs' 由壳内直接处理（src-tauri/src/tray.rs），不会走到这里。
     default:
       break;
   }
@@ -70,6 +65,8 @@ export function connectEvents(): () => void {
       s().setDevices(p.devices ?? [], p.error);
     }),
     backend.on('placement', (payload) => {
+      // 引擎还带 reason（saved / removed / global…），前端有意不消费：提示文案由
+      // 各动作自己给，这里只同步摆位与未保存标记，避免同一个原因提示两遍。
       const p = payload as { placement: Placement | null; dirty: boolean };
       s().setPlacement(p.placement, Boolean(p.dirty));
     }),
@@ -94,7 +91,16 @@ export function connectEvents(): () => void {
       s().setDiagnostics({ progress: `${p.label} …` });
     }),
     backend.on('service:disconnected', () => {
-      s().pushToast('业务服务已断开，请重启应用', 'err');
+      // 服务进程没了：只弹 toast 会让顶栏继续显示「接管中」、后续 RPC 全失败。
+      // 清掉所有「已连接/已接管」的派生状态，让界面如实回到未连接（B6-8）。
+      const state = s();
+      state.pushToast('业务服务已断开，请重启应用', 'err');
+      state.setState('');
+      state.setFacts(null);
+      state.setMetrics({});
+      state.setBusy('connect', false);
+      state.setBusy('scan', false);
+      state.setDeviceError('业务服务已断开，请重启应用');
     }),
     backend.on('tray:action', (payload) => {
       const p = payload as { action: string };

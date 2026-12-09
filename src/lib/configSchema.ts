@@ -2,6 +2,7 @@
  * 旧版 12 个控件各自赋值、各自校验、各自标红；现在只有这一处规则。 */
 
 import type { Config } from '../api/types';
+import { DEFAULT_HOTKEYS } from './defaults';
 
 export type SettingSection = 'device' | 'motion' | 'keyboard' | 'hotkeys' | 'ui' | 'misc';
 
@@ -129,7 +130,9 @@ export const SETTING_GROUPS: SettingGroup[] = [
       {
         id: 'layout', section: 'keyboard', key: 'layout', label: '布局', kind: 'select',
         options: LAYOUT_OPTIONS,
-        hint: '平板上当前输入法的键盘布局，影响按键到 HID 码的映射。',
+        // 引擎目前只有一张固定键表（tablet/keymap.rs 的 APPENDIX_B_TABLE），
+        // router.rs 只把 layout 打进日志，不参与 VK→HID 映射，所以文案必须如实说（B6-6）。
+        hint: '平板上当前输入法的键盘布局。当前版本只记录该值，不影响按键到 HID 码的映射（引擎使用固定键表）。',
       },
     ],
   },
@@ -142,11 +145,11 @@ export const SETTING_GROUPS: SettingGroup[] = [
     fields: [
       {
         id: 'toggle', section: 'hotkeys', key: 'toggle', label: '接管 / 交还', kind: 'hotkey',
-        placeholder: 'Ctrl+Alt+S', hint: '手动接管平板，或把控制权交还给 PC。',
+        placeholder: DEFAULT_HOTKEYS.toggle, hint: '手动接管平板，或把控制权交还给 PC。',
       },
       {
         id: 'panic', section: 'hotkeys', key: 'panic', label: '急停', kind: 'hotkey',
-        placeholder: 'Ctrl+Alt+Q', hint: '松开所有按住的键、释放遮罩，把光标立刻还给 PC。',
+        placeholder: DEFAULT_HOTKEYS.panic, hint: '松开所有按住的键、释放遮罩，把光标立刻还给 PC。',
       },
     ],
   },
@@ -161,10 +164,6 @@ export const SETTING_GROUPS: SettingGroup[] = [
         id: 'auto_connect', section: 'device', key: 'auto_connect', label: '打开软件自动连接上次连接的设备', kind: 'toggle',
         applies: 'restart',
         hint: '启动后自动连上次用过的那台设备（地址存在配置里）。关闭后停在设备页，需要手动点「连接此设备」。引擎只在启动时读这一项，保存后要重启 PadLend。',
-      },
-      {
-        id: 'tray_notifications', section: 'ui', key: 'tray_notifications', label: '托盘气泡通知', kind: 'toggle',
-        hint: '连接成功、断开或出故障时，在右下角托盘弹一个气泡提醒。',
       },
       {
         id: 'close_to_tray', section: 'ui', key: 'close_to_tray', label: '关闭窗口时最小化到托盘', kind: 'toggle',
@@ -195,31 +194,31 @@ export const SETTING_GROUPS: SettingGroup[] = [
     fields: [
       {
         id: 'back', section: 'hotkeys', key: 'back', label: '后退', kind: 'hotkey',
-        placeholder: 'Ctrl+Alt+B', hint: '给平板发一次「返回」键，等于平板上划手势的返回。',
+        placeholder: DEFAULT_HOTKEYS.back, hint: '给平板发一次「返回」键，等于平板上划手势的返回。',
       },
       {
         id: 'home', section: 'hotkeys', key: 'home', label: '返回主页', kind: 'hotkey',
-        placeholder: 'Ctrl+Alt+H', hint: '回到平板桌面。',
+        placeholder: DEFAULT_HOTKEYS.home, hint: '回到平板桌面。',
       },
       {
         id: 'recents', section: 'hotkeys', key: 'recents', label: '最近任务', kind: 'hotkey',
-        placeholder: 'Ctrl+Alt+R', hint: '打开平板的最近任务（多任务）界面。',
+        placeholder: DEFAULT_HOTKEYS.recents, hint: '打开平板的最近任务（多任务）界面。',
       },
       {
         id: 'notifications', section: 'hotkeys', key: 'notifications', label: '通知栏', kind: 'hotkey',
-        placeholder: 'Ctrl+Alt+N', hint: '展开平板的通知面板；与下拉状态栏效果相同。',
+        placeholder: DEFAULT_HOTKEYS.notifications, hint: '展开平板的通知面板；与下拉状态栏效果相同。',
       },
       {
         id: 'power', section: 'hotkeys', key: 'power', label: '电源键', kind: 'hotkey',
-        placeholder: 'Ctrl+Alt+P', hint: '模拟平板的电源键（锁屏 / 亮屏）。',
+        placeholder: DEFAULT_HOTKEYS.power, hint: '模拟平板的电源键（锁屏 / 亮屏）。',
       },
       {
         id: 'volume_up', section: 'hotkeys', key: 'volume_up', label: '音量 +', kind: 'hotkey',
-        placeholder: 'Ctrl+Alt+PageUp', hint: '调高平板媒体音量。',
+        placeholder: DEFAULT_HOTKEYS.volume_up, hint: '调高平板媒体音量。',
       },
       {
         id: 'volume_down', section: 'hotkeys', key: 'volume_down', label: '音量 -', kind: 'hotkey',
-        placeholder: 'Ctrl+Alt+PageDown', hint: '调低平板媒体音量。',
+        placeholder: DEFAULT_HOTKEYS.volume_down, hint: '调低平板媒体音量。',
       },
     ],
   },
@@ -252,21 +251,46 @@ export function writeField(config: Config, field: FieldDef, value: string | numb
   } as Config;
 }
 
+const PLACEMENT_EDGES = ['left', 'right', 'top', 'bottom'];
+
+/** 与 config.rs 的 placement_problems 同规则；prefix 用来区分全局 placement 与 layouts.*。 */
+function placementProblems(placement: Config['placement'], prefix: string): string[] {
+  const problems: string[] = [];
+  if (!PLACEMENT_EDGES.includes(placement.edge)) {
+    problems.push(`${prefix}.edge 必须是 left/right/top/bottom`);
+  }
+  if (!(placement.scale >= 0.1 && placement.scale <= 4.0)) {
+    problems.push(`${prefix}.scale 必须在 0.1..=4.0`);
+  }
+  if (placement.corner_priority && !PLACEMENT_EDGES.includes(placement.corner_priority)) {
+    problems.push(`${prefix}.corner_priority 必须是合法边或空`);
+  }
+  if (placement.offset < 0 || placement.offset > 1) {
+    problems.push(`${prefix}.offset 必须在 0.0..1.0`);
+  }
+  if (placement.span_end <= placement.span_start) {
+    problems.push(`${prefix}.span_end 必须大于 span_start`);
+  }
+  return problems;
+}
+
 /** 与 padlend-core/src/config.rs 的 Config::validate 同规则；服务端仍是最终权威（历史：原 config.py）。 */
 export function validateConfig(config: Config): string[] {
   const problems: string[] = [];
-  const { device, placement, motion, keyboard, hotkeys } = config;
+  const { device, placement, motion, keyboard, hotkeys, layouts } = config;
   if (!(device.server_port >= 1024 && device.server_port <= 65535)) {
     problems.push('device.server_port 必须在 1024..65535');
   }
-  if (!['left', 'right', 'top', 'bottom'].includes(placement.edge)) {
-    problems.push('placement.edge 必须是 left/right/top/bottom');
+  problems.push(...placementProblems(placement, 'placement'));
+  // layouts 也要逐设备、逐方向校验：以前前端只看全局 placement，别的设备/方向
+  // 保存的坏布局在设置页显示「已保存」，引擎却拒绝（config.rs:828-833）。
+  for (const [serial, profiles] of Object.entries(layouts?.devices ?? {})) {
+    for (const [orientation, profile] of Object.entries(profiles ?? {})) {
+      if (profile) {
+        problems.push(...placementProblems(profile, `layouts.devices.${serial}.${orientation}`));
+      }
+    }
   }
-  if (!(placement.scale >= 0.1 && placement.scale <= 4.0)) {
-    problems.push('placement.scale 必须在 0.1..=4.0');
-  }
-  if (placement.offset < 0 || placement.offset > 1) problems.push('placement.offset 必须在 0.0..1.0');
-  if (placement.span_end <= placement.span_start) problems.push('placement.span_end 必须大于 span_start');
   if (!(motion.hid_clamp >= 1 && motion.hid_clamp <= 127)) problems.push('motion.hid_clamp 必须在 1..127');
   if (![125, 250, 500, 1000].includes(Number(motion.report_hz))) {
     problems.push('motion.report_hz 必须是 125/250/500/1000 之一');
@@ -275,6 +299,7 @@ export function validateConfig(config: Config): string[] {
   if (motion.arm_px < 1) problems.push('motion.arm_px 必须 ≥1');
   if (motion.arm_window_ms < 1) problems.push('motion.arm_window_ms 必须 ≥1');
   if (motion.exit_overflow_px < 1) problems.push('motion.exit_overflow_px 必须 ≥1');
+  if (motion.entry_margin_px < 0) problems.push('motion.entry_margin_px 不能为负');
   if (!(motion.px_per_count === 0 || (motion.px_per_count >= 1 && motion.px_per_count <= 10))) {
     // 2.0.2：带上当前值，否则用户只看到一句规则，不知道哪个数越界。
     problems.push(`motion.px_per_count 必须是 0 或 1..10（当前 ${motion.px_per_count}）`);
@@ -283,22 +308,42 @@ export function validateConfig(config: Config): string[] {
   if (motion.debounce_ms < 0) problems.push('motion.debounce_ms 不能为负');
   if (motion.boundary_inset_px < 0) problems.push('motion.boundary_inset_px 不能为负');
   if (!keyboard.layout.trim()) problems.push('keyboard.layout 不能为空');
-  if (!Array.isArray(keyboard.passthrough_keys)) problems.push('keyboard.passthrough_keys 必须是列表');
+  // 不校验 passthrough_keys 是否为数组：Rust 类型上它必然是 list，这条分支不可达。
   for (const key of HOTKEY_KEYS) {
     if (!String(hotkeys[key] ?? '').trim()) problems.push(`hotkeys.${key} 不能为空`);
   }
   return problems;
 }
 
+/** 设置页补丁：段内只带本页拥有的键。引擎按字段合并（serializers.rs 的 apply_config_patch），
+ *  缺的字段保持原值，所以这里可以只发 device.auto_connect。 */
+export interface SettingsPatch extends Omit<Partial<Config>, 'device'> {
+  device?: Partial<Config['device']>;
+}
+
 /** 设置页只提交它负责的段，绝不覆盖按设备方向保存的 layouts。 */
-export function settingsPatch(config: Config): Partial<Config> {
+export function settingsPatch(config: Config): SettingsPatch {
   return {
-    device: config.device,
-    placement: config.placement,
+    // 只发 auto_connect：整段提交 device 会把草稿里过期的 serial 写回去
+    // （刚在设备页移除过设备时，引擎已把 config.device.serial 换成别的或清空）——B6-1。
+    device: { auto_connect: config.device.auto_connect },
     motion: config.motion,
     keyboard: config.keyboard,
     hotkeys: config.hotkeys,
     ui: config.ui,
     misc: config.misc,
+    // placement 不在这里提交：本页不编辑摆位，由「桌面布局」页保存时自己发，
+    // 免得拿一份旧草稿覆盖掉布局页刚存的摆位。
+  };
+}
+
+/** 引擎在用户编辑期间推来新配置：保留草稿里本页拥有的字段，其余（serial / placement / layouts）
+ *  以引擎为准。否则草稿会留着过期值，用户把开关改回原样后 dirty 也清不掉（B6-1）。 */
+export function rebaseDraft(draft: Config, fresh: Config): Config {
+  const patch = settingsPatch(draft);
+  return {
+    ...fresh,
+    ...patch,
+    device: { ...fresh.device, auto_connect: draft.device.auto_connect },
   };
 }

@@ -38,6 +38,13 @@ keyboard:
 hotkeys:
   toggle: Ctrl+Alt+S
   panic: Ctrl+Alt+Q
+  back: Ctrl+Alt+B
+  home: Ctrl+Alt+H
+  recents: Ctrl+Alt+R
+  notifications: Ctrl+Alt+N
+  power: Ctrl+Alt+P
+  volume_up: Ctrl+Alt+PageUp
+  volume_down: Ctrl+Alt+PageDown
 ui:
   language: zh_CN
   theme: dark

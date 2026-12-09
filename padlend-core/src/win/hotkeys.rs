@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -40,6 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::HotkeyCfg;
+use crate::win::join::join_with_timeout;
 // 消息泵结果类型与键盘钩子共用一份定义（两处逻辑完全同构，没必要各写一份）。
 use crate::win::keyboard_hook::MessageOutcome;
 
@@ -351,6 +352,12 @@ pub enum HotkeyError {
     /// 非 Windows 平台（Python 在 `sys.platform != "win32"` 时抛）。
     #[error("RegisterHotKey 仅支持 Windows")]
     Unsupported,
+    /// 上一轮 stop() 超时：热键线程被 detach 但仍未退出（thread_id 还没清零）。
+    ///
+    /// 此时启动新线程会重复注册同一组合（必失败）、并让旧线程收尾时误清线程 id，
+    /// 所以宁可拒绝启动，等旧线程真正退出（thread_id 归零）后由调用方重试。
+    #[error("热键线程尚未退出，拒绝重复启动")]
+    PreviousThreadAlive,
     /// 热键线程创建失败（Rust 独有：Python 由 threading.Thread 抛 RuntimeError）。
     #[error("热键线程创建失败: {source}")]
     Spawn {
@@ -494,6 +501,10 @@ pub trait HotkeyApi: Send + Sync + 'static {
     fn dispatch(&self, msg: &MSG);
 }
 
+/// Win32 的 MOD_NOREPEAT：按住热键只发一次 WM_HOTKEY。
+/// windows crate 没把这个常量暴露在 HOT_KEY_MODIFIERS 的 feature 里，直接写值。
+const MOD_NOREPEAT: u32 = 0x4000;
+
 /// 真实的 Win32 实现（对应 Python 的 `_load_user32()/_load_kernel32()` 惰性加载）。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Win32HotkeyApi;
@@ -507,7 +518,13 @@ impl HotkeyApi for Win32HotkeyApi {
     }
 
     fn register(&self, hotkey_id: i32, modifiers: u32, vk: u32) -> bool {
-        match unsafe { RegisterHotKey(None, hotkey_id, HOT_KEY_MODIFIERS(modifiers), vk) } {
+        // 2.8.0：必须带 MOD_NOREPEAT。不加时按住接管/交还键，系统会按键盘
+        // 重复率连发 WM_HOTKEY，dispatch 没有节流，于是一次按住能触发
+        // takeover→release→takeover 连续多次（遮罩闪烁、会话反复建立）。
+        // 0x4000 = MOD_NOREPEAT（Win7+；本程序不支持更早的系统）。
+        match unsafe {
+            RegisterHotKey(None, hotkey_id, HOT_KEY_MODIFIERS(modifiers | MOD_NOREPEAT), vk)
+        } {
             Ok(()) => true,
             Err(err) => {
                 eprintln!(
@@ -556,15 +573,29 @@ impl HotkeyApi for Win32HotkeyApi {
 /// 用 Drop 保证消息循环 panic 退出时也会注销热键，避免把系统热键永久占住。
 struct HotkeyCleanup {
     api: Arc<dyn HotkeyApi>,
+    /// 本线程自己的注册表（每个热键线程一份，绝不与后来线程共享）。
     registered: Arc<Mutex<Vec<i32>>>,
+    thread_id: Arc<AtomicU32>,
+    /// 本线程 id：只清自己写进去的值。
+    own_id: u32,
 }
 
 impl Drop for HotkeyCleanup {
     fn drop(&mut self) {
+        // 只注销本线程注册的 id：旧线程 join 超时被 detach 后，新线程可能已经起步；
+        // 旧实现共享一份 Vec，这里 mem::take 会把新线程的 id 一起偷走并全部注销，
+        // 新线程的 `registered` 也随之变空 → 热键静默失效（B5-1）。
         let ids: Vec<i32> = std::mem::take(&mut *lock(&self.registered));
         for hotkey_id in ids {
             self.api.unregister(hotkey_id);
         }
+        // 只清自己的 thread_id：旧线程收尾时它可能已被新线程覆盖。
+        let _ = self.thread_id.compare_exchange(
+            self.own_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 }
 
@@ -612,15 +643,23 @@ impl HotkeyManager {
         if self.active() {
             return Ok(());
         }
+        // stop() join 超时会 detach 线程，但它可能还活着、热键还注册着。此时若直接
+        // 起新线程并清零 thread_id，旧线程收尾会用 mem::take 拿走新线程的 id 全部
+        // 注销（B5-1），同一组合也会重复注册失败。thread_id 只由线程自己在确认是
+        // 自己的 id 后清零，所以非 0 就说明旧线程还没走完，拒绝启动。
+        if self.thread_id.load(Ordering::Acquire) != 0 {
+            eprintln!("[hotkeys] hotkeys.start_refused previous_thread_alive");
+            return Err(HotkeyError::PreviousThreadAlive);
+        }
 
-        *lock(&self.registered) = Vec::new();
-        self.thread_id.store(0, Ordering::Release);
+        // 每次启动一份新的注册表，旧线程只拿得到旧的那份。
+        let registered = Arc::new(Mutex::new(Vec::new()));
+        self.registered = Arc::clone(&registered);
 
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
         let api = Arc::clone(&self.api);
         let router = Arc::clone(&self.router);
         let thread_id = Arc::clone(&self.thread_id);
-        let registered = Arc::clone(&self.registered);
         let bindings = self.bindings.clone();
 
         let handle = std::thread::Builder::new()
@@ -697,13 +736,16 @@ fn hotkey_thread_main(
     registered: Arc<Mutex<Vec<i32>>>,
     ready: mpsc::Sender<()>,
 ) {
+    let current = api.prepare_message_queue();
+    thread_id.store(current, Ordering::Release);
+    // 清理守卫要在拿到自己的 id 之后建：Drop 里只注销本线程注册的 id、只清自己的
+    // thread_id（旧实现共享注册表，detach 的旧线程会偷走新线程的 id）。
     let _cleanup = HotkeyCleanup {
         api: Arc::clone(&api),
         registered: Arc::clone(&registered),
+        thread_id: Arc::clone(&thread_id),
+        own_id: current,
     };
-
-    let current = api.prepare_message_queue();
-    thread_id.store(current, Ordering::Release);
 
     let ids = register_all(api.as_ref(), &bindings);
     *lock(&registered) = ids;
@@ -731,19 +773,6 @@ fn message_loop(api: &dyn HotkeyApi, router: &HotkeyRouter) {
         }
     }
 }
-
-/// 等线程结束，最多 [`STOP_TIMEOUT`]；超时后放弃 join（JoinHandle 被 detach）。
-fn join_with_timeout(handle: JoinHandle<()>, timeout: Duration) -> bool {
-    let started = Instant::now();
-    while !handle.is_finished() {
-        if started.elapsed() >= timeout {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let _ = handle.join();
-    true
-}
 // ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
@@ -754,6 +783,7 @@ mod tests {
     use std::collections::HashSet;
     use std::collections::VecDeque;
     use std::sync::Condvar;
+    use std::time::Instant;
 
     /// 轮询等待条件成立（替身后端的异步回调没有别的同步手段）。
     fn wait_until<F>(mut predicate: F, timeout: Duration) -> bool
@@ -1116,6 +1146,77 @@ mod tests {
         manager.start().expect("重复启动必须是空操作");
         assert_eq!(api.register_calls(), 2, "只有第一次启动注册了两条热键");
 
+        manager.stop();
+    }
+
+    #[test]
+    fn cleanup_only_unregisters_its_own_generation() {
+        // B5-1 回归：旧线程 join 超时被 detach 后才收尾，此时新线程可能已经起步。
+        // 旧实现两代共享一份 registered，旧线程 mem::take 会把新线程的 id 偷走并注销，
+        // 同时把 manager 的 registered 清空 → 新热键静默失效。
+        let api = Arc::new(FakeApi::default());
+        let backend: Arc<dyn HotkeyApi> = Arc::clone(&api) as Arc<dyn HotkeyApi>;
+        let thread_id = Arc::new(AtomicU32::new(0x7777));
+        let old_registered = Arc::new(Mutex::new(vec![HOTKEY_TOGGLE_ID, HOTKEY_PANIC_ID]));
+        let new_registered = Arc::new(Mutex::new(vec![HOTKEY_BACK_ID]));
+        let cleanup = HotkeyCleanup {
+            api: backend,
+            registered: Arc::clone(&old_registered),
+            thread_id: Arc::clone(&thread_id),
+            own_id: 0x7777,
+        };
+
+        // 新线程已经把自己的 id 写进共享槽位。
+        thread_id.store(0x8888, Ordering::SeqCst);
+        drop(cleanup);
+
+        assert_eq!(
+            api.unregistered_ids(),
+            vec![HOTKEY_TOGGLE_ID, HOTKEY_PANIC_ID],
+            "旧线程只该注销自己注册的 id"
+        );
+        assert_eq!(
+            *lock(&new_registered),
+            vec![HOTKEY_BACK_ID],
+            "旧线程不得偷走新线程的注册表"
+        );
+        assert_eq!(
+            thread_id.load(Ordering::SeqCst),
+            0x8888,
+            "旧线程不得清掉新线程的 thread_id"
+        );
+    }
+
+    #[test]
+    fn cleanup_clears_own_thread_id() {
+        let api = Arc::new(FakeApi::default());
+        let backend: Arc<dyn HotkeyApi> = Arc::clone(&api) as Arc<dyn HotkeyApi>;
+        let thread_id = Arc::new(AtomicU32::new(0x7777));
+        let cleanup = HotkeyCleanup {
+            api: backend,
+            registered: Arc::new(Mutex::new(Vec::new())),
+            thread_id: Arc::clone(&thread_id),
+            own_id: 0x7777,
+        };
+        drop(cleanup);
+
+        assert_eq!(thread_id.load(Ordering::SeqCst), 0, "线程退出后自己的 id 必须清零");
+    }
+
+    #[test]
+    fn start_refuses_after_detached_thread_is_still_alive() {
+        let api = Arc::new(FakeApi::default());
+        let mut manager = fake_manager(&api);
+        // 模拟上一轮 stop() join 超时：句柄被 detach，但线程还没收尾（thread_id 非 0）。
+        manager.thread_id.store(0x7777, Ordering::SeqCst);
+
+        let err = manager.start().expect_err("旧线程还活着时必须拒绝启动");
+        assert!(matches!(err, HotkeyError::PreviousThreadAlive), "实际：{err}");
+        assert_eq!(api.register_calls(), 0, "拒绝启动时不能注册任何热键");
+
+        // 旧线程真正退出后（thread_id 归零）可以正常重启。
+        manager.thread_id.store(0, Ordering::SeqCst);
+        manager.start().expect("旧线程退出后应允许重启");
         manager.stop();
     }
 

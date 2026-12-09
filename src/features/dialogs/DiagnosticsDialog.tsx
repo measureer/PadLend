@@ -11,7 +11,7 @@ export function DiagnosticsDialog() {
     <Modal
       wide
       title="诊断信息"
-      subtitle="采集 adb devices / dumpsys input / pointer_speed / UHID 状态；采集在后台执行，不会卡住界面。导出的 zip 会附带最近 512 KB 日志，并自动隐藏序列号、IP/MAC、用户名与用户目录路径。"
+      subtitle="采集 adb devices / dumpsys input / pointer_speed / UHID 状态；采集在后台执行，不会卡住界面。导出的 zip 只有 README.txt 与 diagnostics.txt（不含系统日志与配置文件），并自动隐藏序列号、IP/MAC、用户名与用户目录路径。"
       onClose={close}
       footer={
         <>

@@ -54,7 +54,8 @@ export default function App() {
     const detach = connectEvents();
     void bootstrap();
     // 剪贴板同步只在接管期间真正读取；这里保持一个轻量定时器，
-    // 而不是在每次状态变化时重新注册监听器。
+    // 而不是在每次状态变化时重新注册监听器。tickClipboardSync 第一件事就是判
+    // clipboard_sync 与 state==='captured'，未接管时只是一次空转，不会产生 IPC（B6-15）。
     const timer = window.setInterval(() => void tickClipboardSync(), 500);
     return () => {
       window.clearInterval(timer);

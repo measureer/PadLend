@@ -1,4 +1,8 @@
-//! 系统托盘：菜单结构与旧版 Qt 版一致，动作统一以事件交给前端编排。
+//! 系统托盘：菜单结构与旧版 Qt 版一致。
+//!
+//! 菜单动作默认以 `tray:action` 事件交给前端编排；两个例外在壳内直接处理、不发事件：
+//! 「退出 PadLend」（必须走 `app.exit`，前端 `windowClose()` 在最小化到托盘时只会隐藏
+//! 窗口）与「打开日志目录…」（引擎已直接返回真实 `%LOCALAPPDATA%\PadLend`，少一跳转发）。
 
 use serde_json::json;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -67,9 +71,10 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
             let action = event.id.as_ref().to_string();
             if action == "quit" {
                 // 退出不能交给前端的 windowClose()：close_to_tray=true 时它只会
-                // 隐藏窗口（缺陷 B）。这里直接走与 quit_app 相同的同步退出路径。
-                app.state::<Arc<crate::bridge::Bridge>>().shutdown();
-                app.exit(0);
+                // 隐藏窗口（缺陷 B）。与 quit_app 共用「后台收尾后再 app.exit」，
+                // 避免在托盘事件主线程上同步等引擎（旧实现最坏 8s 假死）。
+                let bridge = app.state::<Arc<crate::bridge::Bridge>>();
+                crate::commands::quit_after_shutdown(app, Arc::clone(bridge.inner()));
                 return;
             }
             if action == "open-logs" {

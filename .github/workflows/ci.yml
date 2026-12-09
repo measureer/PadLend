@@ -73,6 +73,10 @@ jobs:
       - name: Build engine binary
         run: powershell -ExecutionPolicy Bypass -File tools\build-core.ps1
 
+      # README 把外壳单测列为验收步骤，但此前 CI 只编译不跑测试（2.8.0 审计 E 组）。
+      - name: Shell unit tests
+        run: cargo test --manifest-path src-tauri\Cargo.toml
+
       # --no-bundle 仍会完整编译 Rust 外壳与前端资源，但不生成 NSIS 安装包，
       # 用来在推送 tag 之前先验证 Tauri 2 API 与 Rust 依赖能编译通过。
       - name: Compile Tauri app

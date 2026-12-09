@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { defaultConfig } from '../api/mock';
+import { defaultConfig } from '../lib/defaults';
 import type { Bootstrap, DeviceItem, LogEntry } from '../api/types';
 import { MAX_LOGS, useAppStore } from '../store/appStore';
 
