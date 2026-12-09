@@ -2,6 +2,22 @@
 
 遵循 [Semantic Versioning](https://semver.org/)。
 
+## [2.8.2] — 2026-12-09
+
+键盘转发补漏版：接管后逗号、句号一直打不出来（映射表漏了这两个 VK），小键盘与 PrintScreen 这类系统键同样发不出去；顺带修掉「映射不出来的键在本机和平板两边同时失灵」。
+
+### 修复：标点与特殊按键转发不出去
+
+- **补上 `VK_OEM_COMMA` / `VK_OEM_PERIOD`**：附录 B 的静态表只收了部分 `VK_OEM_*`，逗号与句号一直漏着。接管期间 `keyboard.suppress_pc` 会把本机那份也吞掉，而平板那边又没有对应 usage，于是中文输入最常见的「，。」两边都不出来，用户看到的就是「这个键坏了」。
+- **补齐小键盘与系统键**：`VK_NUMPAD0..9`、乘/加/减/除/小数点、`VK_NUMLOCK`、`VK_SCROLL`、`VK_SNAPSHOT`（PrintScreen）、`VK_PAUSE`、`VK_OEM_102`（非美式布局的反斜杠/竖线键）。只收 HID usage `0x04..=0x65`——UHID 键盘描述符的 Logical Maximum 就是 0x65（与 scrcpy 一致），更高的 usage 平板不认。
+- **`VK_CLEAR` 与 `VK_NUMPAD5` 同 usage**：NumLock 关闭时 Windows 报的是 `VK_CLEAR`（0x0C），两者必须都落到 0x5D，否则小键盘 5 会随 NumLock 状态时好时坏。主表保持 usage 单向唯一，别名单独放一份。
+- **映射不出来的键不再被静默吞掉**：音量键、F13+、浏览器键等超出描述符上限的键，以前按下后本机被 `suppress_pc` 吞掉、平板也收不到，用户只看到「按了没反应」。现在判定为不可转发后原样放行给 PC（新增 `KeymapPort::supports` 与 `keymap::is_forwardable` 做分叉），并记一条 debug 日志。
+
+### 测试
+
+- `keymap`：补齐表逐条对拍（独立抄本）、标点与小键盘的按下—抬起回路、`VK_CLEAR` 别名、`is_forwardable` 边界。
+- `router`：映射不出来的键必须放行且不进键位表；内置键位表对标点/系统键与超限键的判定。
+
 ## [2.8.1] — 2026-12-09
 
 手感与界面收尾版：给穿屏进入后的头半秒加上限速，默认主题换成亮色，设备列表可以选中复制、也不会再把「最后在线」截掉，并删掉设备页里过时的静态连接步骤。

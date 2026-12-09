@@ -857,7 +857,7 @@ WH_KEYBOARD_LL 回调（只入队）
 | 数字 | `VK_1..VK_9 (0x31..0x39)` → `0x1E..0x26`；`VK_0 (0x30)` → `0x27` |
 | 功能键 | `VK_F1..VK_F12` → `0x3A..0x45` |
 | 左右修饰 | `MapVirtualKeyEx(vk, MAPVK_VK_TO_VSC_EX)` + `scan & 0xE000` |
-| 其余 | 静态表（附录 B），未命中 → 走 `INJECT_KEYCODE` 兜底或丢弃并记日志 |
+| 其余 | 静态表（附录 B + 2.8.2 补齐的标点/小键盘/系统键），未命中 → 原样放行给 PC 并记一条 debug 日志（不再静默丢弃） |
 
 ### 6.7.4 中文输入法
 
@@ -2006,7 +2006,7 @@ if flags & MOUSE_MOVE_ABSOLUTE:
 | `VK_LSHIFT` 0xA0 | mod 0x02 | `VK_RSHIFT` 0xA1 | mod 0x20 |
 | `VK_LMENU` 0xA4 | mod 0x04 | `VK_RMENU` 0xA5 | mod 0x40 |
 
-> 完整表在 `tablet/keymap.py`，单测要求：表内每个 VK 单向映射唯一、无遗漏。
+> 完整表在 `padlend-core/src/tablet/keymap.rs`（`APPENDIX_B_TABLE` + 2.8.2 补的 `EXTENDED_TABLE`，含逗号/句号/小键盘/PrintScreen 等），单测要求：表内每个 VK 单向映射唯一、无遗漏。
 
 ## C. 诊断命令
 

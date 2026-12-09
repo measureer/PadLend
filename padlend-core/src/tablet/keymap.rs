@@ -90,6 +90,41 @@ pub const APPENDIX_B_TABLE: &[(i32, u8)] = &[
     (0x5D, 0x65), // VK_APPS
 ];
 
+/// 附录 B 之外补齐的键：标点与小键盘 / 系统键（2.8.2）。
+///
+/// 附录 B 只收了 `VK_OEM_*` 的一部分，**逗号 VK_OEM_COMMA 与句号
+/// VK_OEM_PERIOD 一直漏着**：接管期间 `keyboard.suppress_pc=true` 会把本机那份
+/// 也吞掉，而平板那边又没有对应 usage，于是中文输入最常见的「，。」在两边都不出来，
+/// 用户看到的就是「这个键坏了」。
+///
+/// 取值边界是 **0x04..=0x65**：UHID 键盘描述符的 Logical Maximum 就是 0x65
+/// （与 scrcpy 一致），更高的 usage（音量键、F13+、浏览器键）发出去平板也不认，
+/// 所以不放进本表——那些键由 Router 判成「不可转发」后原样放给 PC，而不是静默吞掉。
+pub const EXTENDED_TABLE: &[(i32, u8)] = &[
+    (0x13, 0x48), // VK_PAUSE
+    (0x2C, 0x46), // VK_SNAPSHOT   PrintScreen
+    (0x60, 0x62), // VK_NUMPAD0
+    (0x61, 0x59), // VK_NUMPAD1
+    (0x62, 0x5A), // VK_NUMPAD2
+    (0x63, 0x5B), // VK_NUMPAD3
+    (0x64, 0x5C), // VK_NUMPAD4
+    (0x65, 0x5D), // VK_NUMPAD5
+    (0x66, 0x5E), // VK_NUMPAD6
+    (0x67, 0x5F), // VK_NUMPAD7
+    (0x68, 0x60), // VK_NUMPAD8
+    (0x69, 0x61), // VK_NUMPAD9
+    (0x6A, 0x55), // VK_MULTIPLY
+    (0x6B, 0x57), // VK_ADD
+    (0x6D, 0x56), // VK_SUBTRACT
+    (0x6E, 0x63), // VK_DECIMAL
+    (0x6F, 0x54), // VK_DIVIDE
+    (0x90, 0x53), // VK_NUMLOCK
+    (0x91, 0x47), // VK_SCROLL
+    (0xBC, 0x36), // VK_OEM_COMMA  ",<"
+    (0xBE, 0x37), // VK_OEM_PERIOD ".>"
+    (0xE2, 0x64), // VK_OEM_102    非美式键盘的反斜杠/竖线键
+];
+
 // ---------------------------------------------------------------------------
 // 错误（Python 抛 ValueError）
 // ---------------------------------------------------------------------------
@@ -119,7 +154,8 @@ pub enum KeymapError {
 
 /// 按 6.7.3 公式生成字母/数字/功能键，再并入附录 B 静态表。
 fn build_vk_to_usage() -> HashMap<i32, u8> {
-    let mut table: HashMap<i32, u8> = HashMap::with_capacity(74);
+    let mut table: HashMap<i32, u8> =
+        HashMap::with_capacity(APPENDIX_B_TABLE.len() + EXTENDED_TABLE.len() + 64);
     // VK_A..VK_Z (0x41..0x5A) -> 0x04..0x1D
     for offset in 0x41i32..0x5B {
         table.insert(offset, (0x04 + (offset - 0x41)) as u8);
@@ -134,7 +170,7 @@ fn build_vk_to_usage() -> HashMap<i32, u8> {
     for vk in 0x70i32..0x7C {
         table.insert(vk, (0x3A + (vk - 0x70)) as u8);
     }
-    for &(vk, usage) in APPENDIX_B_TABLE {
+    for &(vk, usage) in APPENDIX_B_TABLE.iter().chain(EXTENDED_TABLE.iter()) {
         table.insert(vk, usage);
     }
     table
@@ -198,6 +234,29 @@ const LITERAL_NAMES: &[(i32, &str)] = &[
     (0x2E, "VK_DELETE"),
     (0x14, "VK_CAPITAL"),
     (0x5D, "VK_APPS"),
+    (0x0C, "VK_CLEAR"),
+    (0x13, "VK_PAUSE"),
+    (0x2C, "VK_SNAPSHOT"),
+    (0x60, "VK_NUMPAD0"),
+    (0x61, "VK_NUMPAD1"),
+    (0x62, "VK_NUMPAD2"),
+    (0x63, "VK_NUMPAD3"),
+    (0x64, "VK_NUMPAD4"),
+    (0x65, "VK_NUMPAD5"),
+    (0x66, "VK_NUMPAD6"),
+    (0x67, "VK_NUMPAD7"),
+    (0x68, "VK_NUMPAD8"),
+    (0x69, "VK_NUMPAD9"),
+    (0x6A, "VK_MULTIPLY"),
+    (0x6B, "VK_ADD"),
+    (0x6D, "VK_SUBTRACT"),
+    (0x6E, "VK_DECIMAL"),
+    (0x6F, "VK_DIVIDE"),
+    (0x90, "VK_NUMLOCK"),
+    (0x91, "VK_SCROLL"),
+    (0xBC, "VK_OEM_COMMA"),
+    (0xBE, "VK_OEM_PERIOD"),
+    (0xE2, "VK_OEM_102"),
     (VK_SHIFT, "VK_SHIFT"),
     (VK_CONTROL, "VK_CONTROL"),
     (VK_MENU, "VK_MENU"),
@@ -256,9 +315,28 @@ pub use crate::logic::events::KeyEvent;
 // 纯函数
 // ---------------------------------------------------------------------------
 
+/// 与主表同一个 usage 的等价 VK；主表要求 usage 单向唯一，所以另放一份。
+///
+/// `VK_CLEAR` 就是 NumLock 关闭时的小键盘 5（Windows 报 0x0C 而不是 `VK_NUMPAD5`），
+/// 两者必须落到同一个 usage 0x5D 上，否则小键盘 5 会随 NumLock 状态时好时坏。
+static VK_ALIASES: LazyLock<HashMap<i32, u8>> =
+    LazyLock::new(|| HashMap::from([(0x0C, 0x5D)]));
+
 /// VK → HID usage；不是可转发键时返回 `None`。
 pub fn usage_for(vk: i32) -> Option<u8> {
-    VK_TO_USAGE.get(&vk).copied()
+    VK_TO_USAGE
+        .get(&vk)
+        .copied()
+        .or_else(|| VK_ALIASES.get(&vk).copied())
+}
+
+/// 这个事件对应的键有没有可转发到平板的映射（修饰键或 usage 表命中）。
+///
+/// 未命中的键（音量键、F13+、浏览器键、部分键盘布局的扫描键……）**不能**按
+/// `keyboard.suppress_pc` 静默吞掉：本机和平板两边都收不到，用户只看到「这个键
+/// 坏了」。Router 用它做分叉，未命中就原样放行给 PC。
+pub fn is_forwardable(vk: i32, scan: i32, is_extended: bool) -> bool {
+    modifier_bit(vk, scan, is_extended).is_some() || usage_for(vk).is_some()
 }
 
 /// 返回事件对应的修饰键位；不是修饰键返回 `None`。
@@ -577,6 +655,32 @@ mod tests {
         (0x5D, 0x65), // VK_APPS
     ];
 
+    /// 2.8.2 补齐的键（独立抄本，避免与实现同错同对）。
+    const EXTENDED_LITERALS: &[(i32, u8)] = &[
+        (0x13, 0x48), // VK_PAUSE
+        (0x2C, 0x46), // VK_SNAPSHOT
+        (0x60, 0x62), // VK_NUMPAD0
+        (0x61, 0x59), // VK_NUMPAD1
+        (0x62, 0x5A), // VK_NUMPAD2
+        (0x63, 0x5B), // VK_NUMPAD3
+        (0x64, 0x5C), // VK_NUMPAD4
+        (0x65, 0x5D), // VK_NUMPAD5
+        (0x66, 0x5E), // VK_NUMPAD6
+        (0x67, 0x5F), // VK_NUMPAD7
+        (0x68, 0x60), // VK_NUMPAD8
+        (0x69, 0x61), // VK_NUMPAD9
+        (0x6A, 0x55), // VK_MULTIPLY
+        (0x6B, 0x57), // VK_ADD
+        (0x6D, 0x56), // VK_SUBTRACT
+        (0x6E, 0x63), // VK_DECIMAL
+        (0x6F, 0x54), // VK_DIVIDE
+        (0x90, 0x53), // VK_NUMLOCK
+        (0x91, 0x47), // VK_SCROLL
+        (0xBC, 0x36), // VK_OEM_COMMA
+        (0xBE, 0x37), // VK_OEM_PERIOD
+        (0xE2, 0x64), // VK_OEM_102
+    ];
+
     /// 一个"按下"事件。
     fn ev(vk: i32) -> KeyEvent {
         KeyEvent::key_down(vk)
@@ -648,9 +752,10 @@ mod tests {
         expected.extend(0x30..0x3A); // 0..9
         expected.extend(0x70..0x7C); // F1..F12
         expected.extend(APPENDIX_B_LITERALS.iter().map(|&(vk, _)| vk));
+        expected.extend(EXTENDED_LITERALS.iter().map(|&(vk, _)| vk));
         let actual: HashSet<i32> = VK_TO_USAGE.keys().copied().collect();
         assert_eq!(actual, expected);
-        assert_eq!(VK_TO_USAGE.len(), 74);
+        assert_eq!(VK_TO_USAGE.len(), 74 + EXTENDED_LITERALS.len());
     }
 
     #[test]
@@ -686,6 +791,50 @@ mod tests {
     fn unknown_usage_returns_none() {
         assert_eq!(usage_for(0x99), None);
         assert_eq!(usage_for(0x00), None);
+    }
+
+    /// 2.8.2：逗号/句号/小键盘/系统键逐条核对（用户报「标点和特殊按键转发不出去」）。
+    #[test]
+    fn extended_literal_rows() {
+        assert_eq!(EXTENDED_TABLE, EXTENDED_LITERALS);
+        for &(vk, usage) in EXTENDED_LITERALS {
+            assert_eq!(usage_for(vk), Some(usage), "vk=0x{vk:02X}");
+        }
+        // NumLock 关闭时小键盘 5 报的是 VK_CLEAR，必须与 VK_NUMPAD5 同 usage。
+        assert_eq!(usage_for(0x0C), usage_for(0x65));
+        assert_eq!(usage_for(0x0C), Some(0x5D));
+    }
+
+    /// 标点与小键盘键要真的进报告、抬起后真的清空。
+    #[test]
+    fn punctuation_and_numpad_round_trip() {
+        let mut km = Keymap::new();
+        for (vk, usage) in [
+            (0xBC, 0x36), // 逗号
+            (0xBE, 0x37), // 句号
+            (0xE2, 0x64), // 反斜杠/竖线（非美式布局）
+            (0x62, 0x5A), // 小键盘 2
+            (0x2C, 0x46), // PrintScreen
+            (0x90, 0x53), // NumLock
+        ] {
+            let (_, usages) = km.on_key(&ev(vk));
+            assert_eq!(usages, vec![usage], "vk=0x{vk:02X} 按下");
+            let (_, usages) = km.on_key(&up(vk));
+            assert!(usages.is_empty(), "vk=0x{vk:02X} 抬起后必须清空");
+        }
+        assert!(km.warnings().is_empty(), "已知键不应产生 unknown 告警");
+    }
+
+    /// 是否能转发：修饰键与表内键算能；超描述符上限的键与未知键算不能。
+    #[test]
+    fn is_forwardable_covers_modifiers_and_table_rows() {
+        assert!(is_forwardable(0xBC, 0, false));
+        assert!(is_forwardable(0xBE, 0, false));
+        assert!(is_forwardable(0x60, 0, false));
+        assert!(is_forwardable(VK_LCONTROL, 0, false));
+        assert!(is_forwardable(VK_SHIFT, 0x2A, false));
+        assert!(!is_forwardable(0xAD, 0x20, true), "音量键：HID 描述符只到 0x65");
+        assert!(!is_forwardable(0x99, 0, false));
     }
 
     // -- 修饰键 ------------------------------------------------------------

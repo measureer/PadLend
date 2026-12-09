@@ -61,7 +61,7 @@ use crate::logic::geometry::{
 };
 use crate::logic::metrics::{Metrics, NullProcessUsage, Snapshot};
 use crate::logic::state::{can_transition, State};
-use crate::tablet::keymap::{Keymap, VK_NAME_TO_CODE};
+use crate::tablet::keymap::{is_forwardable, Keymap, VK_NAME_TO_CODE};
 
 // 三处"连续失败"阈值目前共用 constants::CONSECUTIVE_WRITE_FAILURES 的数值，
 // 但语义各自独立。constants.rs 不在本批次改动范围，故在这里具名区分，
@@ -621,6 +621,14 @@ pub trait KeymapPort: Send + Sync + fmt::Debug {
     /// 该键是否原样透传给 Windows。
     fn is_passthrough(&self, event: &KeyEvent) -> bool;
 
+    /// 该键有没有可转发到平板的映射。
+    ///
+    /// 默认 true 保持替身与旧契约不变；内置键位表用真实的 usage 表回答。
+    /// 返回 false 的键**不会**被 suppress_pc 吞掉（见 `prepare_key_inner`）。
+    fn supports(&self, _event: &KeyEvent) -> bool {
+        true
+    }
+
     /// 清空按键状态（交还/急停时调用）。
     fn reset(&self);
 }
@@ -655,6 +663,10 @@ impl KeymapPort for BuiltinKeymap {
 
     fn is_passthrough(&self, event: &KeyEvent) -> bool {
         lock_mutex(&self.inner).is_passthrough(event)
+    }
+
+    fn supports(&self, event: &KeyEvent) -> bool {
+        is_forwardable(event.vk, event.scan, event.is_extended)
     }
 
     fn reset(&self) {
@@ -5797,6 +5809,13 @@ impl Router {
             Some(keymap) => keymap,
             None => return (false, None),
         };
+        if !keymap.supports(event) {
+            // 键位表没有这个键的可转发映射（音量键、F13+、部分布局的扫描键等）。
+            // 绝不能按 suppress_pc 静默吞掉：平板收不到、本机也被吞，用户只看到
+            // 「按了没反应」。放行给 PC，至少本机还有反应。
+            rdebug!("router.kbd.unmapped vk=0x{:02X}", event.vk);
+            return (false, None);
+        }
         let report = match self.keymap_report(&keymap, event) {
             Some(report) => report,
             None => return (false, None),
@@ -6879,6 +6898,8 @@ mod tests {
         report: Mutex<(u8, Vec<u8>)>,
         events: Mutex<Vec<KeyEvent>>,
         passthrough: HashSet<i32>,
+        /// 这些 VK 被当成「键位表映射不出来」；默认全部支持。
+        unsupported: Mutex<HashSet<i32>>,
         reset_calls: AtomicI32,
     }
 
@@ -6889,6 +6910,7 @@ mod tests {
                 report: Mutex::new((0, vec![4])),
                 events: Mutex::new(Vec::new()),
                 passthrough: HashSet::new(),
+                unsupported: Mutex::new(HashSet::new()),
                 reset_calls: AtomicI32::new(0),
             }
         }
@@ -6907,6 +6929,11 @@ mod tests {
         fn resets(&self) -> i32 {
             self.reset_calls.load(Ordering::SeqCst)
         }
+
+        /// 把这个 VK 标成「映射不出来」。
+        fn mark_unsupported(&self, vk: i32) {
+            lock_mutex(&self.unsupported).insert(vk);
+        }
     }
 
     impl KeymapPort for FakeKeymap {
@@ -6917,6 +6944,10 @@ mod tests {
 
         fn is_passthrough(&self, event: &KeyEvent) -> bool {
             self.passthrough.contains(&event.vk)
+        }
+
+        fn supports(&self, event: &KeyEvent) -> bool {
+            !lock_mutex(&self.unsupported).contains(&event.vk)
         }
 
         fn reset(&self) {
@@ -8355,6 +8386,40 @@ mod tests {
             rig.session.keys().last().cloned(),
             Some((2, vec![4, 5, 6, 7, 8, 9]))
         );
+    }
+
+    /// 键位表映射不出来的键不能静默吞掉（2.8.2：这类键曾在两边同时失灵）。
+    #[test]
+    fn unmapped_key_is_passed_through_not_swallowed() {
+        let rig = make_rig(test_config());
+        rig.capture_manually();
+        rig.session.clear_keys();
+        rig.keymap.mark_unsupported(0xAD);
+        assert!(
+            !rig.router.on_key(&KeyEvent::new(0xAD, 0x20, true, true)),
+            "映射不出来的键必须放行 PC"
+        );
+        assert!(rig.session.keys().is_empty(), "放行的键不得转发到平板");
+        assert!(!rig.router.on_key(&KeyEvent::new(0xAD, 0x20, true, false)));
+        assert_eq!(rig.keymap.event_count(), 0, "映射不出来的键不进键位表");
+    }
+
+    /// 内置键位表：标点 / 小键盘 / 系统键算能转发；超 HID 描述符上限的算不能。
+    #[test]
+    fn builtin_keymap_supports_punctuation_and_system_keys() {
+        let keymap = BuiltinKeymap::new(Vec::new());
+        for vk in [0xBC, 0xBE, 0xE2, 0x62, 0x2C, 0x90, 0xA2] {
+            assert!(
+                keymap.supports(&KeyEvent::new(vk, 0, false, true)),
+                "vk=0x{vk:02X} 应当能转发"
+            );
+        }
+        for vk in [0xAD, 0xB3, 0x99] {
+            assert!(
+                !keymap.supports(&KeyEvent::new(vk, 0, true, true)),
+                "vk=0x{vk:02X} 不该宣称能转发"
+            );
+        }
     }
 
     /// forward=false 时不转发但也不吞键。
