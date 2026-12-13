@@ -11,7 +11,7 @@
 //! PATH → 各种 Android SDK 默认位置），失败文案也逐字保留。
 
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -359,6 +359,11 @@ pub trait StreamChild: Send + fmt::Debug {
     fn stderr_tail(&self) -> String {
         String::new()
     }
+    /// 往子进程 stdin 写一行（交互式 adb shell 的心跳用）；写失败返回 false。
+    fn write_line(&mut self, line: &str) -> bool {
+        let _ = line;
+        false
+    }
 }
 
 /// 子进程启动抽象：生产用 [SystemRunner]，测试注入替身。
@@ -369,6 +374,13 @@ pub trait AdbRunner: Send + Sync + fmt::Debug {
     fn spawn_detached(&self, argv: &[String]) -> Result<Box<dyn ChildHandle>, RunnerError>;
     /// 后台长驻进程，stdout 逐行可读。
     fn spawn_stream(&self, argv: &[String]) -> Result<Box<dyn StreamChild>, RunnerError>;
+    /// 后台长驻进程，stdout 逐行可读且 stdin 可写（平板端看门狗的心跳通道）。
+    ///
+    /// 默认退化成 [AdbRunner::spawn_stream]：拿不到 stdin 的替身仍然能编译，
+    /// 只是 [StreamChild::write_line] 永远返回 false。
+    fn spawn_interactive(&self, argv: &[String]) -> Result<Box<dyn StreamChild>, RunnerError> {
+        self.spawn_stream(argv)
+    }
 }
 
 /// 真实子进程实现。
@@ -588,12 +600,31 @@ impl AdbRunner for SystemRunner {
     }
 
     fn spawn_stream(&self, argv: &[String]) -> Result<Box<dyn StreamChild>, RunnerError> {
+        self.spawn_piped(argv, false)
+    }
+
+    fn spawn_interactive(&self, argv: &[String]) -> Result<Box<dyn StreamChild>, RunnerError> {
+        self.spawn_piped(argv, true)
+    }
+}
+
+impl SystemRunner {
+    /// 起一个 stdout 逐行读的后台进程；interactive 时再把 stdin 接成管道。
+    fn spawn_piped(
+        &self,
+        argv: &[String],
+        interactive: bool,
+    ) -> Result<Box<dyn StreamChild>, RunnerError> {
         let Some(program) = argv.first() else {
             return Err(RunnerError::Spawn("空命令".to_string()));
         };
         let mut command = prepare_command(program, &argv[1..]);
         command
-            .stdin(Stdio::null())
+            .stdin(if interactive {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command
@@ -610,8 +641,10 @@ impl AdbRunner for SystemRunner {
             .stdout
             .take()
             .ok_or_else(|| RunnerError::Spawn("无法取到子进程 stdout".to_string()))?;
+        let stdin = if interactive { child.stdin.take() } else { None };
         Ok(Box::new(SystemStream {
             child,
+            stdin,
             stdout: std::io::BufReader::new(stdout),
             exited: None,
             stderr_tail,
@@ -688,6 +721,7 @@ impl ChildHandle for SystemChild {
 #[derive(Debug)]
 struct SystemStream {
     child: Child,
+    stdin: Option<std::process::ChildStdin>,
     stdout: std::io::BufReader<std::process::ChildStdout>,
     exited: Option<i32>,
     stderr_tail: Arc<Mutex<Vec<u8>>>,
@@ -705,6 +739,16 @@ impl Drop for SystemStream {
 }
 
 impl StreamChild for SystemStream {
+    fn write_line(&mut self, line: &str) -> bool {
+        let Some(stdin) = self.stdin.as_mut() else {
+            return false;
+        };
+        if stdin.write_all(line.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
+            return false;
+        }
+        stdin.flush().is_ok()
+    }
+
     fn next_line(&mut self) -> Option<String> {
         use std::io::BufRead;
         let mut line = String::new();
@@ -1120,6 +1164,18 @@ pub trait AdbApi: Send + Sync + fmt::Debug {
         Err(AdbError::new(
             AdbErrorCode::Unexpected,
             "adb 替身未实现 popen_shell_stream",
+        ))
+    }
+
+    /// 交互式 adb shell：stdout 逐行读、stdin 可写（平板端看门狗心跳）。
+    ///
+    /// command 会在设备上由 sh -c 执行并持续读取 stdin，每读到一行就由脚本
+    /// 自己推进心跳文件；没有 command 时就是普通交互 shell。
+    fn shell_interactive(&self, command: &str) -> Result<Box<dyn StreamChild>, AdbError> {
+        let _ = command;
+        Err(AdbError::new(
+            AdbErrorCode::Unexpected,
+            "adb 替身未实现 shell_interactive",
         ))
     }
 
@@ -1663,6 +1719,21 @@ impl Adb {
             AdbError::new(
                 AdbErrorCode::ServerStartFailed,
                 format!("无法启动 adb 流式命令: {error}"),
+            )
+        })
+    }
+
+    /// 交互式 adb shell（stdin 可写）。
+    pub fn shell_interactive(&self, command: &str) -> Result<Box<dyn StreamChild>, AdbError> {
+        let argv = if command.trim().is_empty() {
+            self.build_argv(&["shell"])?
+        } else {
+            self.build_argv(&["shell", command])?
+        };
+        self.runner.spawn_interactive(&argv).map_err(|error| {
+            AdbError::new(
+                AdbErrorCode::ServerStartFailed,
+                format!("无法启动 adb 交互式 shell: {error}"),
             )
         })
     }

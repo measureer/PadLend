@@ -2303,6 +2303,19 @@ impl Router {
 
     /// 用户主动断开设备；停止会话并禁止 supervisor 自动重连。
     pub fn disconnect_device(&self) {
+        self.disconnect_device_reason("device.disconnect");
+    }
+
+    /// 系统休眠前断开：走与用户断开相同的清理路径，但状态原因标成 power.suspend，
+    /// 恢复后由 Engine 调 [Router::connect_device] 重新接上。
+    ///
+    /// 必须让 supervisor 停下来：只清会话的话，健康检查会在系统真正睡下之前
+    /// 判定 FAULT 并自动重连，刚杀掉的 scrcpy server 又被拉起来，平板继续静音。
+    pub fn suspend_device(&self) {
+        self.disconnect_device_reason("power.suspend");
+    }
+
+    fn disconnect_device_reason(&self, reason: &str) {
         let mut events: Vec<RouterEvent> = Vec::new();
         {
             let mut inner = self.lock_inner();
@@ -2312,7 +2325,7 @@ impl Router {
             inner.device_suspended = true;
             inner.next_reconnect_at = f64::INFINITY;
             inner.reconnect_attempt = 0;
-            self.abort_capture(&mut inner, &mut events, "device.disconnect");
+            self.abort_capture(&mut inner, &mut events, reason);
             inner.facts = None;
             inner.estimator = None;
             // P1：真值只对"本次连接"有意义，断开后下次连上要重新等一份。
@@ -2328,9 +2341,9 @@ impl Router {
             }
             inner.facts = None;
             inner.estimator = None;
-            self.change_state(&mut inner, &mut events, State::Idle, "device.disconnect");
+            self.change_state(&mut inner, &mut events, State::Idle, reason);
         }
-        eprintln!("[router] router.device.disconnect");
+        eprintln!("[router] router.{reason}");
         self.dispatch(events);
     }
 
@@ -9542,6 +9555,33 @@ mod tests {
             0,
             "用户断开后不得自动重连"
         );
+    }
+
+    /// 系统休眠：同样停掉 supervisor，恢复后 connect_device 能重新接上。
+    ///
+    /// 只清会话是不够的：健康检查会在系统真正睡下之前判 FAULT 并自动重连，
+    /// 刚被杀掉的 scrcpy server 又会被拉起来，平板继续静音。
+    #[test]
+    fn suspend_stops_reconnecting_until_connect_device() {
+        let rig = make_rig(test_config());
+        rig.router.suspend_device();
+        assert_eq!(rig.router.state(), State::Idle);
+        assert!(rig.router.facts().is_none());
+        assert!(rig.session.count(&rig.session.stop_calls) >= 1);
+
+        rig.clock.advance(120.0);
+        rig.tick();
+        assert_eq!(rig.router.state(), State::Idle);
+        assert_eq!(
+            rig.session.count(&rig.session.start_calls),
+            0,
+            "休眠期间不得自动重连"
+        );
+
+        // 唤醒后由 Engine 调 connect_device 放行 supervisor。
+        rig.router.connect_device(Some("serial-2"));
+        rig.tick();
+        assert!(rig.router.facts().is_some(), "唤醒后应能重新连上");
     }
 
     /// P1：truth_seen 只对"本次连接"有效 —— 新连接、断开、换设备都要清零，

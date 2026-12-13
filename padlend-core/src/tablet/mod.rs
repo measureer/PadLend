@@ -11,3 +11,4 @@ pub mod server;
 pub mod session;
 pub mod simulated;
 pub mod uhid;
+pub mod watchdog;

@@ -33,6 +33,7 @@ import {
   cancelConnect,
   connectDevice,
   refreshDevices,
+  refreshDevicesAndLocate,
   removeLayout,
   saveConfig,
   saveLayout,
@@ -103,6 +104,28 @@ describe('动作层错误分支', () => {
       tone: 'err',
     });
     expect(state.logs[state.logs.length - 1].message).toContain('192.0.2.10:5555');
+  });
+
+  it('手动刷新先扫描、再局域网查找、最后再扫描', async () => {
+    mocks.call
+      .mockResolvedValueOnce({ devices: [], hint: '', error: '' })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({
+        devices: [{ serial: '192.0.2.10:5555', online: true }],
+        hint: '1 台设备',
+        error: '',
+      });
+
+    await refreshDevicesAndLocate();
+
+    // 第一次扫描把已知端点接回来，查找补上新端口/IP，第二次扫描让结果立刻出现在列表里。
+    expect(mocks.call.mock.calls.map(([method]) => method)).toEqual([
+      'devices.scan',
+      'devices.locate',
+      'devices.scan',
+    ]);
+    expect(useAppStore.getState().devices).toHaveLength(1);
+    expect(useAppStore.getState().busy.scan).toBe(false);
   });
 
   it('取消连接后给出提示，并把连接 busy 交给原请求收尾', async () => {

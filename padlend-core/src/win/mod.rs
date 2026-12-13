@@ -8,5 +8,6 @@ pub mod hotkeys;
 pub(crate) mod join;
 pub mod keyboard_hook;
 pub mod mask;
+pub mod power;
 pub mod process;
 pub mod rawinput;

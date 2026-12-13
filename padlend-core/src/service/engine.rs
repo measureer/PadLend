@@ -37,6 +37,7 @@ use crate::win::hotkeys::{
 use crate::win::double_tap::{parse_double_tap, DoubleTapMatcher, ModifierFamily};
 use crate::win::keyboard_hook::KeyboardHook;
 use crate::win::mask::MaskConfig;
+use crate::win::power::PowerEvents;
 
 use super::{clockfmt, diagnostics, registry, serializers};
 
@@ -55,6 +56,15 @@ const AUTO_RELOCATE_HINTS: u32 = 3;
 const WIRELESS_SCAN_BUDGET_S: f64 = 3.5;
 /// 端口扫描里单次 adb connect 握手的超时（秒）。
 const WIRELESS_SCAN_HANDSHAKE_S: f64 = 4.0;
+
+/// 手动刷新时重连已知无线端点的超时（秒）。
+///
+/// 刷新是在 UI 里等的同步操作：平板关机时每个端点都要等满超时，所以既要短，
+/// 也只能试少数几个——够接回「端口没变」的常见情况就行。
+const REFRESH_CONNECT_TIMEOUT_S: f64 = 2.5;
+
+/// 手动刷新最多尝试重连几个已知无线端点（当前配置的端点排在最前）。
+const REFRESH_CONNECT_LIMIT: usize = 2;
 
 /// `adb disconnect` 的超时（秒）。断开/退出是同步路径，宁可放过也不能卡住。
 const ADB_DISCONNECT_TIMEOUT_S: f64 = 3.0;
@@ -356,6 +366,10 @@ pub struct Engine {
     /// 连接请求代次：用户点"取消连接"时 +1，正在轮询 facts 的 devices.connect
     /// 立刻发现并返回"已取消"，不必干等 45s 超时。
     connect_epoch: AtomicU64,
+    /// 系统休眠/恢复通知（simulate 与测试不注册）。
+    power: Option<Arc<PowerEvents>>,
+    /// 本次休眠前是否真的断开过会话（恢复后据此决定要不要重连）。
+    power_suspended: AtomicBool,
 }
 
 impl std::fmt::Debug for Engine {
@@ -464,6 +478,17 @@ impl Engine {
             }),
         };
 
+        let power = if start_router && !options.simulate {
+            let events = PowerEvents::new();
+            if events.start() {
+                Some(events)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let engine = Arc::new(Engine {
             simulate: options.simulate,
             no_hooks: options.no_hooks,
@@ -498,7 +523,9 @@ impl Engine {
             facts_ready: AtomicBool::new(false),
             relocate_at: Mutex::new(None),
             relocate_misses: AtomicU32::new(0),
-        connect_epoch: AtomicU64::new(0),
+            connect_epoch: AtomicU64::new(0),
+            power,
+            power_suspended: AtomicBool::new(false),
         });
 
         engine.init_router(&cfg, engine.adb.clone())?;
@@ -1027,6 +1054,54 @@ impl Engine {
         );
     }
 
+    /// 处理一轮系统休眠/恢复事件；返回是否刚刚在休眠前收尾。
+    ///
+    /// 休眠收尾必须同步做完：系统随时会冻结进程，晚一拍就可能来不及发 adb 命令。
+    /// 恢复只负责把 supervisor 从"设备已挂起"里放出来，真正的 start() 由它自己的
+    /// 线程去做 —— 那一步可能要等平板上线几十秒，不能卡住每 500ms 一次的事实轮询。
+    fn handle_power_events(self: &Arc<Self>) -> bool {
+        let Some(power) = self.power.clone() else {
+            return false;
+        };
+        let mut suspended = false;
+        if power.take_suspend() {
+            let active = self
+                .facts
+                .lock()
+                .map(|facts| facts.is_some())
+                .unwrap_or(false)
+                || self.state() != "idle";
+            if active {
+                self.emit_log("POWER", "系统即将休眠：断开平板并还原音频与设置");
+                if let Some(router) = self.router.get() {
+                    router.suspend_device();
+                    self.power_suspended.store(true, Ordering::SeqCst);
+                    self.emit_log("POWER", "平板连接已断开，休眠期间平板恢复外放");
+                }
+            } else {
+                self.emit_log("POWER", "系统即将休眠：当前没有活动会话，无需断开");
+            }
+            suspended = true;
+        }
+        if power.take_resume() {
+            if self.power_suspended.swap(false, Ordering::SeqCst) {
+                let serial = self.config_clone().device.serial.trim().to_string();
+                self.emit_log("POWER", format!("系统已恢复：重连 {serial}"));
+                if let Some(router) = self.router.get() {
+                    let target = if serial.is_empty() {
+                        None
+                    } else {
+                        Some(serial.as_str())
+                    };
+                    router.connect_device(target);
+                }
+            } else {
+                self.emit_log("POWER", "系统已恢复：休眠前没有活动会话，保持断开");
+            }
+        }
+        suspended
+    }
+
     fn spawn_watcher(self: &Arc<Self>) {
         let weak = Arc::downgrade(self);
         let stop = self.stop.clone();
@@ -1039,6 +1114,11 @@ impl Engine {
                         break;
                     }
                     if let Some(engine) = weak.upgrade() {
+                        // 休眠/恢复通知由回调置位，真正收尾放到这个线程上做：
+                        // 回调里不能碰 adb，更不能拿锁。
+                        if engine.handle_power_events() {
+                            continue;
+                        }
                         engine.poll_facts_once();
                         // 无线调试的端口每次重开都会变：连不上时顺手在局域网里找一下，
                         // 别让会话一直重试已经失效的旧地址。
@@ -1875,13 +1955,49 @@ impl Engine {
 
     /// 一次扫描结果（`devices.scan` 用）。
     pub fn scan_devices(&self) -> (Vec<DeviceEntry>, String) {
-        match self.adb.as_ref() {
-            Some(adb) => match adb.devices() {
-                Ok(entries) => (entries, String::new()),
-                Err(err) => (Vec::new(), err.detail),
-            },
-            None => (Vec::new(), "adb 接口不可用".to_string()),
+        let Some(adb) = self.adb.as_ref() else {
+            return (Vec::new(), "adb 接口不可用".to_string());
+        };
+        let mut entries = match adb.devices() {
+            Ok(entries) => entries,
+            Err(err) => return (Vec::new(), err.detail),
+        };
+        // adb devices 只列已经建立的连接：adb server 重启、休眠唤醒、网络抖动之后，
+        // 平板其实还在网上，列表却是空的。手动刷新顺手把已知无线端点接回来，
+        // 用户就不必自己去命令行敲 adb connect。
+        if !self.simulate && self.reconnect_wireless_endpoints(adb, &entries) {
+            if let Ok(fresh) = adb.devices() {
+                entries = fresh;
+            }
         }
+        (entries, String::new())
+    }
+
+    /// 刷新设备时主动重连注册表里的无线端点；返回是否连上了新设备。
+    ///
+    /// 只重连「已知地址」：端口一般在重新打开无线调试后才会变，那种情况由
+    /// [Engine::relocate_wireless] 的发现流程负责。这里解决的是端口没变、
+    /// 只是这条 adb 连接丢了的情况。
+    fn reconnect_wireless_endpoints(&self, adb: &Arc<dyn AdbApi>, entries: &[DeviceEntry]) -> bool {
+        let current = lock(&self.config).device.serial.trim().to_string();
+        let candidates = {
+            let registry = lock(&self.registry);
+            refresh_reconnect_candidates(&registry.devices, &current, entries)
+        };
+        let mut connected = false;
+        for serial in candidates.iter().take(REFRESH_CONNECT_LIMIT) {
+            if entries
+                .iter()
+                .any(|entry| entry.online() && entry.serial.trim().eq_ignore_ascii_case(serial))
+            {
+                continue;
+            }
+            if adb.connect(serial, REFRESH_CONNECT_TIMEOUT_S).is_ok() {
+                self.emit_log("DEVICE", format!("刷新时重连无线设备：{serial}"));
+                connected = true;
+            }
+        }
+        connected
     }
 
     /// 局域网查找（`devices.locate`）：只覆盖"无线端点 → 新地址"的主路径。
@@ -1889,7 +2005,9 @@ impl Engine {
         if self.simulate {
             return self.located_snapshot();
         }
-        let (online, moved) = self.relocate_wireless(2.0, 1.0);
+        // 1.5 秒而不是 1 秒：无线调试的握手偶尔慢一拍，一次 TCP 超时就报
+        // 「在局域网里找不到这台平板」太武断（用户现场遇到的正是这种情况）。
+        let (online, moved) = self.relocate_wireless(2.0, 1.5);
         self.refresh_located_rows(&moved);
         for (old, new) in &moved {
             self.emit_log("DEVICE", format!("无线地址已更新：{old} → {new}"));
@@ -1954,13 +2072,31 @@ impl Engine {
             if !target.wireless && usb_online {
                 continue;
             }
-            let mut located = locate_discovery_target(
-                target,
-                &services,
-                &arp,
-                locate_timeout,
-                &locator::tcp_open,
-            );
+            // adb 已经连着这台设备时，它就是最硬的在线证据；不必再做一次 TCP
+            // 探测，免得刷新后明明连着却因为一次探测超时显示成「找不到」。
+            let adb_online = target.wireless
+                && live
+                    .iter()
+                    .any(|serial| serial.eq_ignore_ascii_case(target.serial.trim()));
+            let mut located = if adb_online {
+                let (ip, port) = locator::split_address(&target.serial);
+                locator::Located {
+                    status: Some(locator::LocateStatus::Online),
+                    address: target.serial.clone(),
+                    ip,
+                    port,
+                    mac: target.mac.clone(),
+                    detail: "adb 已连接（devices 在线）".to_string(),
+                }
+            } else {
+                locate_discovery_target(
+                    target,
+                    &services,
+                    &arp,
+                    locate_timeout,
+                    &locator::tcp_open,
+                )
+            };
             if allow_scan && located.address.is_empty() {
                 let mut scan_ips = target.known_ips.clone();
                 if !located.ip.is_empty() && !scan_ips.contains(&located.ip) {
@@ -2276,6 +2412,55 @@ impl Engine {
             "logs": self.snapshot_logs(),
         })
     }
+}
+
+/// 手动刷新时要尝试重连的无线端点（当前配置优先、去重、跳过已在线）。
+///
+/// 抽成自由函数是为了能单独测：候选顺序决定刷新按钮在平板离线时要等几次超时。
+fn refresh_reconnect_candidates(
+    records: &[registry::DeviceRecord],
+    current: &str,
+    entries: &[DeviceEntry],
+) -> Vec<String> {
+    let is_online = |serial: &str| {
+        entries
+            .iter()
+            .any(|entry| entry.online() && entry.serial.trim().eq_ignore_ascii_case(serial))
+    };
+    // 目标已经在线时刷新没有事可做：别再拿历史端点去 connect，否则每次进设备页
+    // 都要白等一个 2.5s 超时。配置为空（自动模式）时只要列表里有在线设备就够用。
+    if current.is_empty() {
+        if entries.iter().any(DeviceEntry::online) {
+            return Vec::new();
+        }
+    } else if is_online(current) {
+        return Vec::new();
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    for record in records {
+        for endpoint in &record.endpoints {
+            if endpoint.transport != "wifi" {
+                continue;
+            }
+            let serial = endpoint.serial.trim();
+            if serial.is_empty()
+                || !crate::logic::net::is_wireless_endpoint(serial)
+                || is_online(serial)
+                || candidates
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(serial))
+            {
+                continue;
+            }
+            candidates.push(serial.to_string());
+        }
+    }
+    // 当前配置的设备优先：用户等的就是这一台，别把时间花在历史端点上。
+    if !current.is_empty() && crate::logic::net::is_wireless_endpoint(current) {
+        candidates.retain(|known| !known.eq_ignore_ascii_case(current));
+        candidates.insert(0, current.to_string());
+    }
+    candidates
 }
 
 /// 一次自动发现的目标：注册表里的一台设备（无线端点，或只剩 USB 端点的记录）。
@@ -3023,5 +3208,47 @@ mod tests {
             &|_, _, _| true,
         );
         assert!(blank.address.is_empty());
+    }
+
+    #[test]
+    fn refresh_reconnect_candidates_prefer_current_and_skip_online() {
+        // 刷新按钮的等待时间 = 候选数 × 超时：当前设备必须排第一，
+        // 已经在 adb devices 里的端点、USB 序列号都不该再去 connect。
+        let records = vec![
+            registry::DeviceRecord {
+                endpoints: vec![
+                    registry::Endpoint::new("10.0.0.2:37000", "scan", ""),
+                    registry::Endpoint::new("USB123", "scan", ""),
+                ],
+                ..Default::default()
+            },
+            registry::DeviceRecord {
+                endpoints: vec![
+                    registry::Endpoint::new("10.0.0.9:40000", "scan", ""),
+                    registry::Endpoint::new("10.0.0.9:40001", "scan", ""),
+                ],
+                ..Default::default()
+            },
+        ];
+        let entries = vec![DeviceEntry::new("10.0.0.9:40000", "device")];
+        let candidates =
+            refresh_reconnect_candidates(&records, "10.0.0.9:40001", &entries);
+        assert_eq!(
+            candidates,
+            vec!["10.0.0.9:40001".to_string(), "10.0.0.2:37000".to_string()]
+        );
+        // 没有当前配置且列表为空时保持注册表顺序。
+        let candidates = refresh_reconnect_candidates(&records, "", &[]);
+        assert_eq!(
+            candidates,
+            vec![
+                "10.0.0.2:37000".to_string(),
+                "10.0.0.9:40000".to_string(),
+                "10.0.0.9:40001".to_string()
+            ]
+        );
+        // 目标（或自动模式下任意设备）已在线时，刷新不该再等 connect 超时。
+        assert!(refresh_reconnect_candidates(&records, "10.0.0.9:40000", &entries).is_empty());
+        assert!(refresh_reconnect_candidates(&records, "", &entries).is_empty());
     }
 }

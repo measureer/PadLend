@@ -5,7 +5,7 @@ import type { DeviceItem } from '../../api/types';
 import { Icon } from '../../components/Icon';
 import { Banner, Button, Card, EmptyState, StatusPill } from '../../components/ui';
 import { LOCATED_LABELS, formatLastSeen, presentState } from '../../lib/format';
-import { cancelConnect, connectDevice, disconnectDevice, forgetDevice, refreshDevices } from '../../lib/actions';
+import { cancelConnect, connectDevice, disconnectDevice, forgetDevice, refreshDevicesAndLocate } from '../../lib/actions';
 import { useAppStore } from '../../store/appStore';
 
 const DeviceRow = memo(function DeviceRow({ device, active, onSelect }: {
@@ -95,7 +95,7 @@ export function DevicesPage() {
         </div>
         <div className="page-actions">
           <span className="badge accent">{hint || '准备扫描…'}</span>
-          <Button icon="refresh" onClick={() => void refreshDevices()} loading={Boolean(busyScan)}>刷新设备</Button>
+          <Button icon="refresh" onClick={() => void refreshDevicesAndLocate()} loading={Boolean(busyScan)}>刷新设备</Button>
           <Button icon="add" onClick={() => openDialog('addDevice')}>添加设备</Button>
         </div>
       </div>

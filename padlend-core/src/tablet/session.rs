@@ -41,6 +41,7 @@ use crate::logic::router::{
 use crate::tablet::adb::{AdbApi, AdbError, AdbErrorCode};
 use crate::tablet::audio::{AudioRelay, AUDIO_SOCKET_POLL_S};
 use crate::tablet::server::{ScrcpyServer, KILL_PATTERN};
+use crate::tablet::watchdog::{TabletWatchdog, WatchdogConfig};
 use std::collections::VecDeque;
 
 // ---------------------------------------------------------------------------
@@ -747,6 +748,8 @@ pub struct SessionConfig {
     pub handshake_retry_timeout: f64,
     /// 退出时把 pointer_speed 还原到出厂值（force_cleanup 用）。
     pub restore_pointer_speed: i32,
+    /// 会话期间在平板上维持看门狗（PC 休眠/断电后自动释放音频）。测试默认关闭。
+    pub watchdog: bool,
 }
 
 impl Default for SessionConfig {
@@ -762,6 +765,7 @@ impl Default for SessionConfig {
             watch_orientation: true,
             handshake_retry_timeout: C::HANDSHAKE_RETRY_TIMEOUT_S,
             restore_pointer_speed: FACTORY_POINTER_SPEED,
+            watchdog: false,
         }
     }
 }
@@ -785,6 +789,7 @@ impl SessionConfig {
             watch_orientation: true,
             handshake_retry_timeout: C::HANDSHAKE_RETRY_TIMEOUT_S,
             restore_pointer_speed: config.misc.restore_pointer_speed as i32,
+            watchdog: true,
         }
     }
 }
@@ -955,6 +960,7 @@ impl SessionBuilder {
             link_stop: Mutex::new(None),
             pointer_original: Mutex::new(None),
             screen_original: Mutex::new(None),
+            watchdog: Mutex::new(None),
             self_ref: std::sync::OnceLock::new(),
         });
         let _ = core.self_ref.set(Arc::downgrade(&core));
@@ -1433,6 +1439,8 @@ struct SessionCore {
     // 待还原的原值
     pointer_original: Mutex<Option<i32>>,
     screen_original: Mutex<Option<i64>>,
+    /// 平板端异常退出兜底（PC 休眠/断电时由脚本自己清理）。
+    watchdog: Mutex<Option<TabletWatchdog>>,
 }
 
 impl fmt::Debug for SessionCore {
@@ -1619,6 +1627,53 @@ impl SessionCore {
     fn set_screen_original(&self, value: Option<i64>) {
         if let Ok(mut guard) = self.screen_original.lock() {
             *guard = value;
+        }
+    }
+
+    /// 启动（或替换）平板端看门狗；失败只记录，不影响会话。
+    fn start_watchdog(&self, adb: &Arc<dyn AdbApi>) {
+        if !self.config_snapshot().watchdog {
+            return;
+        }
+        self.stop_watchdog();
+        let pointer_speed = self
+            .pointer_original
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .map(i64::from);
+        let screen_timeout = self.screen_original.lock().ok().and_then(|guard| *guard);
+        match TabletWatchdog::start(
+            Arc::clone(adb),
+            WatchdogConfig {
+                pointer_speed,
+                screen_timeout,
+            },
+        ) {
+            Ok(watchdog) => {
+                if let Ok(mut guard) = self.watchdog.lock() {
+                    *guard = Some(watchdog);
+                }
+                eprintln!(
+                    "[tablet.session] 平板端看门狗已启动（心跳超时 {}s）",
+                    crate::tablet::watchdog::DEFAULT_TIMEOUT_S
+                );
+            }
+            Err(error) => eprintln!(
+                "[tablet.session] 平板端看门狗启动失败（不致命）: {}",
+                error.detail
+            ),
+        }
+    }
+
+    fn stop_watchdog(&self) {
+        let watchdog = self
+            .watchdog
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(watchdog) = watchdog {
+            watchdog.stop();
         }
     }
 
@@ -2133,6 +2188,8 @@ impl SessionCore {
         self.start_receiver();
         self.keep_screen_on(&device);
         mark("熄屏设置");
+        self.start_watchdog(&device);
+        mark("异常退出看门狗");
         eprintln!(
             "[tablet.session] {} serial={} size={}x{} orientation={} xscale={} pointer_speed={}",
             C::EVENT_TABLET_CONNECT,
@@ -2254,6 +2311,17 @@ impl SessionCore {
         self.connect_socket()?;
         self.create_uhid()?;
         self.start_receiver();
+        // 断线期间平板可能重启过，pointer_speed / 熄屏设置与看门狗都要重做。
+        if let Err(error) = self.ensure_pointer_speed() {
+            eprintln!(
+                "[tablet.session] 重连后 pointer_speed 复查失败（忽略）: {}",
+                error.detail()
+            );
+        }
+        if let Some(device) = self.dev_adb_clone() {
+            self.keep_screen_on(&device);
+            self.start_watchdog(&device);
+        }
         Ok(())
     }
 
@@ -3632,6 +3700,7 @@ impl SessionCore {
         }
         self.restore_pointer_speed();
         self.restore_keep_screen_on();
+        self.stop_watchdog();
         if let Some(server) = &server {
             // 第一次校验给内核一点异步摘除 UHID 的时间（短窗口），别把正常退出
             // 误判成幽灵设备；补刀之后再给完整窗口，把残余设备判实。
@@ -5561,6 +5630,3 @@ mod tests {
         assert!(!port.set_cursor_pos(1, 1));
     }
 }
-
-
-

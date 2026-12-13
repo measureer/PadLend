@@ -73,9 +73,9 @@ export async function bootstrap(): Promise<void> {
       if (theme === 'light' || theme === 'dark') applyTheme(theme);
     }
     if (data.firstRun) store().openDialog('wizard');
-    // 扫描与局域网查找并行、不阻塞首屏渲染。
-    void refreshDevices();
-    void locateDevices();
+    // 首屏不阻塞；扫描与局域网查找按刷新按钮的同一顺序跑，避免两边同时探测
+    // 同一个端点时，局域网查找先返回「找不到」把列表盖成离线。
+    void refreshDevicesAndLocate();
   } catch (error) {
     store().pushToast(`业务服务连接失败：${(error as Error).message}`, 'err');
   }
@@ -113,6 +113,27 @@ export async function locateDevices(): Promise<void> {
   } catch {
     // 局域网查找是尽力而为，失败保持原列表。
   }
+}
+
+/**
+ * 手动刷新设备。
+ *
+ * 扫描本身会把注册表里已知的无线端点接回来（端口没变、只是 adb 连接丢了的情况）；
+ * 再跑一次局域网查找补上「换了端口 / 换了 IP」的地址，最后重新扫描，让刚定位到的
+ * 设备立刻出现在列表里。三步都不抛错，刷新按钮只关心最终列表。
+ */
+export async function refreshDevicesAndLocate(): Promise<void> {
+  await refreshDevices();
+  // 扫描已经把目标设备接回来时就不必再等局域网查找：mDNS/ARP 探测在平板关机
+  // 时每个端点要等满超时，刷新按钮不该因此卡上好几秒。
+  const { config, devices } = useAppStore.getState();
+  const target = config.device.serial;
+  const targetOnline = target
+    ? devices.some((device) => device.online && device.serial === target)
+    : devices.some((device) => device.online);
+  if (targetOnline) return;
+  await locateDevices();
+  await refreshDevices();
 }
 
 export async function connectDevice(serial: string): Promise<void> {
