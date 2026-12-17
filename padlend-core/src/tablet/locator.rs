@@ -238,10 +238,8 @@ pub fn parse_mdns(lines: &[String], service: Option<&str>) -> Vec<(String, u16)>
             continue;
         }
         for (host, port) in find_ipv4_pairs(line) {
-            if port > 0 && !found.iter().any(|(item, _)| *item == host) {
-                if !found.iter().any(|(h, p)| *h == host && *p == port) {
-                    found.push((host, port));
-                }
+            if port > 0 && !found.iter().any(|(h, p)| *h == host && *p == port) {
+                found.push((host, port));
             }
         }
     }
@@ -434,7 +432,8 @@ fn run_arp() -> Option<Vec<u8>> {
     command.arg("-a");
     command.stdin(Stdio::null());
     command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
+    // stderr 不参与解析；用 null 免得子进程写满管道后在 try_wait 循环里死锁。
+    command.stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -449,6 +448,15 @@ fn run_arp() -> Option<Vec<u8>> {
         }
     };
     let stdout = child.stdout.take();
+    // 必须并发抽干 stdout：输出超过管道缓冲时子进程会阻塞在写端，永远不退出。
+    let reader = stdout.map(|mut stream| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buffer: Vec<u8> = Vec::new();
+            let _ = stream.read_to_end(&mut buffer);
+            buffer
+        })
+    });
     let deadline = std::time::Instant::now()
         + Duration::from_secs_f64(ARP_TIMEOUT_S.max(0.001));
     loop {
@@ -458,21 +466,26 @@ fn run_arp() -> Option<Vec<u8>> {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(reader) = reader {
+                        let _ = reader.join();
+                    }
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                if let Some(reader) = reader {
+                    let _ = reader.join();
+                }
                 return None;
             }
         }
     }
-    use std::io::Read;
-    let mut buffer: Vec<u8> = Vec::new();
-    if let Some(mut stream) = stdout {
-        let _ = stream.read_to_end(&mut buffer);
-    }
+    let buffer = reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
     Some(buffer)
 }
 
@@ -608,46 +621,64 @@ pub fn locate_with(
         };
     }
 
-    let mut found: Vec<(String, u16, String)> = Vec::new();
-    let mut add = |ip: &str, port_number: u16, serial: &str| {
-        if ip.is_empty() || port_number == 0 {
+    let mut found: Vec<MdnsService> = Vec::new();
+    let mut add = |item: MdnsService| {
+        if item.ip.is_empty() || item.port == 0 {
             return;
         }
-        if found
-            .iter()
-            .any(|(item, item_port, _)| item == ip && *item_port == port_number)
+        if let Some(existing) = found
+            .iter_mut()
+            .find(|other| other.ip == item.ip && other.port == item.port)
         {
+            if existing.serial.is_empty() {
+                existing.serial = item.serial;
+            }
+            if existing.model.is_empty() {
+                existing.model = item.model;
+            }
+            if existing.name.is_empty() {
+                existing.name = item.name;
+            }
+            if existing.target.is_empty() {
+                existing.target = item.target;
+            }
             return;
         }
-        found.push((ip.to_string(), port_number, serial.to_string()));
+        found.push(item);
     };
 
     if let Some(query) = services {
         for (item_ip, item_port) in parse_mdns(&query(), None) {
-            add(&item_ip, item_port, "");
+            add(MdnsService {
+                ip: item_ip,
+                port: item_port,
+                ..MdnsService::default()
+            });
         }
     }
 
     if let Some(query) = mdns_lookup {
         for item in query() {
-            add(&item.ip, item.port, &item.serial);
+            add(item);
         }
     }
 
     let wanted_hw = hardware_serial.trim().to_lowercase();
     if !wanted_hw.is_empty() {
-        if let Some((match_ip, match_port, _)) = found
+        // 统一复用 service_matches_hardware：既看 TXT serial，也看实例名里的序列号
+        // （不发 TXT 的固件），并允许重名后缀 " (2)"。
+        if let Some(service) = found
             .iter()
-            .find(|(_, _, serial)| serial.trim().to_lowercase() == wanted_hw)
+            .find(|item| service_matches_hardware(item, &wanted_hw))
             .cloned()
         {
-            if tcp(&match_ip, match_port, timeout) {
-                let formatted = format_address(&match_ip, match_port);
+            if tcp(&service.ip, service.port, timeout) {
+                let formatted = format_address(&service.ip, service.port);
                 return Located {
                     status: Some(LocateStatus::Moved),
                     address: formatted.clone(),
-                    ip: match_ip,
-                    port: match_port,
+                    ip: service.ip,
+                    port: service.port,
                     mac: normalize_mac(mac),
                     detail: format!("按硬件序列号在 mDNS 找到 {formatted}"),
                 };
@@ -657,10 +688,17 @@ pub fn locate_with(
 
     let pairs: Vec<(String, u16)> = found
         .iter()
-        .map(|(ip, port_number, _)| (ip.clone(), *port_number))
+        .map(|item| (item.ip.clone(), item.port))
         .collect();
-    let new_port = mdns_port_for(&host, &pairs);
-    if new_port != 0 && tcp(&host, new_port, timeout) {
+    // 同一 IP 可能有多个候选端口：逐个 TCP 预检，不能只试第一条。
+    let port_for = |ip: &str| -> Option<u16> {
+        pairs
+            .iter()
+            .filter(|(item_ip, _)| item_ip == ip)
+            .map(|(_, port)| *port)
+            .find(|port| tcp(ip, *port, timeout))
+    };
+    if let Some(new_port) = port_for(&host) {
         return Located {
             status: Some(LocateStatus::Moved),
             address: format_address(&host, new_port),
@@ -678,18 +716,38 @@ pub fn locate_with(
             table = query();
         }
         let moved_ip = find_ip_by_mac(&wanted_mac, &table);
-        if !moved_ip.is_empty() && moved_ip != host {
-            let moved_port = mdns_port_for(&moved_ip, &pairs);
-            if moved_port != 0 && tcp(&moved_ip, moved_port, timeout) {
+        if !moved_ip.is_empty() {
+            if moved_ip != host {
+                if let Some(moved_port) = port_for(&moved_ip) {
+                    return Located {
+                        status: Some(LocateStatus::Moved),
+                        address: format_address(&moved_ip, moved_port),
+                        ip: moved_ip.clone(),
+                        port: moved_port,
+                        mac: wanted_mac,
+                        detail: format!("IP 从 {host} 换成了 {moved_ip}，端口 {moved_port}"),
+                    };
+                }
+                if tcp(&moved_ip, 5555, timeout) {
+                    return Located {
+                        status: Some(LocateStatus::Moved),
+                        address: format_address(&moved_ip, 5555),
+                        ip: moved_ip.clone(),
+                        port: 5555,
+                        mac: wanted_mac,
+                        detail: format!("IP 从 {host} 换成了 {moved_ip}（端口 5555）"),
+                    };
+                }
                 return Located {
-                    status: Some(LocateStatus::Moved),
-                    address: format_address(&moved_ip, moved_port),
+                    status: Some(LocateStatus::NoPort),
+                    address: String::new(),
                     ip: moved_ip.clone(),
-                    port: moved_port,
+                    port: 0,
                     mac: wanted_mac,
-                    detail: format!("IP 从 {host} 换成了 {moved_ip}，端口 {moved_port}"),
+                    detail: format!("在 {moved_ip} 找到这台平板，但无线调试端口未知"),
                 };
             }
+            // 同 IP 换端口到传统 5555 时 ARP 仍命中这台设备：mDNS 没有候选端口也要试一次。
             if tcp(&moved_ip, 5555, timeout) {
                 return Located {
                     status: Some(LocateStatus::Moved),
@@ -697,17 +755,9 @@ pub fn locate_with(
                     ip: moved_ip.clone(),
                     port: 5555,
                     mac: wanted_mac,
-                    detail: format!("IP 从 {host} 换成了 {moved_ip}（端口 5555）"),
+                    detail: format!("IP 没变，无线调试端口 5555 可连接"),
                 };
             }
-            return Located {
-                status: Some(LocateStatus::NoPort),
-                address: String::new(),
-                ip: moved_ip.clone(),
-                port: 0,
-                mac: wanted_mac,
-                detail: format!("在 {moved_ip} 找到这台平板，但无线调试端口未知"),
-            };
         }
     }
 
@@ -740,7 +790,23 @@ pub fn service_matches_hardware(service: &MdnsService, hardware_serial: &str) ->
     match name.find(&needle) {
         Some(index) => {
             let rest = &name[index + needle.len()..];
-            rest.is_empty() || rest.starts_with('-') || rest.starts_with('.')
+            if rest.is_empty() || rest.starts_with('-') || rest.starts_with('.') {
+                return true;
+            }
+            // Android 17 的 mDNS 重名实例会带 " (2)" 这类后缀：
+            // adb-<序列号> (2)._adb-tls-connect._tcp。
+            let Some(after) = rest.strip_prefix(" (") else {
+                return false;
+            };
+            let Some(close) = after.find(')') else {
+                return false;
+            };
+            let digits = &after[..close];
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return false;
+            }
+            let tail = &after[close + 1..];
+            tail.is_empty() || tail.starts_with('-') || tail.starts_with('.')
         }
         None => false,
     }
@@ -1321,6 +1387,13 @@ mod tests {
         assert!(!service_matches_hardware(&without_txt, ""));
         // 序列号只是别人的前缀时不能误认（9YSGY… 不是 9YSGY…1）。
         assert!(!service_matches_hardware(&without_txt, "9ysgy2172600003"));
+        let renamed = service(
+            "10.0.0.6",
+            37826,
+            "",
+            "adb-9YSGY21726000032 (2)._adb-tls-connect._tcp",
+        );
+        assert!(service_matches_hardware(&renamed, "9ysgy21726000032"));
     }
 
     #[test]

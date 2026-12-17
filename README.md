@@ -4,7 +4,7 @@
 
 一般不需要 root，不需要在平板上安装 App，也不用装驱动。PC 端通过 adb 启动 scrcpy-server，平板通过 UHID 接收虚拟鼠标和键盘输入。
 
-当前源码版本 **2.8.0**，Apache-2.0。2.8.0 是审计修复版：修掉能永久卡死的故障（adb 读取线程无上限 join、连接期 panic 之后自动重连失效、外壳 8 秒强杀让退出清理没机会跑），会留下脏状态的故障（键盘下发失败后 PC 卡键、交还/急停后已排队的报文仍打到平板、adb server 归属误判导致退出时掐断别人的 server、孤儿遮罩误杀同机另一个实例），以及诊断包脱敏漏掉的短序列号 / IPv6 / 连字符 MAC / 大小写与正斜杠用户目录；设备页不再被「查找设备」的结果覆盖，PADLEND_SIMULATE=0 不再反而进演示模式。同时收敛重复实现（无线判定、配置校验、角落裁决、日志目录）并清掉死代码与死设置。2.7.x 修入口定位与设备列表：2.7.0 让入口沿边轴就地锚定、不再沿整条边扫动（S1）；2.7.1 修设备列表归属性：别处 adb server 留在 5037 设备表里的 offline transport 不再被当成 PadLend 的设备列出来（在线与未授权设备照旧显示）。
+当前源码版本 **2.8.7**，Apache-2.0。2.8.7 是审计修复版：修复发版脚本在 Windows PowerShell 5.1 下无法解析、README 与排障文档的多处过时说明、设备注册表合并/截断缺陷、路由器入口比例与热键锁存问题，以及一批前端交互、诊断脱敏与看门狗健壮性问题。2.8.6 起修复异常退出与无线刷新后的音频恢复；2.8.1–2.8.4 包含亮色默认主题、标点/小键盘转发补漏与穿屏限速手感修正。2.8.0 是审计修复版：修掉能永久卡死的故障（adb 读取线程无上限 join、连接期 panic 之后自动重连失效、外壳 8 秒强杀让退出清理没机会跑），会留下脏状态的故障（键盘下发失败后 PC 卡键、交还/急停后已排队的报文仍打到平板、adb server 归属误判导致退出时掐断别人的 server、孤儿遮罩误杀同机另一个实例），以及诊断包脱敏漏掉的短序列号 / IPv6 / 连字符 MAC / 大小写与正斜杠用户目录；设备页不再被「查找设备」的结果覆盖，PADLEND_SIMULATE=0 不再反而进演示模式。同时收敛重复实现（无线判定、配置校验、角落裁决、日志目录）并清掉死代码与死设置。2.7.x 修入口定位与设备列表：2.7.0 让入口沿边轴就地锚定、不再沿整条边扫动（S1）；2.7.1 修设备列表归属性：别处 adb server 留在 5037 设备表里的 offline transport 不再被当成 PadLend 的设备列出来（在线与未授权设备照旧显示）。
 2.6.x 集中修「穿屏落点与平板真实指针对不上」：2.6.0 给入口加上落点闭环（读 `dumpsys input` 的光标真值，残差大时补小报文），同时修掉关掉 USB 调试后再也发现不了无线端口；2.6.1 按设备能力分流——HarmonyOS 这类没有指针真值通道的机型回到沿边重同步，不再先甩到左上角；2.6.2 让入口、出口都先对齐真值再算落点；2.6.3 把入口穿越比例按设备实测并落盘，重启后第一次穿屏不用再猜；2.6.4 删掉手工的「入口 warp 放大」旋钮；2.6.5 修正横屏下面板坐标到逻辑坐标的换算；2.6.6 修掉手速快时的入口卡顿/瞬移与回程提前交还——入口不再在 Raw Input 线程上同步跑 dumpsys、也不再对角扫角，出口交还前用真值门控确认真的贴到边；2.6.7 试过把入口 warp 改成 16 位轴三条大报文并在入口后压位移，真机实测比 2.6.6 更差，2.6.8 已整体回退到 2.6.6 的入口行为。2.5.x 是布局与入口精度：2.5.0 允许按 10%–400% 缩放平板，并删除从未生效的「对齐方式」；2.5.1/2.5.2 修复自动入口偶发上下颠倒与 Android 指针加速导致的过冲，2.5.2 还修掉退出后自带 adb server 驻留、升级安装时文件被占用；2.5.3 让「显示全部」把桌面收到画布一半；2.5.4 修转屏后的落点与卸载残留，并把首装默认改成「不自动连接、关窗收进托盘」；2.5.5 证伪「报文也要按转屏取反」，去掉多余的旋转；2.5.6 在压线前提前刷新朝向、首连失败不再卡死。2.4.0 起首次向导只接受 USB 添加设备，「从列表移除」会先断开在线设备；2.3.0 用物理键状态看门狗修复丢抬起造成的卡键与「点两下才算一下」。2.2.0 是一次性能与延迟修复版：输入热路径去掉每事件的锁内 Win32 调用与显示器克隆，空闲心跳降频，发送线程改条件变量等待、一帧一次写，接收缓冲改游标解析，adb 命令改阻塞等待；2.1.0 是审计修复版：补齐崩溃/强杀后的清理链、Raw Input 退出挂死与钩子 UAF、布局移除落盘、配置校验、日志目录与诊断脱敏；2.0.x 修掉一批真机问题：转屏识别时灵时不灵（adb 把 `sh -c` 拆开，查询每轮超时）、接管期间转屏界面不跟随、平板越用越卡（window dump 拖死 adbd）、无线调试换端口后只能重启应用、平板掉线后界面仍显示「已连接」、指针周期性卡顿；完整记录见 [CHANGELOG](docs/CHANGELOG.md)。1.7.0 起引擎（`padlend-core`）与 Tauri 2 外壳都是 Rust，Python 实现已整体移除；1.1.0 起界面为 **Tauri 2 + React 19 + TypeScript**，不再依赖 Qt/PySide6。引擎协议与 Win32 设计见 [docs/DESIGN.md](docs/DESIGN.md)（1.0.x 时期设计稿，协议与输入链路部分仍有参考价值），遇到问题先看 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)，开发期踩坑见 [docs/PITFALLS.md](docs/PITFALLS.md)。
 
 ## 功能
@@ -29,7 +29,7 @@
 | PC | Windows 10/11 x64，需 WebView2 Runtime（Win11 通常已内置） |
 | 平板 | Android 8.0+，且 `/dev/uhid` 可写；音频转发需 Android 11+ |
 | 连接 | USB 数据线（推荐）或无线 adb |
-| 开发 | Node.js 22+、Rust 1.82+（MSVC 工具链 + Windows SDK）、WebView2 运行时 |
+| 开发 | Node.js 22+、Rust 1.82+（MSVC 工具链 + Windows SDK）、WebView2 运行时、PowerShell 7（发布脚本） |
 
 已在 Honor MagicPad 3（CGA-W00，Android 17，3200×2136）和荣耀 LIO-AN00（HarmonyOS）上验证。其他机型只要 UHID 可用，首次连接会读取真实分辨率、朝向和输入参数，不按型号写死；没有指针真值通道的机型会少一层落点校正，见[已知限制](#已知限制)。
 
@@ -129,7 +129,7 @@ keyboard:
   forward: true
   suppress_pc: true
   layout: us
-  passthrough_keys: [VK_LWIN, VK_RWIN]  # 默认这两项；语义是「只发给 PC、不发给平板」，不是「本机吞掉」
+  passthrough_keys: [VK_LWIN, VK_RWIN]  # 历史默认值；接管期 Win 键始终被强制吞掉、不受此项影响（见 PITFALLS 2.1），其它普通键列入后才只发 PC
 hotkeys:
   toggle: "Ctrl+Alt+S"
   panic: "Ctrl+Alt+Q"
@@ -212,7 +212,7 @@ PadLend/
 
 ## 从源码构建
 
-依赖：Node 22+、Rust 1.82+（引擎与外壳的 `rust-version` 均为 1.82）、MSVC 工具链 + Windows SDK、WebView2 运行时。
+依赖：Node 22+、Rust 1.82+（引擎与外壳的 `rust-version` 均为 1.82）、MSVC 工具链 + Windows SDK、WebView2 运行时、PowerShell 7（发布脚本必须用 `pwsh` 执行）。
 
 ```powershell
 npm ci
@@ -222,19 +222,19 @@ npm run dev
 # http://127.0.0.1:1420/?page=layout&theme=light
 
 # 开发期桌面应用：先编译引擎，外壳会在自身目录里找 padlend-core.exe
-powershell -ExecutionPolicy Bypass -File tools\build-core.ps1
+pwsh -File tools\build-core.ps1
 npm run tauri:dev
 ```
 
 一条命令出发布产物（编译引擎 → 前端 → Tauri 外壳 → NSIS 安装包 → 免安装 zip → SHA256）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File tools\release.ps1
+pwsh -File tools\release.ps1
 ```
 
 产物落在 `src-tauri/target/release/bundle/nsis/PadLend_<版本>_x64-setup.exe` 与 `dist/`。
 
-正式发布由 CI 完成：推送 `v*` tag 会触发 `.github/workflows/release.yml`，先校验 `package.json`、`tauri.conf.json` 与两个 `Cargo.toml` 里的版本号同 tag 一致，再跑 `cargo test` 与 `vitest`，然后用 `tools\release.ps1 -SkipTests` 出包并创建 GitHub Release。
+正式发布由 CI 完成：推送 `v*` tag 会触发 `.github/workflows/release.yml`，先校验 `package.json`、`package-lock.json`、`tauri.conf.json` 与两个 `Cargo.toml` 里的版本号同 tag 一致，再用 `tools\release.ps1` 跑完前端/引擎/外壳测试并出包、创建 GitHub Release。
 
 `vendor/scrcpy-server-v5.0.1.jar` 和 `vendor/adb/platform-tools/` 随仓库提供，校验和见 `vendor/SHA256SUMS`。adb 的查找顺序是：`PADLEND_ADB` → 内置 `vendor/adb/platform-tools/` → PATH → 常见 SDK 目录。
 
@@ -245,9 +245,9 @@ powershell -ExecutionPolicy Bypass -File tools\release.ps1
 ## 开发与验收
 
 ```powershell
-cargo test --manifest-path padlend-core\Cargo.toml   # 引擎单测 + fixture 回放（700 例，10 ignored）
+cargo test --manifest-path padlend-core\Cargo.toml   # 引擎单测 + fixture 回放（728 例，10 ignored）
 cargo test --manifest-path src-tauri\Cargo.toml      # 外壳单测（12 例，2 ignored）
-npx vitest run                                      # 前端单元与交互测试（140 例 / 27 文件）
+npx vitest run                                      # 前端单元与交互测试（144 例 / 27 文件）
 npm run build                                       # tsc --noEmit + vite build
 ```
 

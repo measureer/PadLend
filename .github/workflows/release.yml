@@ -37,9 +37,10 @@ jobs:
           $cargoShell = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $cargoCore = (Select-String -Path padlend-core/Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          $versions = @($conf.version, $cargoShell, $cargoCore, $pkg) | Select-Object -Unique
+          $lock = (Get-Content package-lock.json -Raw | ConvertFrom-Json).version
+          $versions = @($conf.version, $cargoShell, $cargoCore, $pkg, $lock) | Select-Object -Unique
           if ($versions.Count -ne 1) {
-            Write-Error "版本不一致：tauri.conf.json=$($conf.version) src-tauri/Cargo.toml=$cargoShell padlend-core/Cargo.toml=$cargoCore package.json=$pkg"
+            Write-Error "版本不一致：tauri.conf.json=$($conf.version) src-tauri/Cargo.toml=$cargoShell padlend-core/Cargo.toml=$cargoCore package.json=$pkg package-lock.json=$lock"
             exit 1
           }
           if (($env:GITHUB_REF -like 'refs/tags/*') -and ("v$($conf.version)" -ne $env:GITHUB_REF_NAME)) {
@@ -56,9 +57,10 @@ jobs:
           cargo test --manifest-path padlend-core\Cargo.toml
           npx vitest run
 
-      # 一条命令完成：前端 → 引擎 → Tauri 外壳 → NSIS 安装包 → 免安装 zip → SHA256。
+      # 一条命令完成：前端 → 引擎 → 测试（含外壳）→ Tauri 外壳 → NSIS 安装包 → 免安装 zip → SHA256。
+      # release.ps1 是无 BOM 的 UTF-8，必须由 PowerShell 7（pwsh）执行；Windows PowerShell 5.1 解析会报语法错误。
       - name: Bundle
-        run: powershell -ExecutionPolicy Bypass -File tools\release.ps1 -SkipTests
+        run: pwsh -NoProfile -File tools\release.ps1
 
       - name: Show outputs
         shell: pwsh

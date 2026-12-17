@@ -25,6 +25,7 @@ function Dialog({ current, onClose, onMeasured }: {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const timer = useRef<number | null>(null);
+  const alive = useRef(true);
 
   const stopPolling = () => {
     if (timer.current !== null) {
@@ -33,7 +34,10 @@ function Dialog({ current, onClose, onMeasured }: {
     }
   };
   // 对话框关掉/卸载时必须停掉轮询，否则后台一直打 RPC。
-  useEffect(() => stopPolling, []);
+  useEffect(() => () => {
+    alive.current = false;
+    stopPolling();
+  }, []);
 
   const begin = async () => {
     setError('');
@@ -41,11 +45,14 @@ function Dialog({ current, onClose, onMeasured }: {
     stopPolling();
     try {
       const first = await calibrateBegin();
+      if (!alive.current) return;
       setReading(first);
       setPhase('running');
       timer.current = window.setInterval(() => {
+        if (!alive.current) return;
         void calibrateState()
           .then((next) => {
+            if (!alive.current) return;
             setReading(next);
             // active=false 只有一种可能：用户交还了控制权（或链路断了）。
             if (!next.active) {
@@ -54,19 +61,22 @@ function Dialog({ current, onClose, onMeasured }: {
             }
           })
           .catch((err: unknown) => {
+            if (!alive.current) return;
             stopPolling();
             setError(err instanceof Error ? err.message : String(err));
             setPhase('done');
           });
       }, 400);
     } catch (err) {
+      if (!alive.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
+      if (alive.current) setBusy(false);
     }
   };
 
   const cancel = () => {
+    alive.current = false;
     stopPolling();
     void calibrateEnd().catch(() => undefined);
     onClose();

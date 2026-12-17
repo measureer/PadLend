@@ -85,7 +85,6 @@ pub fn run() {
             commands::open_path,
             commands::open_url,
             commands::check_update,
-            commands::service_shutdown,
             commands::quit_app,
         ])
         .on_window_event(|window, event| {

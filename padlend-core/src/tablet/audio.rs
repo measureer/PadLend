@@ -26,9 +26,8 @@ pub const AUDIO_CHANNELS: u32 = 2;
 pub const AUDIO_BITS: u32 = 16;
 /// 本机播放器监听的头部：魔数 PLAU + 采样率/声道/位深（小端）。
 ///
-/// **这是协议的唯一真源**；播放侧在 src-tauri/src/audio.rs:55-59 有一份副本
-/// （Tauri 外壳不依赖 padlend-core，仓库根也没有 workspace，无法 `use` 过来）。
-/// 改这里必须同步那边，否则播放器头校验失败直接关连接、而控制通道一切正常。
+/// **这是协议的唯一真源**；Tauri 外壳（src-tauri/src/audio.rs）直接引用这里的
+/// 常量与 AUDIO_HEADER，不再保留副本。改这里会自动同步到播放侧。
 pub const AUDIO_HEADER: [u8; 16] = build_header();
 /// 连接播放器端口的超时（秒）。
 pub const AUDIO_SINK_CONNECT_TIMEOUT_S: f64 = 2.0;
@@ -73,7 +72,6 @@ pub fn connect_sink(
 #[derive(Debug)]
 pub struct AudioRelay {
     audio: Arc<dyn SocketIo>,
-    factory: Arc<dyn SocketFactory>,
     sink: Mutex<Option<Arc<dyn SocketIo>>>,
     degraded: AtomicBool,
     bytes_forwarded: AtomicU64,
@@ -101,7 +99,6 @@ impl AudioRelay {
         }
         Arc::new(Self {
             audio,
-            factory,
             sink: Mutex::new(sink),
             degraded: AtomicBool::new(degraded),
             bytes_forwarded: AtomicU64::new(0),
@@ -150,6 +147,8 @@ impl AudioRelay {
     /// 停止转发并关闭播放器端口（幂等；不关音频 socket 本身）。
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        // 先关 sink 再 join：写入阻塞在播放器端口时，shutdown 能立刻把它唤醒。
+        self.close_sink();
         let handle = match self.thread.lock() {
             Ok(mut guard) => guard.take(),
             Err(_) => None,
@@ -160,7 +159,6 @@ impl AudioRelay {
                 join_timeout(handle, Duration::from_secs_f64(2.0));
             }
         }
-        self.close_sink();
         if let Ok(mut guard) = self.sink.lock() {
             *guard = None;
         }
@@ -225,7 +223,6 @@ impl AudioRelay {
             "{LOG} 音频转发线程结束（已转发 {} 字节）",
             self.bytes_forwarded()
         );
-        let _ = &self.factory;
     }
 }
 
@@ -491,4 +488,3 @@ mod tests {
         assert!(!relay.degraded());
     }
 }
-

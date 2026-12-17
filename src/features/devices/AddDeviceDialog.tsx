@@ -49,6 +49,7 @@ export function AddDeviceDialog() {
         <div className="field">
           <label className="field-label" htmlFor="addr">设备地址</label>
           <TextInput
+            id="addr"
             label="设备地址"
             value={address}
             onChange={(value) => { setAddress(value); setError(''); }}
@@ -60,6 +61,7 @@ export function AddDeviceDialog() {
         <div className="field">
           <label className="field-label" htmlFor="code">配对码</label>
           <TextInput
+            id="code"
             label="配对码"
             value={code}
             onChange={(value) => { setCode(value.replace(/\D/g, '').slice(0, 6)); setError(''); }}

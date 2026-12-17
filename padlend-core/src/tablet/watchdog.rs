@@ -62,8 +62,11 @@ while true; do
   now=${{up%.*}}
   last=$(cat "$HB" 2>/dev/null)
   case "$last" in
-    ''|*[!0-9]*) last=0 ;;
+    ''|*[!0-9]*) continue ;;
   esac
+  if [ "$last" -gt "$now" ]; then
+    continue
+  fi
   if [ $((now - last)) -ge {timeout} ]; then
     pkill -9 -f com.genymobile.scrcpy.Server 2>/dev/null
     pkill -9 -f com.genymobile.scrcpy.CleanUp 2>/dev/null
@@ -93,7 +96,7 @@ fn stop_remote_command() -> String {
 /// 设备上负责刷心跳的 while-read 循环。
 fn heartbeat_loop_command() -> String {
     format!(
-        "while read -r line; do read up _ < /proc/uptime; echo ${{up%.*}} > {heartbeat}; done",
+        "while read -r line; do read up _ < /proc/uptime; echo ${{up%.*}} > {heartbeat}.tmp; mv {heartbeat}.tmp {heartbeat}; done",
         heartbeat = REMOTE_HEARTBEAT
     )
 }
@@ -132,7 +135,7 @@ impl TabletWatchdog {
         let stop = Arc::new(AtomicBool::new(false));
         let heartbeat = spawn_heartbeat(Arc::clone(&stop), child);
         let boot = format!(
-            "read up _ < /proc/uptime; rm -f {hb}; echo ${{up%.*}} > {hb}; chmod 755 {script}; nohup sh {script} >/dev/null 2>&1 &",
+            "read up _ < /proc/uptime; rm -f {hb}; echo ${{up%.*}} > {hb}.tmp; mv {hb}.tmp {hb}; chmod 755 {script}; nohup sh {script} >/dev/null 2>&1 &",
             hb = REMOTE_HEARTBEAT,
             script = REMOTE_SCRIPT,
         );
@@ -288,6 +291,12 @@ mod tests {
         assert!(script.contains("settings put system pointer_speed 3"));
         assert!(script.contains("settings put system screen_off_timeout 60000"));
         assert!(script.contains("-ge 10"));
+        // 心跳文件必须原子替换；读到空/半截或未来时间要跳过，不能当 0 立即杀会话。
+        assert!(script.contains("''|*[!0-9]*) continue ;;"));
+        assert!(script.contains("[ \"$last\" -gt \"$now\" ]"));
+        let heartbeat = heartbeat_loop_command();
+        assert!(heartbeat.contains("padlend-heartbeat.tmp"));
+        assert!(heartbeat.contains("mv /data/local/tmp/padlend-heartbeat.tmp /data/local/tmp/padlend-heartbeat"));
     }
 
     #[test]

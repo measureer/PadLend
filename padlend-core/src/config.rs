@@ -832,7 +832,7 @@ impl Config {
     pub fn validate(&self) -> Vec<String> {
         match self.to_dict() {
             Ok(tree) => validate_tree(&tree),
-            Err(_) => Vec::new(),
+            Err(err) => vec![format!("配置无法校验：{err}")],
         }
     }
 
@@ -1477,24 +1477,22 @@ fn placement_tree_problems(placement: &JsonValue, prefix: &str) -> Vec<String> {
             problems.push(format!("{prefix}.edge 必须是 left/right/top/bottom"));
         }
     }
-    if let Some(scale) = tree_f64(placement.get("scale")) {
-        if !(SCALE_MIN..=SCALE_MAX).contains(&scale) {
-            problems.push(format!(
-                "{prefix}.scale 必须在 {}..={}",
-                py_float_repr(SCALE_MIN),
-                py_float_repr(SCALE_MAX)
-            ));
-        }
+    match tree_f64(placement.get("scale")) {
+        Some(scale) if (SCALE_MIN..=SCALE_MAX).contains(&scale) => {}
+        _ => problems.push(format!(
+            "{prefix}.scale 必须在 {}..={}",
+            py_float_repr(SCALE_MIN),
+            py_float_repr(SCALE_MAX)
+        )),
     }
     if let Some(corner) = placement.get("corner_priority").and_then(JsonValue::as_str) {
         if !corner.is_empty() && !PLACEMENT_EDGES.contains(&corner) {
             problems.push(format!("{prefix}.corner_priority 必须是合法边或空"));
         }
     }
-    if let Some(offset) = tree_f64(placement.get("offset")) {
-        if !(0.0..=1.0).contains(&offset) {
-            problems.push(format!("{prefix}.offset 必须在 0.0..1.0"));
-        }
+    match tree_f64(placement.get("offset")) {
+        Some(offset) if (0.0..=1.0).contains(&offset) => {}
+        _ => problems.push(format!("{prefix}.offset 必须在 0.0..1.0")),
     }
     let start = tree_i64(placement.get("span_start"));
     let end = tree_i64(placement.get("span_end"));
@@ -1557,7 +1555,13 @@ fn repair_placement(placement: &mut PlacementCfg, prefix: &str, found: &mut Vec<
         ));
         placement.corner_priority = "right".to_string();
     }
-    if !(0.0..=1.0).contains(&placement.offset) {
+    if !placement.offset.is_finite() {
+        found.push(format!(
+            "{prefix}.offset={} 非法，已回退 0.5",
+            py_float_repr(placement.offset)
+        ));
+        placement.offset = 0.5;
+    } else if !(0.0..=1.0).contains(&placement.offset) {
         found.push(format!(
             "{prefix}.offset={} 越界，已夹紧到 [0,1]",
             py_float_repr(placement.offset)
@@ -1599,10 +1603,15 @@ fn temporary_path(parent: &Path) -> PathBuf {
 ///
 /// 时间戳是 UTC（`%Y%m%d-%H%M%S`）：不能新增 `chrono` 依赖，而 `windows` crate 的
 /// `GetLocalTime` 需要未启用的 feature。格式与 Python 完全一致，只有时区不同。
-fn backup(path: &Path, reason: &str) -> Option<PathBuf> {
-    let _ = reason;
+fn backup(path: &Path, _reason: &str) -> Option<PathBuf> {
     let name = path.file_name()?.to_string_lossy();
-    let target = path.with_file_name(format!("{name}.bad-{}", timestamp_now()));
+    let base = format!("{name}.bad-{}", timestamp_now());
+    let mut target = path.with_file_name(&base);
+    let mut suffix = 2;
+    while target.exists() {
+        target = path.with_file_name(format!("{base}-{suffix}"));
+        suffix += 1;
+    }
     match fs::copy(path, &target) {
         Ok(_) => Some(target),
         Err(_) => None,
@@ -2723,6 +2732,26 @@ mod tests {
         assert_eq!(cfg.motion.gain, 1.0);
         // 修好之后 validate 不应再报 gain 越界（以前修复文案与校验结论自相矛盾）。
         assert!(!cfg.validate().contains(&"motion.gain 必须在 0.25..3.0".to_string()));
+    }
+
+    #[test]
+    fn nan_offset_is_replaced_and_reported() {
+        let (_temp, cfg) = load_text(
+            "nan-offset",
+            "version: 1\nplacement:\n  offset: .nan\n",
+        );
+        assert!(cfg
+            .issues()
+            .contains(&"placement.offset=nan 非法，已回退 0.5".to_string()));
+        assert_eq!(cfg.placement.offset, 0.5);
+        assert!(!cfg.validate().contains(&"placement.offset 必须在 0.0..1.0".to_string()));
+        // 运行态树里非有限值会落成 null，validate_tree 不能再把缺失/非数字当作合法。
+        let mut tree = Config::default().to_dict().expect("to_dict");
+        tree["placement"]["offset"] = Json::Null;
+        assert!(validate_tree(&tree).contains(&"placement.offset 必须在 0.0..1.0".to_string()));
+        let mut tree = Config::default().to_dict().expect("to_dict");
+        tree["placement"]["scale"] = Json::Null;
+        assert!(validate_tree(&tree).iter().any(|problem| problem.starts_with("placement.scale 必须在")));
     }
 
     #[test]

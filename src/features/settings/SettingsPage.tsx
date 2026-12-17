@@ -120,7 +120,10 @@ export function SettingsPage() {
   const setBanner = useAppStore((s) => s.setConfigBanner);
   const [draft, setDraft] = useState<Config>(config);
   const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
   const lastExternal = useRef(config);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
 
   useEffect(() => {
     if (config === lastExternal.current) return;
@@ -160,15 +163,23 @@ export function SettingsPage() {
   };
 
   const save = async () => {
+    if (saving) return;
     const problems = validateConfig(draft);
     if (problems.length) {
       setBanner({ tone: 'err', text: `配置未保存：${problems.join('；')}` });
       return;
     }
-    const ok = await saveConfig(settingsPatch(draft));
-    if (ok) {
-      lastExternal.current = draft;
-      setDirty(false);
+    const snapshot = draft;
+    setSaving(true);
+    try {
+      const ok = await saveConfig(settingsPatch(snapshot));
+      if (ok) {
+        lastExternal.current = snapshot;
+        // 保存期间用户又改了草稿：不能把新改动标记为已保存，交给 rebaseDraft 保留。
+        if (JSON.stringify(draftRef.current) === JSON.stringify(snapshot)) setDirty(false);
+      }
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -182,7 +193,7 @@ export function SettingsPage() {
         <div className="page-actions">
           {dirty && <span className="badge warn">有未保存的修改</span>}
           {dirty && <Button variant="ghost" icon="close" onClick={discard}>放弃修改</Button>}
-          <Button variant="primary" icon="save" onClick={() => void save()}>保存设置</Button>
+          <Button variant="primary" icon="save" loading={saving} onClick={() => void save()}>保存设置</Button>
         </div>
       </div>
 

@@ -111,8 +111,8 @@ pub fn open_url(url: String) -> Result<(), String> {
 /// 请求引擎退出；服务层所有退出路径共用这一处收尾。
 ///
 /// `Bridge::shutdown` 自身只在调用方等 1.5s（其余慢收尾在它的后台线程），但这里仍
-/// 集中成一处：RPC `service_shutdown`、`quit_app`、托盘「退出」、关窗且未开最小化
-/// 到托盘，四条路径以前各写一遍 `app.shutdown → 等退出 → 强杀`，容易漏发或超时不一致。
+/// 集中成一处：`quit_app`、托盘「退出」、关窗且未开最小化到托盘，三条路径以前各写一遍
+/// `app.shutdown → 等退出 → 强杀`，容易漏发或超时不一致。
 pub(crate) fn shutdown_bridge(bridge: &Bridge) {
     bridge.shutdown();
 }
@@ -128,13 +128,6 @@ pub(crate) fn quit_after_shutdown(app: &AppHandle, bridge: Arc<Bridge>) {
         shutdown_bridge(&bridge);
         app.exit(0);
     });
-}
-
-#[tauri::command]
-pub fn service_shutdown(bridge: State<'_, Arc<Bridge>>) {
-    // 立即返回：等待（最多 1.5s）不该占主线程；bridge 侧幂等，重复调用无害。
-    let bridge = Arc::clone(&bridge);
-    std::thread::spawn(move || shutdown_bridge(&bridge));
 }
 
 /// 真正的退出：先等 sidecar 完成 teardown，再让 Tauri 退出。

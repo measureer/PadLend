@@ -237,7 +237,12 @@ impl Endpoint {
         let mut endpoint = Self {
             serial: serial.clone(),
             host: text("host"),
-            port: data.get("port").and_then(Value::as_u64).unwrap_or(0) as u16,
+            port: data
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|value| u16::try_from(value).ok())
+                .filter(|value| *value > 0)
+                .unwrap_or(0),
             transport: text("transport"),
             source: text("source"),
             label: text("label"),
@@ -375,6 +380,12 @@ impl DeviceRecord {
 }
 
 fn merge_record(target: &mut DeviceRecord, other: DeviceRecord) {
+    // 主记录没有硬件身份而另一条有时，把身份提升过来：否则合并后只剩
+    // ep: 临时 id，下次按硬件序列号查找会再建一条记录。
+    if target.hardware_serial.is_empty() && !other.hardware_serial.is_empty() {
+        target.hardware_serial = other.hardware_serial.clone();
+        target.id = record_id(&target.hardware_serial, "");
+    }
     if target.model.is_empty() {
         target.model = other.model;
     }
@@ -471,18 +482,28 @@ impl Registry {
             });
             return registry;
         }
-        if let Some(items) = object.get("devices").and_then(Value::as_array) {
-            for item in items {
-                let Some(record) = DeviceRecord::from_dict(item) else {
-                    continue;
-                };
-                if registry.devices.iter().any(|known| known.id == record.id) {
-                    continue;
+        match object.get("devices") {
+            Some(Value::Array(items)) => {
+                for item in items {
+                    let Some(record) = DeviceRecord::from_dict(item) else {
+                        continue;
+                    };
+                    if registry.devices.iter().any(|known| known.id == record.id) {
+                        continue;
+                    }
+                    registry.devices.push(record);
+                    if registry.devices.len() >= MAX_DEVICES {
+                        break;
+                    }
                 }
-                registry.devices.push(record);
-                if registry.devices.len() >= MAX_DEVICES {
-                    break;
-                }
+            }
+            Some(Value::Null) | None => {}
+            Some(_) => {
+                registry.needs_rebuild = true;
+                registry
+                    .issues
+                    .push("设备记录格式不正确，已从空表重建".to_string());
+                return registry;
             }
         }
         // 1.5.x 及更早版本会把"同一台平板换了无线端口"存成两条记录，读入时
@@ -693,11 +714,11 @@ impl Registry {
                         });
                 if same_hw || (temporary && (same_mac || same_endpoint || same_host)) {
                     let other = self.devices.remove(cursor);
-                    if let Some(record) = self.devices.get_mut(index) {
-                        merge_record(record, other);
-                    }
                     if cursor < index {
                         index -= 1;
+                    }
+                    if let Some(record) = self.devices.get_mut(index) {
+                        merge_record(record, other);
                     }
                     continue;
                 }
@@ -810,7 +831,49 @@ impl Registry {
             }
             return Some(record.id.clone());
         }
-        if let Some(endpoint) = record.endpoints.iter_mut().find(|item| item.matches(&previous)) {
+        // 目标端点可能已经在这条记录里（另一条记录刚被合并进来，或同一记录里
+        // 本来就存着新旧两个端口）。这时把旧端点并进目标端点，而不是把旧端点
+        // 改名成 target —— 那会留下两条 serial 完全相同的端点。
+        let previous_pos = record.endpoints.iter().position(|item| item.matches(&previous));
+        let target_pos = record.endpoints.iter().position(|item| item.matches(&target));
+        if let (Some(previous_pos), Some(target_pos)) = (previous_pos, target_pos) {
+            if previous_pos != target_pos {
+                let old = record.endpoints.remove(previous_pos);
+                let target_pos = if previous_pos < target_pos {
+                    target_pos - 1
+                } else {
+                    target_pos
+                };
+                let endpoint = &mut record.endpoints[target_pos];
+                for alias in old.aliases.into_iter().chain(std::iter::once(old.serial)) {
+                    if !alias.eq_ignore_ascii_case(&target)
+                        && !endpoint.aliases.iter().any(|item| item.eq_ignore_ascii_case(&alias))
+                    {
+                        endpoint.aliases.push(alias);
+                    }
+                }
+                endpoint.aliases.truncate(MAX_ENDPOINTS);
+            }
+            if let Some(endpoint) = record.endpoints.get_mut(target_pos) {
+                if !previous.eq_ignore_ascii_case(&target)
+                    && !endpoint.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(&previous))
+                {
+                    endpoint.aliases.push(previous.clone());
+                    endpoint.aliases.truncate(MAX_ENDPOINTS);
+                }
+                let (host, port, transport) = split_endpoint(&target);
+                endpoint.serial = target.clone();
+                endpoint.host = host;
+                endpoint.port = port;
+                endpoint.transport = transport;
+                endpoint.label = endpoint_label(&target);
+                endpoint.source = source.to_string();
+                endpoint.last_ok = stamp.clone();
+                endpoint.last_seen = stamp.clone();
+                endpoint.fail_count = 0;
+                endpoint.last_error.clear();
+            }
+        } else if let Some(endpoint) = record.endpoints.iter_mut().find(|item| item.matches(&previous)) {
             let old = endpoint.serial.clone();
             if !endpoint.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(&old)) {
                 endpoint.aliases.push(old);
@@ -967,9 +1030,9 @@ impl Registry {
         if let Some(record) = self.devices.get_mut(index) {
             if let Some(endpoint) = record.endpoints.iter_mut().find(|item| item.matches(serial)) {
                 endpoint.fail_count = (endpoint.fail_count + 1).min(9_999);
-                let mut text = detail.to_string();
-                text.truncate(300);
-                endpoint.last_error = text;
+                // 按字符而不是字节截断：detail 带中文前缀，按字节 truncate 会落在
+                // 多字节字符中间直接 panic。
+                endpoint.last_error = detail.chars().take(300).collect();
                 endpoint.last_seen = clockfmt::iso_seconds();
             }
         }
@@ -1305,5 +1368,87 @@ mod tests {
         registry.upsert("10.0.0.8:5555", "", "CGA-W00", "", "", "scan");
         assert_eq!(registry.merge_duplicates(), 0);
         assert_eq!(registry.devices.len(), 2);
+    }
+
+    #[test]
+    fn mark_failure_truncates_multibyte_detail_without_panicking() {
+        let mut registry = Registry::new(temp_path("failure-utf8"));
+        registry.upsert("10.0.0.7:5555", "R58M123", "CGA-W00", "", "", "connect");
+        let detail = "硬件序列号不符：".to_string() + &"中".repeat(400);
+        registry.mark_failure("10.0.0.7:5555", &detail);
+        let endpoint = &registry.devices[0].endpoints[0];
+        assert_eq!(endpoint.fail_count, 1);
+        assert_eq!(endpoint.last_error.chars().count(), 300);
+        assert!(endpoint.last_error.starts_with("硬件序列号不符："));
+    }
+
+    #[test]
+    fn rename_endpoint_keeps_exactly_one_target_endpoint() {
+        let mut registry = Registry::new(temp_path("rename-dedupe"));
+        let id = registry
+            .upsert("10.0.0.7:1111", "R58M123", "CGA-W00", "", "", "connect")
+            .expect("应插入");
+        // 同一记录里已经同时有旧端口与新端口（例如扫描先认领了新端口）。
+        registry.upsert("10.0.0.7:2222", "R58M123", "CGA-W00", "", "", "scan");
+        let renamed = registry
+            .rename_endpoint("10.0.0.7:1111", "10.0.0.7:2222", "", "locate")
+            .expect("应改名");
+        assert_eq!(renamed, id);
+        let record = registry.find_by_id(&id).expect("记录存在");
+        assert_eq!(
+            record.endpoints.iter().filter(|endpoint| endpoint.serial == "10.0.0.7:2222").count(),
+            1,
+            "同一记录不能留下重复的 target 端点"
+        );
+        let endpoint = record.endpoint("10.0.0.7:2222").expect("目标端点");
+        assert!(endpoint.aliases.iter().any(|alias| alias == "10.0.0.7:1111"));
+    }
+
+    #[test]
+    fn rename_endpoint_promotes_hardware_identity_when_merging() {
+        let mut registry = Registry::new(temp_path("rename-promote"));
+        // 临时记录先占着旧端口，有硬件身份的记录占着新端口。
+        registry.upsert("10.0.0.7:1111", "", "CGA-W00", "", "", "scan");
+        let identity = registry
+            .upsert("10.0.0.7:2222", "R58M123", "CGA-W00", "", "", "connect")
+            .expect("应插入");
+        let renamed = registry
+            .rename_endpoint("10.0.0.7:1111", "10.0.0.7:2222", "", "locate")
+            .expect("同主机应合并");
+        assert_eq!(renamed, identity);
+        assert_eq!(registry.devices.len(), 1);
+        let record = &registry.devices[0];
+        assert_eq!(record.hardware_serial, "R58M123");
+        assert_eq!(record.id, "hw:r58m123");
+        assert_eq!(
+            record.endpoints.iter().filter(|endpoint| endpoint.serial == "10.0.0.7:2222").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn endpoint_from_dict_rejects_wrapped_port() {
+        let endpoint = Endpoint::from_dict(&json!({
+            "serial": "10.0.0.7:5555",
+            "port": 70000
+        }));
+        assert_eq!(endpoint.port, 5555);
+        let endpoint = Endpoint::from_dict(&json!({
+            "serial": "USB123",
+            "port": 70000
+        }));
+        assert_eq!(endpoint.port, 0);
+    }
+
+    #[test]
+    fn load_marks_non_array_devices_as_needing_rebuild() {
+        let path = temp_path("bad-shape");
+        let _ = fs::remove_file(&path);
+        fs::write(&path, r#"{"version":1,"devices":"oops"}"#).expect("写文件");
+        let loaded = Registry::load(path.clone());
+        assert!(loaded.devices.is_empty());
+        assert!(loaded.needs_rebuild);
+        assert!(loaded.issues.iter().any(|issue| issue.contains("格式不正确")));
+        let _ = fs::remove_file(path);
     }
 }

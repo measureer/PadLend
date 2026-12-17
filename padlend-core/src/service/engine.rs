@@ -276,7 +276,9 @@ pub struct EngineOptions {
     pub start_router: Option<bool>,
 }
 
-type FactsKey = (String, i32, i32, i32, f64);
+/// 完整设备事实：只比较 serial/尺寸/方向/xscale 会漏掉 model、pointer_speed、
+/// hardware_serial 的变化，界面与布局身份会停在旧值。
+type FactsKey = Option<DeviceFacts>;
 
 /// `--simulate` 用的无操作遮罩：不建窗、不锁光标，只记录调用次数。
 #[derive(Debug, Default)]
@@ -345,7 +347,7 @@ pub struct Engine {
     router: OnceLock<Arc<Router>>,
     logs: Mutex<VecDeque<LogEntry>>,
     facts: Mutex<Option<DeviceFacts>>,
-    facts_key: Mutex<Option<FactsKey>>,
+    facts_key: Mutex<FactsKey>,
     placement: Mutex<Option<Placement>>,
     layout_key: Mutex<Option<(String, String)>>,
     located: Mutex<BTreeMap<String, Value>>,
@@ -427,6 +429,7 @@ impl Engine {
             _ => PathBuf::from("devices.json"),
         };
         let mut registry = registry::Registry::load(&registry_path);
+        let mut save_registry = registry.needs_rebuild;
         if registry.devices.is_empty() {
             let macs: Vec<(String, String)> = cfg
                 .device
@@ -436,10 +439,13 @@ impl Engine {
                 .collect();
             if !cfg.device.known.is_empty() || !macs.is_empty() {
                 let _ = registry.import_legacy(&cfg.device.serial, &cfg.device.known, &macs);
-                let _ = registry.save();
+                save_registry = true;
             }
-        } else if registry.needs_rebuild {
-            let _ = registry.save();
+        }
+        if save_registry {
+            if let Err(err) = registry.save_checked() {
+                eprintln!("[engine] 保存设备记录失败：{err}");
+            }
         }
 
         let desktop = match DesktopAdapter::with_win32() {
@@ -742,13 +748,11 @@ impl Engine {
         let double_taps = Arc::clone(&self.double_taps);
         let matcher = Mutex::new(DoubleTapMatcher::new());
         let mut hook = KeyboardHook::new(move |event: &crate::logic::events::KeyEvent| {
+            // 抬起也要喂给匹配器，才能区分物理连按与系统自动重复的 keydown。
+            let fired = matcher.try_lock().ok().and_then(|mut state| {
+                state.feed(event.vk as u32, event.down, Instant::now())
+            });
             if event.down {
-                let fired = matcher
-                    .try_lock()
-                    .ok()
-                    .and_then(|mut state| {
-                        state.feed(event.vk as u32, event.down, Instant::now())
-                    });
                 if let Some(family) = fired {
                     let action = double_taps
                         .try_lock()
@@ -1143,15 +1147,7 @@ impl Engine {
             return;
         };
         let facts = router.facts();
-        let key = facts.as_ref().map(|facts| {
-            (
-                facts.serial.clone(),
-                facts.width,
-                facts.height,
-                facts.orientation,
-                facts.xscale,
-            )
-        });
+        let key = facts.clone();
         {
             let mut known = lock(&self.facts_key);
             if *known == key {
@@ -1546,7 +1542,12 @@ impl Engine {
     pub fn cancel_connect(&self) {
         self.connect_epoch.fetch_add(1, Ordering::SeqCst);
         if let Some(router) = self.router() {
-            router.disconnect_device();
+            // 已经正常连接且空闲时，迟到的 devices.cancel 不能把正在使用的会话断开。
+            let active_idle = router.state() == crate::logic::state::State::Idle
+                && router.facts().is_some();
+            if !active_idle {
+                router.disconnect_device();
+            }
         }
         self.emit_log("DEVICE", "连接已取消");
     }
@@ -1602,7 +1603,11 @@ impl Engine {
             {
                 let mut registry = lock(&self.registry);
                 registry.mark_failure(serial, &detail);
-                let _ = registry.save();
+                let save_error = registry.save_checked().err();
+                drop(registry);
+                if let Some(err) = save_error {
+                    self.emit_log("DEVICE", format!("保存设备记录失败：{err}"));
+                }
             }
             self.emit_log("DEVICE", format!("{serial} 身份校验失败：{detail}"));
             return false;
@@ -1641,7 +1646,7 @@ impl Engine {
             }
         }
         let source = if facts.is_some() { "connect" } else { "" };
-        let new_identity = {
+        let (new_identity, registry_error) = {
             let mut registry = lock(&self.registry);
             let Some(id) = registry.upsert(&text, &hardware, &model, mac, "", source) else {
                 return;
@@ -1656,9 +1661,12 @@ impl Engine {
                     }
                 })
                 .unwrap_or_else(|| text.clone());
-            let _ = registry.save();
-            identity
+            let error = registry.save_checked().err();
+            (identity, error)
         };
+        if let Some(err) = registry_error {
+            self.emit_log("DEVICE", format!("保存设备记录失败：{err}"));
+        }
 
         let mut layout_moved = false;
         let mut seen: Vec<String> = Vec::new();
@@ -1686,12 +1694,34 @@ impl Engine {
             }
         };
         if serial_changed || layout_moved {
-            let _ = self.save_config();
+            if let Err(err) = self.save_config() {
+                self.emit_log("CONFIG", format!("保存配置失败：{err}"));
+            }
             let value = self.config_dict().unwrap_or(Value::Null);
             self.emit(
                 "config",
                 json!({ "config": value, "issues": Value::Array(Vec::new()) }),
             );
+        }
+    }
+
+    /// 后台补写 Wi-Fi MAC：只更新仍然存在的设备记录，不切换当前设备、不复活已删除记录。
+    pub fn remember_mac(&self, serial: &str, mac: &str) {
+        let text = serial.trim();
+        let mac = mac.trim();
+        if text.is_empty() || mac.is_empty() {
+            return;
+        }
+        let save_error = {
+            let mut registry = lock(&self.registry);
+            if registry.find_by_serial(text).is_none() {
+                return;
+            }
+            let _ = registry.upsert(text, "", "", mac, "", "");
+            registry.save_checked().err()
+        };
+        if let Some(err) = save_error {
+            self.emit_log("DEVICE", format!("保存设备记录失败：{err}"));
         }
     }
 
@@ -1795,13 +1825,37 @@ impl Engine {
                 dto["locatedDetail"] = entry.get("detail").cloned().unwrap_or_else(|| json!(""));
             }
             if let Some(record) = &record {
-                if seen_ids.iter().any(|item| item == &record.id) {
-                    continue;
-                }
                 dto["lastSeen"] = json!(record.last_seen);
                 // 注册表认识的设备，界面上才该显示「已记住」（2.7.1 一并修正：
                 // 以前 scan 结果带着注册表 id 却写死 remembered=false，离线时显示成灰色 offline）。
                 dto["remembered"] = json!(true);
+                // 同一台设备可能有多个端点同时出现在 adb 列表里（例如残留的旧
+                // offline transport 排在在线无线端点之前）：在线端点应替换掉先前的
+                // 离线行，而不是被先到先得地丢掉。
+                if let Some(existing) = devices.iter().position(|item| {
+                    item.get("id").and_then(Value::as_str) == Some(record.id.as_str())
+                }) {
+                    let existing_online = devices[existing]
+                        .get("online")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let incoming_online = dto
+                        .get("online")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !(incoming_online && !existing_online) {
+                        continue;
+                    }
+                    let old_serial = devices[existing]
+                        .get("serial")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    seen_serials.retain(|item| item != &old_serial);
+                    devices[existing] = dto;
+                    seen_serials.push(serial);
+                    continue;
+                }
                 seen_ids.push(record.id.clone());
             }
             seen_serials.push(serial);
@@ -2143,8 +2197,11 @@ impl Engine {
                         "locate",
                     );
                 }
-                let _ = registry.save();
+                let save_error = registry.save_checked().err();
                 drop(registry);
+                if let Some(err) = save_error {
+                    self.emit_log("DEVICE", format!("保存设备记录失败：{err}"));
+                }
                 let owns_current = !current.is_empty()
                     && (target.record_id == current_record.clone().unwrap_or_default()
                         || target.serial == current);
@@ -2153,7 +2210,9 @@ impl Engine {
                     if config.device.serial != located.address {
                         config.device.serial = located.address.clone();
                         drop(config);
-                        let _ = self.save_config();
+                        if let Err(err) = self.save_config() {
+                            self.emit_log("CONFIG", format!("保存配置失败：{err}"));
+                        }
                         let value = self.config_dict().unwrap_or(Value::Null);
                         self.emit(
                             "config",
@@ -2329,15 +2388,17 @@ impl Engine {
         if let Some(handle) = handle {
             let _ = handle.join();
         }
-        if let Some(router) = self.router.get() {
-            router.stop();
-        }
         // A14：遮罩释放 / ClipCursor 兜底都不依赖 adb，必须排在可能耗时十几秒的
         // 会话与 adb 清理之前。以前它们排在最后，外壳 8s 超时强杀时根本没机会跑，
         // 鼠标会被锁在 1px 边条里（下一批 P1 的 show/hide 时序不受这里影响）。
         self.mask_release();
         if !self.simulate {
             crate::win::mask::unclip_on_exit();
+        }
+        // Router::stop() 会等待 supervisor 线程；supervisor 可能正卡在 session.start()
+        // 的 adb 命令里，所以必须放在上面的遮罩/裁剪兜底之后。
+        if let Some(router) = self.router.get() {
+            router.stop();
         }
         // 会话 teardown：pkill 服务端、移除 adb forward、还原 pointer_speed / 熄屏超时。
         // 之前退出只停 Router，平板上被改过的设置永远不还原（P0 兜底链空洞）。
@@ -2551,7 +2612,6 @@ fn discovery_targets(
             }
         }
     }
-    targets.truncate(registry::MAX_ENDPOINTS);
     targets
 }
 

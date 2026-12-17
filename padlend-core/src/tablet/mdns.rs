@@ -192,8 +192,12 @@ pub fn parse_txt(rdata: &[u8]) -> BTreeMap<String, String> {
     while pos < rdata.len() {
         let length = usize::from(rdata[pos]);
         pos += 1;
-        if length == 0 || pos + length > rdata.len() {
+        if length == 0 {
             continue;
+        }
+        if pos + length > rdata.len() {
+            // 长度越界说明剩余载荷已被截断：不能继续把残余字节当新的 TLV 解析。
+            break;
         }
         let text = String::from_utf8_lossy(&rdata[pos..pos + length]).into_owned();
         pos += length;
@@ -412,7 +416,6 @@ pub fn discover_service(timeout: f64, service: &str) -> Vec<MdnsService> {
     let deadline = Instant::now() + Duration::from_secs_f64(budget);
     let mut next_send = Instant::now();
     let mut found: Vec<MdnsService> = Vec::new();
-    let mut seen: Vec<(String, u16)> = Vec::new();
     let mut buffer = [0u8; 9000];
     loop {
         let now = Instant::now();
@@ -435,11 +438,25 @@ pub fn discover_service(timeout: f64, service: &str) -> Vec<MdnsService> {
         };
         let source = address.ip().to_string();
         for item in parse_response(&buffer[..size], &source) {
-            let pair = (item.ip.clone(), item.port);
-            if seen.contains(&pair) {
+            // 响应可能分开发送（先 SRV，后 TXT/A）：同端点合并补全，不丢 serial/model。
+            if let Some(existing) = found
+                .iter_mut()
+                .find(|other| other.ip == item.ip && other.port == item.port)
+            {
+                if existing.serial.is_empty() {
+                    existing.serial = item.serial;
+                }
+                if existing.model.is_empty() {
+                    existing.model = item.model;
+                }
+                if existing.name.is_empty() {
+                    existing.name = item.name;
+                }
+                if existing.target.is_empty() {
+                    existing.target = item.target;
+                }
                 continue;
             }
-            seen.push(pair);
             found.push(item);
         }
     }

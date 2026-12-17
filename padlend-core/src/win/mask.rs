@@ -342,7 +342,7 @@ fn hwnd_of(raw: isize) -> HWND {
 }
 
 /// 遮罩窗口类是否已注册：`OnceLock` 里放注册结果（0 = 成功，非 0 = Win32 错误码）。
-static WINDOW_CLASS: OnceLock<Result<(), i64>> = OnceLock::new();
+static WINDOW_CLASS: OnceLock<()> = OnceLock::new();
 
 /// 真实的 Win32 实现。
 ///
@@ -599,7 +599,10 @@ unsafe extern "system" fn mask_window_proc(
 
 /// 注册（一次）遮罩窗口类；用 `OnceLock` 代替 Python 的 `_class_lock` + `_window_proc`。
 fn ensure_window_class() -> Result<(), MaskError> {
-    let outcome = WINDOW_CLASS.get_or_init(|| unsafe {
+    if WINDOW_CLASS.get().is_some() {
+        return Ok(());
+    }
+    let outcome: Result<(), i64> = (|| unsafe {
         let instance = match GetModuleHandleW(None) {
             Ok(module) => HINSTANCE(module.0),
             Err(_) => return Err(GetLastError().0 as i64),
@@ -619,10 +622,14 @@ fn ensure_window_class() -> Result<(), MaskError> {
             }
         }
         Ok(())
-    });
+    })();
     match outcome {
-        Ok(()) => Ok(()),
-        Err(err) => Err(MaskError::RegisterClass { err: *err }),
+        Ok(()) => {
+            let _ = WINDOW_CLASS.set(());
+            Ok(())
+        }
+        // 只缓存成功：首次瞬时失败（例如模块句柄暂不可用）之后还能重试。
+        Err(err) => Err(MaskError::RegisterClass { err }),
     }
 }
 
@@ -1404,6 +1411,14 @@ impl CursorMask {
         } else {
             // 锁不住不是致命错误：遮罩仍然显示，但要留下诊断线索。
             eprintln!("[mask] ClipCursor({rect:?}) 失败，遮罩已显示但光标未锁定");
+            // Win32 ClipCursor 失败不会自动解除旧锁：立即无条件释放旧裁剪，
+            // 否则旧锁定会留到进程结束且 hide() 因 clip_owned=false 而跳过释放。
+            if public.clip_owned {
+                let released = self.shared.api.clip_cursor(None).unwrap_or(false);
+                if !released {
+                    eprintln!("[mask] 新 ClipCursor 失败后释放旧裁剪也失败");
+                }
+            }
             public.clip_owned = false;
             public.clip_rect = None;
         }

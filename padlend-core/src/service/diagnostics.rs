@@ -7,6 +7,7 @@
 //! * 报告里 `Python：x.y` 一行换成 `运行时：Rust x.y`。
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::constants as C;
@@ -293,7 +294,7 @@ impl DiagnosticsReport {
         };
         fs::create_dir_all(&target_dir).map_err(|err| format!("创建导出目录失败：{err}"))?;
         let stamp = clockfmt::Stamp::now().compact();
-        let path = target_dir.join(format!("padlend-diagnostics-{stamp}.zip"));
+        let base = format!("padlend-diagnostics-{stamp}");
 
         // 文案必须和实际写进去的文件一致：这里只放 README.txt 与 diagnostics.txt，
         // 不包含系统日志 / 崩溃日志 / 配置（Python 版才带 logs/ 与 meta.json）。
@@ -307,8 +308,27 @@ impl DiagnosticsReport {
             ("README.txt", readme.as_bytes()),
             ("diagnostics.txt", report.as_bytes()),
         ]);
-        fs::write(&path, archive).map_err(|err| format!("写诊断包失败：{err}"))?;
-        Ok(path)
+        // 同一秒内重复导出不能静默覆盖上一个文件：create_new 抢到哪个名字就用哪个。
+        let mut suffix = 1u32;
+        loop {
+            let name = if suffix == 1 {
+                format!("{base}.zip")
+            } else {
+                format!("{base}-{suffix}.zip")
+            };
+            let candidate = target_dir.join(name);
+            match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(mut file) => {
+                    file.write_all(&archive)
+                        .map_err(|err| format!("写诊断包失败：{err}"))?;
+                    return Ok(candidate);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    suffix += 1;
+                }
+                Err(err) => return Err(format!("写诊断包失败：{err}")),
+            }
+        }
     }
 }
 
@@ -531,8 +551,20 @@ fn redact_ipv4(text: &str) -> String {
         }
         if groups == 4 {
             // 数字段必须落在边界上（前面不是数字/点，后面不是数字）。
-            let before_ok = index == 0 || !(bytes[index - 1].is_ascii_digit() || bytes[index - 1] == b'.');
-            let after_ok = cursor >= bytes.len() || !(bytes[cursor].is_ascii_digit() || bytes[cursor] == b'.');
+            // 句末的 `.`（如 "ip 192.168.1.5."）只是标点，不属于地址；但如果点后还跟着
+            // 数字，那仍是更长的点分串，不能把其中一段当成 IPv4 打码。
+            let before_ok = index == 0 || {
+                let prev = bytes[index - 1];
+                !prev.is_ascii_digit()
+                    && (prev != b'.' || index < 2 || !bytes[index - 2].is_ascii_digit())
+            };
+            let after_ok = cursor >= bytes.len() || {
+                let next = bytes[cursor];
+                !next.is_ascii_digit()
+                    && (next != b'.'
+                        || cursor + 1 >= bytes.len()
+                        || !bytes[cursor + 1].is_ascii_digit())
+            };
             if before_ok && after_ok {
                 out.push_str("<IP>");
                 index = cursor;
@@ -880,6 +912,26 @@ mod tests {
     }
 
     #[test]
+    fn redact_masks_ipv4_followed_by_sentence_punctuation() {
+        let text = redact("ip 192.168.1.5. next IP.10.0.0.7 and not 1.2.3.4.5", &[]);
+        assert!(text.contains("<IP>."), "句末点应保留：{text}");
+        assert!(!text.contains("192.168.1.5"), "{text}");
+        assert!(!text.contains("10.0.0.7"), "{text}");
+        assert!(text.contains("1.2.3.4.5"), "更长的点分串不应被部分打码：{text}");
+    }
+
+    #[test]
+    fn export_does_not_overwrite_same_second_file() {
+        let dir = std::env::temp_dir().join(format!("padlend-diag-dup-{}", std::process::id()));
+        let report = build_report(&results());
+        let first = report.export(Some(&dir)).expect("第一次导出");
+        let second = report.export(Some(&dir)).expect("第二次导出");
+        assert_ne!(first, second);
+        assert!(first.exists() && second.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn redact_masks_user_dir_in_any_case_and_slash() {
         let text = redact(
             "a C:\\Users\\Alice\\AppData b c:/users/bob/x c \\\\Users\\carol\\y d /USERS/dave/z",
@@ -938,4 +990,3 @@ mod tests {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     }
 }
-

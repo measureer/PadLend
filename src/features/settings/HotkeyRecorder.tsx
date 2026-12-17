@@ -42,6 +42,8 @@ export function HotkeyRecorder({ value, label, placeholder, onChange }: HotkeyRe
       // 录制期间吞掉所有按键：否则按 Ctrl+Alt+S 会顺手触发别的动作，Esc 也会关掉窗口。
       event.preventDefault();
       event.stopPropagation();
+      // 按住修饰键产生的系统自动重复不是“第二次按下”：忽略它，否则长按 Ctrl 会误录成 Ctrl+Ctrl。
+      if (event.repeat) return;
       if (event.code === 'Escape') {
         setRecording(false);
         setHint('');

@@ -1,7 +1,6 @@
 # 故障排查
 
-> **版本提示**：本文基于 2.2.0（Rust 引擎 + Tauri 2 外壳）核对；2.3–2.5 未改变
-> 配置/日志路径、adb 与 UHID 排障步骤，仍然适用。
+> **版本提示**：本文基于 2.8.7（Rust 引擎 + Tauri 2 外壳）核对。
 >
 > 本文只保留**用户可执行**的排障步骤；开发期的根因、代码位置与回归测试见
 > [PITFALLS.md](PITFALLS.md)。
@@ -56,12 +55,11 @@
 
 ### 托盘图标不显示
 
-托盘注册失败时程序会退化成普通最小化，避免窗口“消失”。日志关键字：`tray shown: ... native_ok=... err=...`。
+当前外壳注册托盘失败时只会在 `%LOCALAPPDATA%\PadLend\shell.log` 记一条 `托盘注册失败：…`，然后继续启动主窗口，不会退化成另一种最小化模式。
 
-- `native_ok=True`：图标可能被 Windows 11 收进任务栏右下角「^」溢出区，拖到任务栏即可常驻；
-- `native_ok=False err=5`：`ERROR_ACCESS_DENIED`，进程以低完整性运行，Explorer 拒绝注册托盘图标；
-- 检查 `icacls dist\PadLend\PadLend.exe`，若带 `Low Mandatory Level`，把整个程序目录移动（不是复制）到普通目录，或重新解压到 `%LOCALAPPDATA%\Programs\` 等位置；
-- 即使没有托盘图标，主窗口仍可通过任务栏恢复，热键与诊断不受影响。
+- 先确认程序仍在运行、任务栏/主窗口正常；Windows 11 可能把图标收进任务栏右下角「^」溢出区，拖出来即可常驻；
+- 若 `shell.log` 里是拒绝访问（如 `os error 5` / `ERROR_ACCESS_DENIED`），检查安装目录是否被解压到受限位置或进程以低完整性运行，把整个程序目录重新解压到 `%LOCALAPPDATA%\Programs\` 等普通目录后再试；
+- 即使没有托盘图标，主窗口仍可通过任务栏恢复，热键与诊断不受影响；退出可用窗口关闭或任务管理器。
 
 ## 2. 连接
 
@@ -164,7 +162,7 @@ adb shell "CLASSPATH=/data/local/tmp/scrcpy-server-manual.jar app_process / com.
 ```
 
 - 先排除 jar 缺失/哈希不符（见第 1 节）；
-- 端口 1234 被占用时程序会自动尝试 1234–1244；也可手动改 `device.server_port`；
+- 会话固定使用 `device.server_port`（默认 1234），不会自动换端口；被占用时请手动改成 1024–65535 之间的空闲端口并重连；
 - 看 `adb logcat -s scrcpy`。
 
 ### E104 `FORWARD_FAILED` — adb forward 失败
@@ -210,7 +208,7 @@ adb shell dumpsys input | grep -B1 -A3 "Classes: CURSOR"
 
 - 应能看到 `PadLend Mouse`；看不到说明 UHID_CREATE 没成功（看 E102）；
 - 平板设置里确认“显示触摸/指针位置”未被关闭；
-- UHID 不可写时本来就不会有系统指针，这是降级模式，不是故障。
+- UHID 不可写时 PadLend 无法创建虚拟鼠标/键盘，平板不会出现系统指针、键鼠也无法接管；这是硬故障，不是降级模式，按 E102 检查 `/dev/uhid` 权限。
 
 ### 指针漂移/位置不准
 
@@ -258,7 +256,7 @@ adb shell dumpsys input | grep -B1 -A3 "Classes: CURSOR"
 adb shell pkill -9 -f scrcpy-server-manual.jar
 adb forward --remove tcp:1234
 adb shell settings put system pointer_speed -3
-adb shell dumpsys input | grep -c scrcpy    # 期望输出 0
+adb shell dumpsys input | grep -c -e "PadLend Mouse" -e "PadLend Keyboard"    # 期望输出 0
 ```
 
 启动时若发现上次没有写 `exit.clean`，程序会自动执行上述清理（设计 12.3）。
@@ -286,9 +284,8 @@ adb shell dumpsys input | grep -c scrcpy    # 期望输出 0
 
 ### 钩子失效（键盘突然不转发）
 
-- 低级钩子可能被系统静默卸载；程序有 30s 看门狗自动重装；
-- 看日志是否出现 `hook.failed`；
-- 保命键 `Ctrl+Alt+Q` 走 `RegisterHotKey`，不依赖钩子。
+- 低级钩子可能被系统静默卸载；当前版本的 30s 看门狗只写诊断日志 `kbd.watchdog.idle_or_mouse_only` / `hook.failed`，不会自动重装钩子，需要退出并重启 PadLend；
+- 非接管状态下的 `Ctrl+Alt+Q` 由 `RegisterHotKey` 响应；接管期间修饰键被钩子吞掉，`RegisterHotKey` 收不到，急停组合键由低级钩子内部匹配，因此钩子本身失效时请优先尝试把鼠标从平板边缘推回、使用托盘退出或重启程序。
 
 ## 7. 配置损坏 / 恢复
 

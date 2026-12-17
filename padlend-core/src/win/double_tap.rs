@@ -18,6 +18,7 @@
 //! 这里不碰 Win32，测试可以完全离线跑。
 
 use std::time::{Duration, Instant};
+use std::collections::HashSet;
 
 /// 两次按下的最大间隔。
 pub const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(400);
@@ -97,6 +98,8 @@ pub fn parse_double_tap(text: &str) -> Option<ModifierFamily> {
 pub struct DoubleTapMatcher {
     window: Duration,
     pending: Option<(ModifierFamily, Instant)>,
+    /// 当前物理按住的虚拟键：用来过滤系统自动重复的 keydown。
+    pressed: HashSet<u32>,
 }
 
 impl Default for DoubleTapMatcher {
@@ -116,20 +119,26 @@ impl DoubleTapMatcher {
         Self {
             window,
             pending: None,
+            pressed: HashSet::new(),
         }
     }
 
     /// 清掉等待状态（例如停止热键、重新读配置时）。
     pub fn reset(&mut self) {
         self.pending = None;
+        self.pressed.clear();
     }
 
     /// 喂一个按键事件；返回刚完成的「双击」。
     ///
-    /// `down == false`（抬起）不参与判定：长按 Ctrl 抬起再按下也算两次，
-    /// 与用户「连按两下」的直觉一致。
+    /// 抬起事件只更新按键是否仍按住；同键未抬起前的重复 down 是系统自动重复，
+    /// 不参与判定（否则长按 Ctrl 会被误判成 Ctrl+Ctrl）。
     pub fn feed(&mut self, vk: u32, down: bool, now: Instant) -> Option<ModifierFamily> {
         if !down {
+            self.pressed.remove(&vk);
+            return None;
+        }
+        if !self.pressed.insert(vk) {
             return None;
         }
         let Some(family) = ModifierFamily::from_vk(vk) else {
@@ -201,6 +210,7 @@ mod tests {
         let base = Instant::now();
         let mut matcher = DoubleTapMatcher::new();
         assert_eq!(matcher.feed(VK_LCONTROL, true, at(base, 0)), None);
+        assert_eq!(matcher.feed(VK_LCONTROL, false, at(base, 60)), None);
         assert_eq!(
             matcher.feed(VK_LCONTROL, true, at(base, 120)),
             Some(ModifierFamily::Ctrl)
@@ -212,6 +222,7 @@ mod tests {
         let base = Instant::now();
         let mut matcher = DoubleTapMatcher::new();
         assert_eq!(matcher.feed(VK_LCONTROL, true, at(base, 0)), None);
+        assert_eq!(matcher.feed(VK_LCONTROL, false, at(base, 50)), None);
         assert_eq!(
             matcher.feed(VK_RCONTROL, true, at(base, 100)),
             Some(ModifierFamily::Ctrl)
@@ -223,8 +234,10 @@ mod tests {
         let base = Instant::now();
         let mut matcher = DoubleTapMatcher::new();
         assert_eq!(matcher.feed(VK_LCONTROL, true, at(base, 0)), None);
+        assert_eq!(matcher.feed(VK_LCONTROL, false, at(base, 100)), None);
         // 500ms 之后再来一次：不算双击，但它成为新的第一次。
         assert_eq!(matcher.feed(VK_LCONTROL, true, at(base, 500)), None);
+        assert_eq!(matcher.feed(VK_LCONTROL, false, at(base, 550)), None);
         assert_eq!(
             matcher.feed(VK_LCONTROL, true, at(base, 600)),
             Some(ModifierFamily::Ctrl)
@@ -236,9 +249,12 @@ mod tests {
         let base = Instant::now();
         let mut matcher = DoubleTapMatcher::new();
         assert_eq!(matcher.feed(VK_LCONTROL, true, at(base, 0)), None);
+        assert_eq!(matcher.feed(VK_LCONTROL, false, at(base, 40)), None);
         // Ctrl+C：C 按下就作废，后面再按 Ctrl 不算双击。
         assert_eq!(matcher.feed(VK_C, true, at(base, 80)), None);
+        assert_eq!(matcher.feed(VK_C, false, at(base, 90)), None);
         assert_eq!(matcher.feed(VK_LCONTROL, true, at(base, 120)), None);
+        assert_eq!(matcher.feed(VK_LCONTROL, false, at(base, 160)), None);
         assert_eq!(
             matcher.feed(VK_LCONTROL, true, at(base, 200)),
             Some(ModifierFamily::Ctrl)
@@ -250,8 +266,10 @@ mod tests {
         let base = Instant::now();
         let mut matcher = DoubleTapMatcher::new();
         assert_eq!(matcher.feed(VK_LCONTROL, true, at(base, 0)), None);
+        assert_eq!(matcher.feed(VK_LCONTROL, false, at(base, 30)), None);
         // Ctrl 之后按 Alt：Ctrl 的等待作废，Alt 成为新的第一次。
         assert_eq!(matcher.feed(VK_LMENU, true, at(base, 60)), None);
+        assert_eq!(matcher.feed(VK_LMENU, false, at(base, 90)), None);
         assert_eq!(
             matcher.feed(VK_LMENU, true, at(base, 120)),
             Some(ModifierFamily::Alt)
@@ -267,6 +285,21 @@ mod tests {
         assert_eq!(matcher.feed(VK_LCONTROL, false, at(base, 60)), None);
         assert_eq!(
             matcher.feed(VK_LCONTROL, true, at(base, 90)),
+            Some(ModifierFamily::Ctrl)
+        );
+    }
+
+    #[test]
+    fn auto_repeat_down_without_key_up_does_not_fire() {
+        let base = Instant::now();
+        let mut matcher = DoubleTapMatcher::new();
+        assert_eq!(matcher.feed(VK_LCONTROL, true, at(base, 0)), None);
+        assert_eq!(matcher.feed(VK_LCONTROL, true, at(base, 100)), None);
+        assert_eq!(matcher.feed(VK_LCONTROL, true, at(base, 200)), None);
+        assert_eq!(matcher.feed(VK_LCONTROL, true, at(base, 300)), None);
+        assert_eq!(matcher.feed(VK_LCONTROL, false, at(base, 350)), None);
+        assert_eq!(
+            matcher.feed(VK_LCONTROL, true, at(base, 380)),
             Some(ModifierFamily::Ctrl)
         );
     }

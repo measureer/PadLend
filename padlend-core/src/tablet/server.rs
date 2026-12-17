@@ -390,8 +390,17 @@ impl ScrcpyServer {
     ///
     /// 返回是否出了错（远端 pkill 失败不致命，与 Python 一样只看本地回收）。
     pub fn kill(&self, timeout: f64) -> Result<(), AdbError> {
+        // 三条 pkill 共享同一个总预算：以前每条各等一个 timeout，2s 的 teardown 预算
+        // 会被拖成 6s+，超过引擎等待清理的时间。
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout.max(0.0));
         for pattern in KILL_PATTERNS {
-            self.adb.shell_ok(&["pkill", "-9", "-f", pattern], timeout);
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs_f64();
+            if remaining <= 0.0 {
+                break;
+            }
+            self.adb.shell_ok(&["pkill", "-9", "-f", pattern], remaining);
         }
         self.reap_local();
         eprintln!(
@@ -1291,4 +1300,3 @@ mod tests {
         assert_eq!(server.port(), Some(2000));
     }
 }
-

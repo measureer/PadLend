@@ -188,7 +188,9 @@ export async function fetchLatestRelease(current: string, fetcher: Fetcher = fet
       throw new Error('GitHub 接口限流，请稍后再试');
     }
     if (!response.ok) throw new Error(`GitHub 返回 HTTP ${response.status}`);
-    return buildResult(current, parseRelease(await response.json()), true);
+    const release = parseRelease(await response.json());
+    if (!release.tag) throw new Error('GitHub API 响应缺少 tag_name');
+    return buildResult(current, release, true);
   }
 
   // 详情失败只是少了说明和资产列表，版本判断照常给结论。

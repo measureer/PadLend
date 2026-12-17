@@ -70,14 +70,11 @@ if (-not (Test-Path (Join-Path $Binaries "padlend-core-$Triple.exe"))) {
 if (-not $SkipTests) {
     Invoke-Checked { cargo test --manifest-path (Join-Path $Root "padlend-core\Cargo.toml") } "引擎测试"
     Invoke-Checked { npx vitest run } "前端测试"
+    # 外壳测试依赖 frontend-dist 与 src-tauri/binaries 的 sidecar，必须排在上面两步之后。
+    Invoke-Checked { cargo test --manifest-path (Join-Path $Root "src-tauri\Cargo.toml") } "外壳测试"
 }
 
 # ---- 4. 外壳与安装器 -----------------------------------------------------
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    # 发版不能静默缺件：以失败退出，避免误以为发版已完成（安装包并没有构建）。
-    Write-Warning "本机缺少 cargo，仅完成前端与引擎测试；外壳与安装包未构建"
-    exit 1
-}
 if ($NoBundle) {
     Invoke-Checked { npx tauri build --no-bundle } "tauri build"
     Write-Step "完成（--no-bundle）"
@@ -95,15 +92,8 @@ Get-ChildItem $Dist -File | Where-Object { $_.Name -like "$AppName-*" } | ForEac
 $installerDir = Join-Path $ReleaseDir "bundle\nsis"
 # 必须按版本号挑：bundle\nsis 里会留着历史版本的安装器（1.6.0 曾把 1.6.0 的包当成新包）。
 $installers = @(Get-ChildItem $installerDir -Filter ("PadLend_" + $Version + "_*-setup.exe") -ErrorAction SilentlyContinue)
-if ($installers.Count -eq 0) {
-    $installers = @(Get-ChildItem $installerDir -Filter "PadLend_*-setup.exe" -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1)
-}
 if ($installers.Count -eq 0) { Write-Fail "没有找到 NSIS 安装器：$installerDir" }
 $installer = $installers[0]
-if ($installer.Name -notlike ("PadLend_" + $Version + "_*")) {
-    Write-Fail "安装器版本与 $Version 不符：$($installer.Name)"
-}
 Copy-Item $installer.FullName (Join-Path $Dist "$AppName-$Version-setup.exe") -Force
 Write-Step ("安装器：{0}（{1:N2} MB）" -f $installer.Name, ($installer.Length / 1MB))
 
@@ -126,6 +116,11 @@ if (Test-Path $jar) {
 $adbSrc = Join-Path $Root "vendor\adb\platform-tools"
 if (Test-Path $adbSrc) {
     Copy-Item $adbSrc (Join-Path $appDir "vendor\adb\platform-tools") -Recurse -Force
+    $adbReadme = Join-Path $Root "vendor\adb\README.md"
+    if (Test-Path $adbReadme) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $appDir "vendor\adb") | Out-Null
+        Copy-Item $adbReadme (Join-Path $appDir "vendor\adb\README.md") -Force
+    }
 }
 # 与 NSIS 版对齐（tauri.conf.json resources 同款清单）：带上 SHA256SUMS，
 # 引擎才能校验 jar 完整性（读不到时它只会静默跳过校验）；vendor\README.md

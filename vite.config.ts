@@ -32,5 +32,8 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     include: ['src/tests/**/*.test.{ts,tsx}'],
+    // 交互测试要等按需加载的懒 chunk 完成；冷启动/CI 慢机器上默认 5s 会偶发超时。
+    testTimeout: 20000,
+    hookTimeout: 20000,
   },
 } as Parameters<typeof defineConfig>[0]);

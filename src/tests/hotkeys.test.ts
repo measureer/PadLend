@@ -29,6 +29,11 @@ describe('快捷键录制与校验（与引擎 parse_combo 对齐）', () => {
     expect(keyNameFromCode('ArrowUp')).toBe('Up');
     expect(keyNameFromCode('Escape')).toBe('Escape');
     expect(keyNameFromCode('Semicolon')).toBe('Semicolon');
+    expect(keyNameFromCode('NumpadAdd')).toBe('NumpadAdd');
+    expect(keyNameFromCode('NumpadSubtract')).toBe('NumpadSubtract');
+    expect(comboFromEvent(key('NumpadAdd', { ctrl: true, alt: true }))).toBe('Ctrl+Alt+NumpadAdd');
+    expect(comboError('Ctrl+Alt+NumpadAdd')).toBe('');
+    expect(comboError('Ctrl+Alt+NumpadSubtract')).toBe('');
     // 小键盘乘号这类引擎没有的键返回 null，录制时提示换一个。
     expect(keyNameFromCode('NumpadMultiply')).toBeNull();
   });

@@ -264,16 +264,19 @@ impl Metrics {
         // 与 Python 相同：先取 CPU/内存，再取时间戳，再进锁。
         let (cpu_pct, mem_mb) = self.usage.usage();
         let now = (self.clock)();
-        let (raw_hz, send_hz, latencies, dropped, received, backlog) = {
+        let (raw_hz, send_hz, rtt_ms, latencies, dropped, received, backlog) = {
             let mut inner = self.lock();
             self.prune_locked(&mut inner, now);
             let raw_hz = inner.raw.len() as f64 / self.window_s;
             let send_hz = inner.sent.len() as f64 / self.window_s;
+            // rtt_ms 是“最近一次”样本，必须在排序前取队尾；排序后的末尾是最大值。
+            let rtt_ms = inner.latencies.back().copied();
             let mut latencies: Vec<f64> = inner.latencies.iter().copied().collect();
             latencies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
             (
                 raw_hz,
                 send_hz,
+                rtt_ms,
                 latencies,
                 inner.dropped,
                 inner.raw_total,
@@ -281,7 +284,6 @@ impl Metrics {
             )
         };
 
-        let rtt_ms = latencies.last().copied();
         let p50_ms = if latencies.is_empty() {
             None
         } else {
@@ -567,6 +569,18 @@ mod tests {
         assert_eq!(snapshot.rtt_ms, Some(299.0));
         assert_eq!(snapshot.p50_ms, Some(171.5));
         assert_eq!(snapshot.p95_ms, Some(286.2));
+    }
+
+    #[test]
+    fn rtt_reports_latest_sample_not_window_maximum() {
+        let clock = FakeClock::new(0.0);
+        let metrics = Metrics::with_clock(1.0, clock.handle()).unwrap();
+        metrics.record_latency(100.0);
+        metrics.record_latency(5.0);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.rtt_ms, Some(5.0));
+        assert_eq!(snapshot.p50_ms, Some(52.5));
+        assert_eq!(snapshot.p95_ms, Some(95.2));
     }
 
     /// Python 实跑：t=100 记 900 条，推进 1.5s 再记 3 条 → 窗口里只剩 3 条。

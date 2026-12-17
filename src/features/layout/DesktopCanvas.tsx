@@ -12,6 +12,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Desktop, DeviceFacts, Edge, Placement } from '../../api/types';
 import { removeLayout } from '../../lib/actions';
+import { layoutIdentity } from '../../lib/layout';
 import { attachViewModifiers } from './viewModifiers';
 import {
   clampScale,
@@ -311,6 +312,17 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
     if (drag && !samePlacement(drag.start, drag.placement)) onPlacementChange(drag.placement);
   }, [onPlacementChange]);
 
+  const onPointerCancel = useCallback((event: React.PointerEvent<SVGSVGElement>) => {
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    panRef.current = null;
+    dragRef.current = null;
+    setDragging(false);
+    // 系统取消拖拽（失焦/手势等）时丢弃半途吸附结果，把 DOM 预览还原到已提交摆位。
+    if (placement) preview(placement);
+  }, [placement, preview]);
+
   const closeCtx = useCallback(() => {
     setCtx(null);
     setCustomOpen(false);
@@ -354,7 +366,7 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
+        onPointerCancel={onPointerCancel}
         onContextMenu={(e) => {
           e.preventDefault();
           const rect = frameRef.current?.getBoundingClientRect();
@@ -484,9 +496,11 @@ export const DesktopCanvas = memo(function DesktopCanvas({ desktop, placement, f
           <button
             className="menu-item"
             title="删除本设备此方向的布局档，回退到全局摆位（只清预览不会保存）"
+            disabled={!layoutIdentity(facts)}
             onClick={() => {
               closeCtx();
-              void removeLayout(facts?.hardwareSerial || facts?.serial || '', facts?.orientation || '');
+              const identity = layoutIdentity(facts);
+              if (identity) void removeLayout(identity, facts?.orientation || '');
             }}
           >
             移除

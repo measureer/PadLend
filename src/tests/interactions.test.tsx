@@ -1,8 +1,10 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { configure, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import { backend } from '../api/client';
 import { useAppStore } from '../store/appStore';
+
+configure({ asyncUtilTimeout: 15000 });
 
 class ResizeObserverStub {
   observe() {}

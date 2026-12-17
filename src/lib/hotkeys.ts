@@ -62,8 +62,9 @@ const CODE_NAMES: Record<string, string> = {
   BracketRight: 'BracketRight',
   Backslash: 'Backslash',
   Quote: 'Quote',
-  NumpadAdd: 'Plus',
-  NumpadSubtract: 'Minus',
+  // 小键盘加/减是独立的 VK_ADD / VK_SUBTRACT，不能降级成主键盘 OEM 键。
+  NumpadAdd: 'NumpadAdd',
+  NumpadSubtract: 'NumpadSubtract',
 };
 
 /** 具名键（小写）—— 与引擎 vk_for_key 的具名分支一一对应。 */
@@ -73,6 +74,7 @@ const NAMED_KEYS = new Set([
   'arrowleft', 'left', 'arrowup', 'up', 'arrowright', 'right', 'arrowdown', 'down',
   'printscreen', 'insert', 'ins', 'delete', 'del', 'numlock', 'scrolllock',
   'semicolon', 'plus', 'equal', 'comma', 'minus', 'period', 'slash', 'grave',
+  'numpadadd', 'numpadsubtract',
   'bracketleft', 'backslash', 'bracketright', 'quote',
 ]);
 

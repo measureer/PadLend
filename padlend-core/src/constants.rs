@@ -153,6 +153,14 @@ pub fn config_dir() -> Result<PathBuf, ConstantsError> {
 fn config_dir_with(
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, ConstantsError> {
+    config_dir_with_app_dir(env, &app_dir())
+}
+
+/// `config_dir_with` 的可注入回退目录版本：测试绝不能让回退链写到真实的仓库根 .padlend。
+fn config_dir_with_app_dir(
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+    app_dir: &Path,
+) -> Result<PathBuf, ConstantsError> {
     if let Some(override_home) = env("PADLEND_HOME") {
         let target = expand_user(PathBuf::from(override_home));
         // Python 在这里不捕获异常：创建失败直接向上抛。
@@ -163,7 +171,7 @@ fn config_dir_with(
         return Ok(target);
     }
 
-    let app_dir = app_dir();
+    let app_dir = app_dir.to_path_buf();
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(appdata) = env("APPDATA") {
         candidates.push(PathBuf::from(appdata));
@@ -297,7 +305,7 @@ pub const RECONNECT_BACKOFF_S: [f64; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
 /// 连续写失败多少次判定链路已死。
 pub const CONSECUTIVE_WRITE_FAILURES: u32 = 3;
 
-/// 6.1.1 首连重试：40s 内每 2s 一次，然后指数退避。
+/// 6.1.1 首连重试：20s 内每 2s 一次，然后指数退避。
 pub const INITIAL_RETRY_WINDOW_S: f64 = 20.0;
 /// 首连重试间隔（秒）。
 pub const INITIAL_RETRY_INTERVAL_S: f64 = 2.0;
@@ -656,11 +664,6 @@ pub const PACKETS_PER_FRAME: usize = 4;
 /// 队列只在真正堆积时才用两倍速追，落点明显更连续。
 pub const MOVEMENT_PER_FRAME: usize = 2;
 
-/// 指针校准「顶到左上角」时一次排的报文数。
-///
-/// 每条约 -127 计数，14 条 = 1778 计数；按本机实测 ~2.9 px/计数 可推 ~5100 px，
-/// 足够顶穿 3200 长的边（PointerController 到边就夹住，多余计数不累积）。
-pub const CALIBRATION_PIN_REPORTS: usize = 14;
 /// 发送队列背压软阈值（不是硬上限）。
 pub const SEND_QUEUE_MAXLEN: usize = 64;
 
@@ -911,14 +914,14 @@ mod tests {
         assert_eq!(resolved, local.join(APP_NAME));
 
         // 两者都不可写 → 程序目录下的隐藏目录 .padlend
-        let resolved = config_dir_with(&|name| match name {
+        let fallback_app_dir = temp.path.join("app");
+        let resolved = config_dir_with_app_dir(&|name| match name {
             "APPDATA" => Some(not_a_dir.clone().into_os_string()),
             "LOCALAPPDATA" => Some(not_a_dir.clone().into_os_string()),
             _ => None,
-        })
+        }, &fallback_app_dir)
         .expect("回退到项目目录");
-        assert_eq!(resolved, app_dir().join(".padlend"));
+        assert_eq!(resolved, fallback_app_dir.join(".padlend"));
         assert!(resolved.is_dir());
-        let _ = fs::remove_dir_all(app_dir().join(".padlend"));
     }
 }

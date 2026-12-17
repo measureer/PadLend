@@ -8,15 +8,16 @@
 - 开工前先 `git status`：工作区里如果存在**本次改动之外**的未提交内容（别人的在途工作），先问用户怎么处理（提交 / 暂存 / 暂不动），不得擅自夹带提交，也不得擅自 stash 或覆盖。
 - 流程按顺序执行，任何一步失败就停下并如实报告，不得把失败当成完成：
 
-1. **递增版本号**：当前版本 patch +1（如 2.8.0 → 2.8.1），以下四处必须完全一致：
+1. **递增版本号**：当前版本 patch +1（如 2.8.0 → 2.8.1），以下五处必须完全一致（package-lock.json 根版本也参与 release.yml 校验）：
    - `package.json`
+   - `package-lock.json`（顶层与 `packages[""]` 的 version）
    - `src-tauri/tauri.conf.json`（版本准绳，构建脚本与安装器都读它）
    - `src-tauri/Cargo.toml`
    - `padlend-core/Cargo.toml`
    改完后 `src-tauri/Cargo.lock` 与 `padlend-core/Cargo.lock` 会随 cargo 自动更新，一并提交。
 2. **写 CHANGELOG**：在 `docs/CHANGELOG.md` 顶部按现有格式新增 `## [X.Y.Z] — YYYY-MM-DD` 小节，说明本次改了什么；GitHub Release 的正文直接取自这里。没有小节就发不了版。每条改动只写一句话，说清改了什么、修了什么或新增了什么功能，不展开实现细节（原因、文件位置、测试数据放 `docs/PITFALLS.md` 或提交信息里）。
 3. **跑测试**：前端 `npx vitest run`；引擎 `cargo test --manifest-path padlend-core\Cargo.toml`；改了外壳再加 `cargo test --manifest-path src-tauri\Cargo.toml`。测试失败不提交。
-4. **本地提交**：只 `git add` 本次涉及的文件（四处版本文件、两个 Cargo.lock、CHANGELOG、实际改动的文件），提交信息沿用历史风格（英文祈使句，一句话说清改了什么）。
+4. **本地提交**：只 `git add` 本次涉及的文件（五处版本文件、两个 Cargo.lock、CHANGELOG、实际改动的文件），提交信息沿用历史风格（英文祈使句，一句话说清改了什么）。
 5. **本地构建安装包**：用 PowerShell 7 执行 `pwsh -File tools\release.ps1`。构建前确认没有 PadLend / padlend-core 进程占用文件。产物在 `dist\`：
    - `PadLend-X.Y.Z-setup.exe`（NSIS 安装包）
    - `PadLend-X.Y.Z-win64.zip`（免安装）

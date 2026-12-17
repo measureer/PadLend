@@ -60,4 +60,21 @@ describe('B6-4 画布修饰键', () => {
     keydown(' ');
     expect(space.current).toBe(false);
   });
+
+  it('Space 阻止默认滚动，但焦点在按钮上时让给按钮的点击动作', () => {
+    const space = { current: false };
+    const detach = attachViewModifiers(space, { current: false }, () => undefined);
+    const onWindow = keydown(' ');
+    expect(space.current).toBe(true);
+    expect(onWindow.defaultPrevented).toBe(true);
+
+    space.current = false;
+    const button = document.createElement('button');
+    document.body.appendChild(button);
+    const onButton = keydown(' ', button);
+    expect(space.current).toBe(false);
+    expect(onButton.defaultPrevented).toBe(false);
+    button.remove();
+    detach();
+  });
 });

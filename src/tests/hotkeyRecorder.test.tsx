@@ -44,4 +44,13 @@ describe('快捷键录制控件', () => {
     expect(onChange).not.toHaveBeenCalled();
     expect(screen.getByText('Ctrl')).toBeTruthy();
   });
+
+  it('按住修饰键产生的自动重复不会被当成双击', () => {
+    const onChange = vi.fn();
+    render(<HotkeyRecorder value="Ctrl+Alt+S" label="接管 / 交还" onChange={onChange} />);
+    fireEvent.click(screen.getByRole('button', { name: /接管 \/ 交还/ }));
+    fireEvent.keyDown(window, { code: 'ControlLeft', key: 'Control', ctrlKey: true });
+    fireEvent.keyDown(window, { code: 'ControlLeft', key: 'Control', ctrlKey: true, repeat: true });
+    expect(onChange).not.toHaveBeenCalled();
+  });
 });

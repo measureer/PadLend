@@ -113,13 +113,21 @@ impl AdbError {
 /// 返回空串表示输入不可用（调用方据此给出 E101 的提示）。
 pub fn normalize_address(raw: &str) -> String {
     let mut text = raw.trim().to_string();
-    // 允许用户直接粘贴 adb 的整行输出，逐层剥掉前缀。
-    for prefix in ["adb://", "tcp://", "adb connect ", "adb pair "] {
-        if let Some(stripped) = text.strip_prefix(prefix) {
-            text = stripped.trim().to_string();
+    // 允许用户直接粘贴 adb 的整行输出（可能带引号、多层前缀）：反复去引号/剥前缀。
+    loop {
+        let before = text.clone();
+        text = text.trim().trim_matches('"').trim_matches('\'').trim().to_string();
+        let lower = text.to_ascii_lowercase();
+        for prefix in ["adb://", "tcp://", "adb connect ", "adb pair "] {
+            if lower.starts_with(prefix) {
+                text = text[prefix.len()..].trim().to_string();
+                break;
+            }
+        }
+        if text == before {
+            break;
         }
     }
-    text = text.trim_matches('"').trim_matches('\'').trim().to_string();
     let first = text.split_whitespace().next().unwrap_or_default().to_string();
     let first = first.trim_end_matches('/').to_string();
     if first.is_empty() || first.contains(char::is_whitespace) {
@@ -142,10 +150,10 @@ pub fn normalize_address(raw: &str) -> String {
         let Some(port) = rest.strip_prefix(':') else {
             return String::new();
         };
-        if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) {
-            return format!("[{host}]:{port}");
-        }
-        return String::new();
+        return match port.parse::<u32>() {
+            Ok(value) if (1..=65_535).contains(&value) => format!("[{host}]:{value}"),
+            _ => String::new(),
+        };
     }
 
     if first.matches(':').count() >= 2 {
@@ -158,10 +166,10 @@ pub fn normalize_address(raw: &str) -> String {
             if host.is_empty() {
                 return String::new();
             }
-            if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-                return String::new();
+            match port.parse::<u32>() {
+                Ok(value) if (1..=65_535).contains(&value) => format!("{host}:{value}"),
+                _ => String::new(),
             }
-            format!("{host}:{port}")
         }
         None => format!("{first}:{}", C::WIRELESS_DEFAULT_PORT),
     }
@@ -553,14 +561,9 @@ impl AdbRunner for SystemRunner {
                 }
             }
         };
-        // 只有超时路径才给 join 上限：正常退出的子进程管道必然 EOF，但 Windows 上
-        // adb 客户端拉起的 adb server 是孙进程，可能一直持有管道写端 —— 不能因为
-        // 它让 RunnerError::TimedOut 永远构造不出来（首次 devices 一超时就卡死 start）。
-        let abandon = if status.is_none() {
-            Some(Duration::from_millis(ABANDONED_READER_WAIT_MS))
-        } else {
-            None
-        };
+        // 所有路径都给 join 上限：Windows 上 adb 客户端拉起的 adb server 是孙进程，
+        // 即使客户端正常退出也可能一直持有管道写端；正常退出路径无限 join 会卡死。
+        let abandon = Some(Duration::from_millis(ABANDONED_READER_WAIT_MS));
         let stdout_bytes = join_reader(stdout, abandon);
         let stderr_bytes = join_reader(stderr, abandon);
         match status {
@@ -1573,17 +1576,21 @@ impl Adb {
         if !target.is_empty() {
             args.push(&target);
         }
-        let text = match self.run(&args, timeout, AdbErrorCode::DeviceOffline, false) {
+        let result = self.run(&args, timeout, AdbErrorCode::DeviceOffline, false);
+        let executed = result.is_ok();
+        let text = match result {
             Ok(output) => format!("{}{}", output.stdout_text(), output.stderr_text())
                 .trim()
                 .to_string(),
             Err(_) => String::new(),
         };
-        // 无论 adb 是否报错，这条连接都不该再算「由 PadLend 持有」。
-        if target.is_empty() {
-            crate::tablet::adb_links::take_all();
-        } else {
-            crate::tablet::adb_links::unmark(&target);
+        // 只有命令真正执行完才取消归属登记；超时/启动失败时保留记录，退出或下次还能重试。
+        if executed {
+            if target.is_empty() {
+                crate::tablet::adb_links::take_all();
+            } else {
+                crate::tablet::adb_links::unmark(&target);
+            }
         }
         text
     }
@@ -2096,6 +2103,11 @@ adb-AM4NBB5C23001691-xn14x2 (2)._adb-tls-connect._tcp device product:CGA-W00 mod
             ("[fd7a::1]", "[fd7a::1]:5555"),
             ("fd7a::1", "[fd7a::1]:5555"),
             ("[fd7a::1]:bad", ""),
+            ("adb connect tcp://1.2.3.4:5555", "1.2.3.4:5555"),
+            ("\"adb connect 1.2.3.4:5555\"", "1.2.3.4:5555"),
+            ("192.168.1.8:70000", ""),
+            ("192.168.1.8:0", ""),
+            ("[fd7a::1]:70000", ""),
         ];
         for (raw, expected) in cases {
             assert_eq!(normalize_address(raw), expected, "raw={raw:?}");

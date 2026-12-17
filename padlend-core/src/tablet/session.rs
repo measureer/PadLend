@@ -194,13 +194,6 @@ const ORIENTATION_BACKOFF_MAX_S: f64 = 30.0;
 const CANDIDATE_PROBE_TIMEOUT_S: f64 = 0.6;
 /// 候选地址 adb connect 超时（秒）。
 const CANDIDATE_CONNECT_TIMEOUT_S: f64 = 4.0;
-/// 旧版朝向监听脚本（1.x 时代在平板上常驻一条 adb shell 循环）。
-///
-/// 2.0.2 起不再使用：改成 PC 侧按 ORIENTATION_POLL_S 跑一次 ORIENTATION_VIEWPORT_SH。
-/// 代码里没有任何调用者；保留是因为 docs/PITFALLS.md 第 24.3 节直接引用这个名字
-/// 作历史说明（「带 grep -m1 的版本从 1.7 起就没人用了」）。
-pub const ORIENTATION_SCRIPT: &str = "while true; do dumpsys input 2>/dev/null | grep -m1 'Viewport.*orientation='; sleep 1; done";
-
 /// 朝向查询：跑一次 `dumpsys input`，从 InputDispatcher 的 Viewport 行里取 orientation=。
 ///
 /// 2.0.2 用的是 `dumpsys window displays | grep mDisplayRotation`，看着「输出只有
@@ -2065,6 +2058,9 @@ impl SessionCore {
                 }
                 self.sock_broken.store(false, Ordering::SeqCst);
                 self.failures.store(0, Ordering::SeqCst);
+                self.link_ok.store(true, Ordering::SeqCst);
+                self.pointer_ok.store(true, Ordering::SeqCst);
+                self.set_last_error("");
                 self.start_flusher();
                 self.start_orientation_watch();
                 self.start_link_watch();
@@ -2190,6 +2186,9 @@ impl SessionCore {
         mark("熄屏设置");
         self.start_watchdog(&device);
         mark("异常退出看门狗");
+        // 取消检查点之后还有多条可能耗时的 adb 命令：并发 stop() 已置 closing 时
+        // 不能返回成功让 Router 以为会话可用，交给 start() 的 Err 分支统一 teardown。
+        self.ensure_starting("完成前")?;
         eprintln!(
             "[tablet.session] {} serial={} size={}x{} orientation={} xscale={} pointer_speed={}",
             C::EVENT_TABLET_CONNECT,
@@ -2308,7 +2307,17 @@ impl SessionCore {
         server.push_if_needed()?;
         server.spawn()?;
         server.forward()?;
-        self.connect_socket()?;
+        if let Err(error) = self.connect_socket() {
+            if !self.audio_active.load(Ordering::SeqCst) {
+                return Err(error);
+            }
+            eprintln!(
+                "[tablet.session] 重连音频通道不可用，回退为仅控制通道: {}",
+                error.detail()
+            );
+            self.restart_without_audio()?;
+            self.connect_socket()?;
+        }
         self.create_uhid()?;
         self.start_receiver();
         // 断线期间平板可能重启过，pointer_speed / 熄屏设置与看门狗都要重做。
@@ -2322,6 +2331,9 @@ impl SessionCore {
             self.keep_screen_on(&device);
             self.start_watchdog(&device);
         }
+        self.link_ok.store(true, Ordering::SeqCst);
+        self.pointer_ok.store(true, Ordering::SeqCst);
+        self.set_last_error("");
         Ok(())
     }
 
@@ -2785,7 +2797,9 @@ impl SessionCore {
                         )));
                     }
                     eprintln!("[tablet.session] 服务端尚未就绪，重试{label}握手: {message}");
-                    self.sleeper.sleep(C::HANDSHAKE_RETRY_INTERVAL_S);
+                    if self.closing_wait(C::HANDSHAKE_RETRY_INTERVAL_S) {
+                        return Err(SessionError::handshake("启动已取消"));
+                    }
                 }
             }
         }
@@ -2867,7 +2881,7 @@ impl SessionCore {
                 *guard = Some(relay.clone());
             }
             if relay.degraded() {
-                eprintln!("[tablet.session] 音频播放器不可用，本次连接只保留控制通道");
+                eprintln!("[tablet.session] 音频播放器不可用，本次静音排空音频（键鼠控制不受影响）");
             }
         }
         eprintln!(
@@ -3178,13 +3192,15 @@ impl SessionCore {
                 let count = self.failures.fetch_add(1, Ordering::SeqCst) + 1;
                 self.set_last_error(&format!("socket 写失败: {error}"));
                 eprintln!("[tablet.session] socket 写失败（连续 {count} 次）: {error}");
+                if raise_on_broken {
+                    // UHID_CREATE 这类关键报文一次都不能丢：丢一条就会创建出半个设备，
+                    // 后续流量看似健康但平板没有鼠标/键盘。
+                    return Err(SessionError::SocketBroken(format!(
+                        "写失败（连续 {count} 次）"
+                    )));
+                }
                 if count >= C::CONSECUTIVE_WRITE_FAILURES {
                     self.sock_broken.store(true, Ordering::SeqCst);
-                    if raise_on_broken {
-                        return Err(SessionError::SocketBroken(format!(
-                            "连续 {count} 次写失败"
-                        )));
-                    }
                 }
                 Ok(false)
             }
@@ -3506,7 +3522,7 @@ impl SessionCore {
 
     /// adb 心跳线程：一条 `echo` 探活，另外每 10s 复查一次 pointer_speed。
     fn link_loop(&self, device: Arc<dyn AdbApi>, stop: Arc<AtomicBool>) {
-        let mut last_pointer = Instant::now() - Duration::from_secs(60);
+        let mut last_pointer: Option<Instant> = None;
         while !stop.load(Ordering::SeqCst) {
             // 心跳只是等下一轮探活，不参与朝向唤醒（None）。
             if self.sleep_interruptible(LINK_PROBE_INTERVAL_S, &stop, None) {
@@ -3522,10 +3538,10 @@ impl SessionCore {
             if !ok {
                 continue;
             }
-            if last_pointer.elapsed().as_secs_f64() < C::POINTER_SPEED_POLL_S {
+            if last_pointer.is_some_and(|at| at.elapsed().as_secs_f64() < C::POINTER_SPEED_POLL_S) {
                 continue;
             }
-            last_pointer = Instant::now();
+            last_pointer = Some(Instant::now());
             let restored = self.ensure_pointer_speed().unwrap_or(false);
             self.pointer_ok.store(restored, Ordering::SeqCst);
         }
@@ -3666,13 +3682,16 @@ impl SessionCore {
             .map(|server| server.proc_alive())
             .unwrap_or(false);
         let socket_ok = self.socket_ok();
-        let uptime = self
-            .started_at
-            .lock()
-            .ok()
-            .and_then(|guard| *guard)
-            .map(|instant| instant.elapsed().as_secs_f64())
-            .unwrap_or(0.0);
+        let uptime = if self.started.load(Ordering::SeqCst) {
+            self.started_at
+                .lock()
+                .ok()
+                .and_then(|guard| *guard)
+                .map(|instant| instant.elapsed().as_secs_f64())
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
         HealthReport {
             alive: self.started.load(Ordering::SeqCst)
                 && socket_ok
@@ -3691,6 +3710,7 @@ impl SessionCore {
     fn teardown(&self) {
         self.stop_flusher();
         self.stop_orientation_watch();
+        self.stop_link_watch();
         self.destroy_uhid();
         self.close_socket();
         let server = self.server_clone();
@@ -3737,6 +3757,17 @@ impl SessionCore {
         }
         if let Ok(mut guard) = self.last_pointer_move.lock() {
             *guard = None;
+        }
+        self.set_dev_adb(None);
+        self.set_server(None);
+        if let Ok(mut guard) = self.started_at.lock() {
+            *guard = None;
+        }
+        self.set_last_error("");
+        self.link_ok.store(true, Ordering::SeqCst);
+        self.pointer_ok.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.send_buffer.lock() {
+            guard.clear();
         }
         eprintln!("[tablet.session] 连接层已清理");
     }

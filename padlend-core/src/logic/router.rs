@@ -1271,8 +1271,8 @@ struct EntryWarp {
 ///
 /// 模型判定到边后不立刻交还：先停发移动，等会话补一份真值。真值仍在屏幕内
 /// 说明模型跑快了（真实指针被夹边丢了计数），把模型钉到真值继续接管；真值
-/// 确实在入口边上才交还。门控期间用户的位移先累计起来，判定失败后一次性补发
-/// （按 HID 上限拆包），不丢总位移。
+/// 确实在入口边上才交还。门控期间用户的位移先累计在 held 里，仅在继续接管
+/// （按键取消 / 真值在屏内）时补发；真值确认贴边与超时两个交还出口都丢弃。
 #[derive(Debug, Clone, Copy)]
 struct ExitGate {
     /// 发起时刻（clock）。
@@ -1413,6 +1413,8 @@ struct Inner {
     /// 与 burst_factor 分开存：后者会被纠偏的大计数报文覆盖，不能拿来算下一次
     /// warp；这个只在"从真值出发的第一次读样本"里学。
     warp_ratio: Option<f64>,
+    /// warp_ratio 是按哪台设备加载的；换设备/重连时必须按 serial 重新读取。
+    warp_ratio_serial: Option<String>,
     /// 最近一次连接失败（devices.connect 用它把真实原因立刻告诉用户，
     /// 而不是干等到 30s 超时再报一句"请确认 USB 调试已授权"）。
     last_connect_failure: Option<ConnectFailure>,
@@ -1444,6 +1446,8 @@ struct Inner {
     keymap: Option<Arc<dyn KeymapPort>>,
     /// 是否已尝试过键位表初始化。
     keymap_loaded: bool,
+    /// 键位表是否由测试/调用方注入（注入时配置热更新不覆盖它）。
+    keymap_injected: bool,
     /// 透传键的 VK 集合（由配置解析）。
     passthrough_vks: HashSet<i32>,
     /// 按下的 Ctrl 侧（0 左 / 1 右）。
@@ -1507,6 +1511,7 @@ impl Inner {
             truth_seen: false,
             burst_factor: 1.0,
             warp_ratio: None,
+            warp_ratio_serial: None,
             last_connect_failure: None,
             connect_failure_seq: 0,
             health_failures: 0,
@@ -1520,6 +1525,7 @@ impl Inner {
             adb_link_failures: 0,
             desktop_sig: None,
             keymap_loaded: keymap.is_some(),
+            keymap_injected: keymap.is_some(),
             keymap,
             passthrough_vks,
             ctrl_sides: HashSet::new(),
@@ -1703,10 +1709,27 @@ impl Router {
             .cfg
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = cfg;
+        let passthrough = resolve_passthrough(&self.cfg());
+        let mut inner = self.lock_inner();
+        // px_per_count 改为 0 时要退回设备真实 xscale，不能拿已被校准值覆盖的
+        // estimator.xscale() 当基准，否则永远回不到 xscale。
+        let device_xscale = inner
+            .facts
+            .as_ref()
+            .map(|facts| facts.xscale_or_one())
+            .or_else(|| self.read_facts().map(|facts| facts.xscale_or_one()))
+            .unwrap_or(1.0);
+        let new_scale = self.model_scale(device_xscale);
         // 校准值改了就地生效：估计器只换比例，不动当前位置（重置会制造新的分叉）。
-        if let Some(estimator) = self.lock_inner().estimator.as_mut() {
-            estimator.set_scale(self.model_scale(estimator.xscale()));
+        if let Some(estimator) = inner.estimator.as_mut() {
+            estimator.set_scale(new_scale);
         }
+        inner.passthrough_vks = passthrough;
+        if !inner.keymap_injected {
+            inner.keymap = None;
+            inner.keymap_loaded = false;
+        }
+        drop(inner);
         rdebug!("router.config_updated");
     }
 
@@ -2281,6 +2304,8 @@ impl Router {
             self.abort_capture(&mut inner, &mut events, "device.connect");
             inner.facts = None;
             inner.estimator = None;
+            inner.warp_ratio = None;
+            inner.warp_ratio_serial = None;
             // P1：换连接后旧真值不再代表本次会话。
             inner.truth_seen = false;
         }
@@ -2533,6 +2558,14 @@ impl Router {
             // 这一串按构造必然越过左上角，模型可以直接钉在 (0,0)。
             estimator.sync_to(0.0, 0.0);
             inner.estimator = Some(estimator);
+            // 校准刚接管时留下的入口限速与纠偏会削掉/污染用户向下推的计数。
+            inner.entry_speed = None;
+            inner.entry_fix = None;
+            inner.entry_warp = None;
+            inner.entry_user_counts = (0, 0);
+            inner.entry_user_model = (0.0, 0.0);
+            inner.entry_fix_synced = false;
+            inner.entry_fix_trusted = false;
             self.enqueue_burst(&reports);
             inner.calib_active = true;
             inner.calib_dx = 0;
@@ -3076,9 +3109,6 @@ impl Router {
 
     /// 惰性创建估计器（对应 Python _ensure_estimator_locked）。
     fn ensure_estimator(&self, inner: &mut Inner) -> Result<(), RouterError> {
-        if inner.estimator.is_some() {
-            return Ok(());
-        }
         let facts = match inner.facts.clone().or_else(|| self.read_facts()) {
             Some(facts) => facts,
             None => {
@@ -3087,6 +3117,12 @@ impl Router {
                 ))
             }
         };
+        // 无论估计器是否已经存在，都要保证 warp_ratio 对应当前设备（连接成功时
+        // inner.facts 通常已被先写入，旧实现因此永远读不到落盘比例）。
+        self.ensure_warp_ratio(inner, &facts.serial);
+        if inner.estimator.is_some() {
+            return Ok(());
+        }
         let (width, height) = (facts.width, facts.height);
         if width <= 0 || height <= 0 {
             return Err(RouterError::handshake_failed(format!(
@@ -3096,18 +3132,22 @@ impl Router {
         // 校准值优先：Android 指针速度让真实比例与 xscale 差一倍以上（PITFALLS 19/20）。
         let mut estimator = CursorEstimator::new(width, height, self.model_scale(facts.xscale_or_one()))?;
         estimator.reset(None, None);
-        // 2.6.3：首次启动时 facts 可能先由这里建立（没走 apply_facts），落盘的
-        // 入口比例也要在这里载入，否则重启后的第一次入口仍然按配置猜。
-        if inner.facts.is_none() {
-            inner.warp_ratio = None;
-            if let Some(ratio) = self.session.load_warp_ratio(&facts.serial) {
-                inner.warp_ratio = Some(ratio);
-                rdebug!("cap.warp_ratio load serial={} ratio={ratio:.2}", facts.serial);
-            }
-        }
         inner.facts = Some(facts);
         inner.estimator = Some(estimator);
         Ok(())
+    }
+
+    /// 按设备 serial 懒加载落盘的入口 warp 比例；同一台设备已加载则不重复读盘。
+    fn ensure_warp_ratio(&self, inner: &mut Inner, serial: &str) {
+        if inner.warp_ratio_serial.as_deref() == Some(serial) {
+            return;
+        }
+        inner.warp_ratio = None;
+        inner.warp_ratio_serial = Some(serial.to_string());
+        if let Some(ratio) = self.session.load_warp_ratio(serial) {
+            inner.warp_ratio = Some(ratio);
+            rdebug!("cap.warp_ratio load serial={serial} ratio={ratio:.2}");
+        }
     }
 
     /// 发一行键盘全零报告（交还/急停）。
@@ -3508,6 +3548,8 @@ impl Router {
             return Ok(());
         }
         inner.entry_edge = Some(entry_edge);
+        // 上一次接管若丢了抬起事件，旧锁存不能吞掉这一次的普通按键抬起。
+        inner.capture_hotkey_vk = None;
         // 2.8.4：从这里开始 0.3s 硬限速，再用 0.5s 平滑回落到不限速。入口
         // warp/pin 已经进了发送队列，不受影响；限速只作用于用户自己在这段
         // 时间里推出来的位移，避免被 Android 已加热的速度估计放成整屏（PITFALLS 41/51）。
@@ -4256,6 +4298,10 @@ impl Router {
                         estimator.sync_to(truth.0, truth.1);
                         inner.estimator = Some(estimator);
                         inner.overflow = 0.0;
+                        // 模型已经被真值重钉过：入口 warp 的纯结果假设不再成立，
+                        // 不能让出口学习按旧锚点算出错误比例并落盘。
+                        inner.entry_fix_synced = true;
+                        inner.entry_warp = None;
                         rdebug!(
                             "cap.exit gate retry truth=({:.1},{:.1}) held=({},{})",
                             truth.0,
@@ -5206,12 +5252,21 @@ impl Router {
                 self.lock_inner().connect_in_progress = false;
                 return;
             }
+            // tick_supervisor 判定 due 与这里取得连接锁之间，用户可能已经断开/休眠：
+            // 不能再把刚被挂起的会话启动起来。
+            {
+                let inner = self.lock_inner();
+                if inner.stopped || inner.device_suspended {
+                    return;
+                }
+            }
             match self.connect_attempt(&mut facts) {
                 Ok(value) => healthy = value,
                 Err(err) => error = Some(err),
             }
         }
         let mut events: Vec<RouterEvent> = Vec::new();
+        let mut stop_late_session = false;
         {
             let mut inner = self.lock_inner();
             inner.connect_in_progress = false;
@@ -5222,6 +5277,7 @@ impl Router {
                 // 用户在连接过程中点了"断开"：丢弃晚到的 facts，保持 IDLE。
                 inner.facts = None;
                 inner.estimator = None;
+                stop_late_session = true;
                 if inner.state != State::Fault {
                     self.change_state(&mut inner, &mut events, State::Idle, "device.suspended");
                 }
@@ -5274,6 +5330,10 @@ impl Router {
                 eprintln!("[router] tablet.reconnect attempt={attempt} result=fail");
                 self.emit_metrics(&mut events);
             }
+        }
+        if stop_late_session {
+            // 连接期间晚到的断开：会话可能已经被 connect_attempt 拉起，必须再停掉。
+            self.session.stop();
         }
         self.dispatch(events);
     }
@@ -5362,12 +5422,9 @@ impl Router {
             None => {
                 // 2.6.2：facts 曾经被清空 = 新一次连接，设备可能已经换了；
                 // 入口比例是按设备实测的，不能把上一台的绕过用。
-                inner.warp_ratio = None;
                 // 2.6.3：同一台设备重启软件后，优先用上次实测并落盘的比例。
-                if let Some(ratio) = self.session.load_warp_ratio(&facts.serial) {
-                    inner.warp_ratio = Some(ratio);
-                    rdebug!("cap.warp_ratio load serial={} ratio={ratio:.2}", facts.serial);
-                }
+                inner.warp_ratio_serial = None;
+                self.ensure_warp_ratio(inner, &facts.serial);
                 inner.entry_warp = None;
                 inner.entry_fix = None;
                 inner.entry_user_counts = (0, 0);
@@ -5382,11 +5439,8 @@ impl Router {
         };
         // 2.6.3：换了设备（serial 变了）不能沿用上一台实测的入口比例。
         if facts.serial != old.serial {
-            inner.warp_ratio = None;
-            if let Some(ratio) = self.session.load_warp_ratio(&facts.serial) {
-                inner.warp_ratio = Some(ratio);
-                rdebug!("cap.warp_ratio load serial={} ratio={ratio:.2}", facts.serial);
-            }
+            inner.warp_ratio_serial = None;
+            self.ensure_warp_ratio(inner, &facts.serial);
             // 换设备时这次入口的存档也作废。
             inner.entry_warp = None;
             inner.entry_fix = None;
@@ -5425,6 +5479,14 @@ impl Router {
         inner.estimator = Some(estimator);
         inner.facts = Some(facts.clone());
         inner.overflow = 0.0;
+        // 旋转后旧坐标系的入口纠偏/学习状态全部作废。
+        inner.entry_fix = None;
+        inner.entry_warp = None;
+        inner.entry_user_counts = (0, 0);
+        inner.entry_user_model = (0.0, 0.0);
+        inner.entry_fix_synced = false;
+        inner.entry_fix_trusted = false;
+        inner.entry_speed = None;
         eprintln!(
             "[router] router.rotation width={} height={} orientation={}",
             facts.width, facts.height, facts.orientation
@@ -5603,8 +5665,10 @@ impl Router {
 
     /// 重连成功后的恢复（对应 Python _recover_locked）。
     fn recover(&self, inner: &mut Inner, events: &mut Vec<RouterEvent>) {
-        if !self.change_state(inner, events, State::Idle, "reconnect") {
-            return;
+        // 状态已经是 Idle（例如连接中按过急停）时 change_state 返回 false，
+        // 但计数复位、估计器重建与事实刷新仍然必须执行。
+        if inner.state != State::Idle {
+            self.change_state(inner, events, State::Idle, "reconnect");
         }
         inner.health_failures = 0;
         inner.write_failures = 0;
@@ -5634,7 +5698,7 @@ impl Router {
                         match CursorEstimator::new(
                             candidate.width,
                             candidate.height,
-                            candidate.xscale_or_one(),
+                            self.model_scale(candidate.xscale_or_one()),
                         ) {
                             Ok(mut estimator) => {
                                 estimator.reset(None, None);
@@ -5821,6 +5885,11 @@ impl Router {
         if self.is_passthrough(inner, event) {
             return (false, None);
         }
+        // 按下被当作接管快捷键吞掉的主键，抬起必须跟着吞掉；即使期间已经交还/切走。
+        if !event.down && inner.capture_hotkey_vk == Some(event.vk) {
+            inner.capture_hotkey_vk = None;
+            return (true, None);
+        }
         if inner.state != State::Captured {
             return (false, None);
         }
@@ -5832,10 +5901,6 @@ impl Router {
                 rdebug!("router.hotkey.capture vk=0x{:02X}", event.vk);
                 return (true, None);
             }
-        } else if inner.capture_hotkey_vk == Some(event.vk) {
-            // 抬起跟着按下的决定走：按下的被吞了，抬起也不能漏到平板去。
-            inner.capture_hotkey_vk = None;
-            return (true, None);
         }
         let cfg = self.cfg();
         let keyboard = &cfg.keyboard;
@@ -10033,5 +10098,78 @@ mod tests {
             reports.iter().any(|report| report.0 == 1),
             "取消门控时按下的按键也要发出去，实得 {reports:?}"
         );
+    }
+
+    #[test]
+    fn update_config_zero_px_per_count_falls_back_to_device_xscale() {
+        let mut cfg = test_config();
+        cfg.motion.px_per_count = 2.0;
+        let rig = make_rig(cfg);
+        rig.inner(|inner| {
+            inner.facts = Some(DeviceFacts::new("S1", "Pad", 2136, 3200, 0, 1.312, 0));
+            inner.estimator = Some(CursorEstimator::new(2136, 3200, 2.0).expect("estimator"));
+        });
+        assert!((rig.router.estimator().expect("estimator").xscale() - 2.0).abs() < 1e-9);
+        let mut cfg = test_config();
+        cfg.motion.px_per_count = 0.0;
+        rig.router.update_config(cfg);
+        assert!(
+            (rig.router.estimator().expect("estimator").xscale() - 1.312).abs() < 1e-9,
+            "改为 0 后必须退回设备真实 xscale，而不是停在旧校准值"
+        );
+    }
+
+    #[test]
+    fn capture_hotkey_keyup_across_return_does_not_stick_the_next_capture() {
+        let rig = make_rig(test_config());
+        rig.router.set_capture_hotkeys(vec![CaptureHotkey {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            win: false,
+            vk: 0x53,
+            action: HotkeyAction::Toggle,
+        }]);
+        rig.capture_manually();
+        rig.router.on_key(&KeyEvent::new(0xA2, 0, false, true));
+        rig.router.on_key(&KeyEvent::new(0xA4, 0, false, true));
+        rig.session.clear_keys();
+        let (suppress, action) = rig.router.on_key_action(&KeyEvent::new(0x53, 0, false, true));
+        assert!(suppress);
+        assert_eq!(action, Some(HotkeyAction::Toggle));
+        // 引擎在锁外执行动作：Toggle 让状态离开 Captured。
+        rig.router.toggle_manual();
+        assert_ne!(rig.router.state(), State::Captured);
+        rig.session.clear_keys();
+        let (suppress, action) = rig.router.on_key_action(&KeyEvent::new(0x53, 0, false, false));
+        assert!(suppress, "被吞掉的按下，抬起也必须吞掉");
+        assert_eq!(action, None);
+        assert!(rig.session.keys().is_empty(), "抬起不能漏到平板");
+
+        rig.router.on_key(&KeyEvent::new(0xA2, 0, false, false));
+        rig.router.on_key(&KeyEvent::new(0xA4, 0, false, false));
+        rig.clock.advance_ms(i64::from(C::DEBOUNCE_MS) + 1);
+        rig.tick();
+        assert_eq!(rig.router.state(), State::Idle);
+        rig.capture_manually();
+        rig.session.clear_keys();
+        let before = rig.session.keys().len();
+        rig.router.on_key_action(&KeyEvent::new(0x53, 0, false, true));
+        assert_eq!(rig.session.keys().len(), before + 1, "普通 S 按下要转发");
+        rig.router.on_key_action(&KeyEvent::new(0x53, 0, false, false));
+        assert_eq!(
+            rig.session.keys().len(),
+            before + 2,
+            "下一次接管的 S 抬起不能被旧锁存吞掉"
+        );
+    }
+
+    #[test]
+    fn calibrate_begin_clears_entry_limit_and_fix() {
+        let rig = make_rig(test_config());
+        rig.capture_manually();
+        rig.router.calibrate_begin().expect("校准应当能开始");
+        assert!(rig.inner(|inner| inner.entry_speed.is_none()));
+        assert!(rig.inner(|inner| inner.entry_fix.is_none()));
     }
 }

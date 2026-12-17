@@ -1,7 +1,10 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { configure, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import { useAppStore } from '../store/appStore';
+
+// 路由页是按需加载的懒 chunk：冷启动/CI 机器较慢时，首次 import 可能超过默认 1s。
+configure({ asyncUtilTimeout: 15000 });
 
 class ResizeObserverStub {
   observe() {}

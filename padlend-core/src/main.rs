@@ -56,7 +56,11 @@ fn parse_args() -> Result<Args, String> {
             }
             "--duration" => {
                 let value = it.next().ok_or("--duration 缺少参数")?;
-                args.duration_s = value.parse().map_err(|_| format!("--duration 非法：{value}"))?;
+                let seconds: f64 = value.parse().map_err(|_| format!("--duration 非法：{value}"))?;
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return Err(format!("--duration 非法：{value}（需为不小于 0 的有限秒数）"));
+                }
+                args.duration_s = seconds;
             }
             "--config" => {
                 args.config = Some(it.next().ok_or("--config 缺少参数")?);

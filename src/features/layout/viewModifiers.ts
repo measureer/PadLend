@@ -17,6 +17,14 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   return tag === 'input' || tag === 'textarea' || tag === 'select' || element.isContentEditable === true;
 }
 
+/** 焦点在按钮/链接等可激活元素上时，Space 属于该元素的默认动作（点击），不能拿去平移画布。 */
+function isActivatableTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null;
+  if (!element || typeof element.tagName !== 'string') return false;
+  const tag = element.tagName.toLowerCase();
+  return tag === 'button' || tag === 'a' || tag === 'summary' || element.getAttribute('role') === 'button';
+}
+
 /** 注册 Space/Shift/Ctrl+0。返回解绑函数。
  *
  * 为什么必须监听 window blur：Space 是按住的修饰键，按下时置位、keyup 时复位。
@@ -24,7 +32,11 @@ export function isEditableTarget(target: EventTarget | null): boolean {
 export function attachViewModifiers(space: BoolRef, shift: BoolRef, onFit: () => void): () => void {
   const onKeyDown = (event: KeyboardEvent) => {
     if (isEditableTarget(event.target)) return;
-    if (event.key === ' ') space.current = true;
+    if (event.key === ' ') {
+      if (isActivatableTarget(event.target)) return;
+      event.preventDefault();
+      space.current = true;
+    }
     if (event.key === 'Shift') shift.current = true;
     if (event.ctrlKey && event.key === '0') {
       event.preventDefault();

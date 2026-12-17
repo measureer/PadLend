@@ -309,6 +309,9 @@ pub fn vk_for_key(key: &str) -> Option<u32> {
         "backslash" => 0xDC,
         "bracketright" => 0xDD,
         "quote" => 0xDE,
+        // 小键盘加/减：与主键盘 OEM + / - 是不同的虚拟键，RegisterHotKey 不会等同。
+        "numpadadd" | "add" => 0x6B,
+        "numpadsubtract" | "subtract" => 0x6D,
         _ => return None,
     })
 }
@@ -837,6 +840,9 @@ mod tests {
         assert_eq!(vk_for_key("Backspace"), Some(0x08));
         assert_eq!(vk_for_key("ArrowLeft"), Some(0x25));
         assert_eq!(vk_for_key("Escape"), Some(0x1B));
+        assert_eq!(vk_for_key("NumpadAdd"), Some(0x6B));
+        assert_eq!(vk_for_key("numpadsubtract"), Some(0x6D));
+        assert_eq!(vk_for_key("Plus"), Some(0xBB), "主键盘 + 仍是 OEM 键");
         assert_eq!(vk_for_key("F25"), None, "F 键只到 F24");
     }
 

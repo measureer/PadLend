@@ -1,6 +1,6 @@
 /** 基础组件库：所有页面共用同一套交互与视觉，杜绝重复样式代码。 */
 
-import { memo, useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import type { AppState, ToastMessage } from '../api/types';
 import { STATE_TONES, stateLabel } from '../lib/format';
 import { useAppStore } from '../store/appStore';
@@ -141,11 +141,16 @@ export const Slider = memo(function Slider({
   const toText = (next: number) => (text ? text(next) : String(next));
   const [draft, setDraft] = useState(() => toText(value));
   const [editing, setEditing] = useState(false);
+  const cancelled = useRef(false);
   useEffect(() => {
     if (!editing) setDraft(toText(value));
     // toText 依赖调用方传入的 text/format，随 value 一起变
   }, [value, editing, text, format]);
   const commit = () => {
+    if (cancelled.current) {
+      cancelled.current = false;
+      return;
+    }
     const parsed = parse ? parse(draft) : Number(draft);
     if (parsed === null || !Number.isFinite(parsed)) {
       setDraft(toText(value));
@@ -173,12 +178,12 @@ export const Slider = memo(function Slider({
           className="input field-number mono"
           value={draft}
           aria-label={`${label}（数值）`}
-          onFocus={() => setEditing(true)}
+          onFocus={() => { cancelled.current = false; setEditing(true); }}
           onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => { setEditing(false); commit(); }}
+          onBlur={() => { setEditing(false); if (cancelled.current) { cancelled.current = false; setDraft(toText(value)); return; } commit(); }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') e.currentTarget.blur();
-            if (e.key === 'Escape') { setDraft(toText(value)); setEditing(false); e.currentTarget.blur(); }
+            if (e.key === 'Escape') { cancelled.current = true; setDraft(toText(value)); setEditing(false); e.currentTarget.blur(); }
           }}
         />
         {unit ? <span className="field-unit mono">{unit}</span> : null}
@@ -208,11 +213,16 @@ export const NumberField = memo(function NumberField({
   const toText = (next: number) => (text ? text(next) : String(next));
   const [draft, setDraft] = useState(() => toText(value));
   const [editing, setEditing] = useState(false);
+  const cancelled = useRef(false);
   useEffect(() => {
     if (!editing) setDraft(toText(value));
     // toText 依赖调用方传入的 text，随 value 一起变
   }, [value, editing, text]);
   const commit = () => {
+    if (cancelled.current) {
+      cancelled.current = false;
+      return;
+    }
     const parsed = parse ? parse(draft) : Number(draft);
     if (parsed === null || !Number.isFinite(parsed)) {
       setDraft(toText(value));
@@ -229,12 +239,12 @@ export const NumberField = memo(function NumberField({
         className="input field-number mono"
         value={draft}
         aria-label={label}
-        onFocus={() => setEditing(true)}
+        onFocus={() => { cancelled.current = false; setEditing(true); }}
         onChange={(e) => setDraft(e.target.value)}
-        onBlur={() => { setEditing(false); commit(); }}
+        onBlur={() => { setEditing(false); if (cancelled.current) { cancelled.current = false; setDraft(toText(value)); return; } commit(); }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') e.currentTarget.blur();
-          if (e.key === 'Escape') { setDraft(toText(value)); setEditing(false); e.currentTarget.blur(); }
+          if (e.key === 'Escape') { cancelled.current = true; setDraft(toText(value)); setEditing(false); e.currentTarget.blur(); }
         }}
       />
       {unit ? <span className="field-unit mono">{unit}</span> : null}
@@ -262,6 +272,7 @@ export const Select = memo(function Select({ value, options, onChange, label }: 
 interface TextInputProps {
   value: string;
   onChange: (value: string) => void;
+  id?: string;
   placeholder?: string;
   invalid?: boolean;
   maxLength?: number;
@@ -270,10 +281,11 @@ interface TextInputProps {
 }
 
 export const TextInput = memo(function TextInput({
-  value, onChange, placeholder, invalid, maxLength, label, onKeyDown,
+  value, onChange, id, placeholder, invalid, maxLength, label, onKeyDown,
 }: TextInputProps) {
   return (
     <input
+      id={id}
       className={`input ${invalid ? 'invalid' : ''}`}
       value={value}
       placeholder={placeholder}

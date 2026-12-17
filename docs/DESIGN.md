@@ -385,7 +385,7 @@ def start(self) -> DeviceFacts:
     self._push_server()            # 校验远端 md5，不一致才推
     self._spawn_server()           # 见下方参数
     self._forward()                # adb forward tcp:1234 localabstract:scrcpy
-    self._connect_socket()         # audio=true 时先音频、后控制；每条通道读 1 字节 dummy 0x00
+    self._connect_socket()         # audio=true 时先音频、后控制；只有第一条（音频）通道读 1 字节 dummy 0x00
     self._create_uhid()            # UHID_CREATE 鼠标(id=1) + 键盘(id=2)
     self._keep_screen_on()         # 临时调大 screen_off_timeout（原值落盘，断开还原）
     return facts
@@ -396,7 +396,7 @@ def start(self) -> DeviceFacts:
 ```bash
 adb shell "CLASSPATH=/data/local/tmp/scrcpy-server-manual.jar app_process / \
   com.genymobile.scrcpy.Server 5.0.1 \
-  tunnel_forward=true video=false audio=<forward_audio> control=true \
+  tunnel_forward=true video=false audio=<forward_audio> audio_codec=raw control=true \
   cleanup=true raw_stream=true send_dummy_byte=true max_size=4096"
 ```
 
@@ -453,14 +453,14 @@ scrcpy-server audio socket ──裸 PCM 48k/2ch/S16LE──► padlend-core Aud
                                               Windows 默认输出设备
 ```
 
-- **握手顺序**：`audio=true` 时服务端 accept 顺序是 audio → control；两条通道各读 1 字节
-  dummy。顺序写反会把控制流当 PCM，控制通道直接坏掉，所以 `_connect_socket()` 固定
+- **握手顺序**：`audio=true` 时服务端 accept 顺序是 audio → control；只有第一条（音频）通道
+  会收到 1 字节 dummy，控制通道不再读。顺序写反会把控制流当 PCM，控制通道直接坏掉，所以 `_connect_socket()` 固定
   「先音频、后控制」，并只在 `audio=false` 时走单通道旧路径。
 - **失败隔离**：Rust sink 连不上或中途断开时，`AudioRelay` 继续把 scrcpy 音频读掉，
   避免服务端因音频 socket 反压而卡住控制；音频通道建立失败则丢弃服务端，按
   `audio=false` 重连一次。音频永远不能阻止键鼠连接。
-- **格式是裸 PCM**：`raw_stream=true` 下没有帧头、没有时间戳；固定 48 kHz / 双声道 /
-  16-bit 小端。Rust 侧按设备实际采样率用 `pos += 48000/device_rate` 线性重采样。
+- **格式是裸 PCM**：scrcpy 5.0.1 必须显式传 `audio_codec=raw`（`raw_stream=true` 已不决定编码），
+  没有帧头、没有时间戳；固定 48 kHz / 双声道 / 16-bit 小端。Rust 侧按设备实际采样率用 `pos += 48000/device_rate` 线性重采样。
 - **延迟与时钟补偿（2.3.1）**：水位不再固定 100 ms。起播按 40 ms 目标（`TARGET_FRAMES`），
   欠载一次上调 10 ms、连续 30 s 无欠载再降 5 ms，区间 20–120 ms；平板与声卡的几十 ppm
   时钟差靠 ±0.5% 的步长修正吃掉（10 ms 死区，偏差超过 50 ms 才封顶），水位超过目标 60 ms
@@ -519,11 +519,11 @@ SetWindowsHookEx(WH_KEYBOARD_LL, low_level_proc, hinst, 0)   # 必须在有消�
 | 修饰键 | `GetAsyncKeyState(VK_LCONTROL/VK_RCONTROL/...)` 补齐 | 钩子事件不带修饰位 |
 | Alt 组合 | 同时处理 `WM_SYSKEYDOWN/UP` | 否则 Alt+Tab 等漏掉 |
 | 扩展键 | `scan & 0xE000` 判左右 | 区分左右 Ctrl/Alt/Shift |
-| 看门狗 | 30s 内计数器无增长但系统有输入 → 重装钩子 | 钩子被卸载后的自愈 |
+| 看门狗 | 30s 内计数器无增长但系统有输入 → 只写诊断日志，不自动重装 | 当前实现，重装需重启程序 |
 
 ### 6.2.3 保命键
 
-`Ctrl+Alt+S`（切换）与 `Ctrl+Alt+Q`（急停）**永不屏蔽**，并用 `RegisterHotKey` 额外注册系统级热键兜底 —— 防止钩子异常时用户被困在"按键全发到平板"。
+`Ctrl+Alt+S`（切换）与 `Ctrl+Alt+Q`（急停）在非接管时由 `RegisterHotKey` 注册；接管期间修饰键被低级钩子吞掉，`RegisterHotKey` 不会派发，这两个组合键改由钩子内部匹配（钩子失效时没有独立保底，需从平板边缘推回或托盘退出）。
 
 ---
 
@@ -777,12 +777,13 @@ segs = desktop.segment_at(cursor.x, cursor.y, band=cfg.edge_band_px)   # 1px
 # ARMING → CAPTURED
 arm_accum += |delta|
 若 arm_accum >= arm_px（默认 10）且 now <= arm_deadline       → CAPTURED
-若 光标离开边缘带 / 方向反转 / now > arm_deadline        → IDLE
+若 now > arm_deadline 且 arm_accum >= min(ARM_SLOW_PX, max(1, arm_px/2)) → CAPTURED（arm_slow，慢推仍可接管）
+若 光标离开边缘带 / 方向反转 / 超时且慢推量不足               → IDLE
 
 # CAPTURED → RETURNING
 若平板上的有效按键仍按下（拖动/框选）→ 不评估出口，清零溢出
 若 estimator 未抵达 entry_edge（直接检查对应坐标，角落可同时命中多条边）→ 清零溢出
-在 entry_edge 连续向外累计溢出 >= exit_overflow_px(80)        → RETURNING
+在 entry_edge 连续向外累计溢出 >= exit_overflow_px（默认 120，单位 PC 像素）→ RETURNING
 进入时已经按住的键保持中性，收到物理松键后才恢复平板按键转发
 
 # RETURNING → IDLE
@@ -792,7 +793,7 @@ arm_accum += |delta|
 ### 6.5.4 “溢出”的测量
 
 ```python
-# 溢出 = 触边后仍在同方向的累计计数（不是 |位移| 的累加）
+# 溢出 = 触边后仍在同方向的累计 PC 像素位移（经入口限速后，不是 |位移| 的累加）
 if hit_edge == Edge.LEFT and delta.dx < 0:
     overflow += -delta.dx
 ```
@@ -1433,9 +1434,9 @@ class Config:
 |---|---|---|---|
 | `E100` | ADB_NOT_FOUND | 找不到 adb | 提示配置路径 |
 | `E101` | DEVICE_OFFLINE | 设备不在线/未授权 | 引导授权 |
-| `E102` | UHID_UNAVAILABLE | 写 `/dev/uhid` 失败 | 降级模式（13.1） |
+| `E102` | UHID_UNAVAILABLE | 写 `/dev/uhid` 失败 | 硬故障，无法接管输入（12.2） |
 | `E103` | SERVER_START_FAILED | app_process 起不来 | 重推 jar 重试 2 次 |
-| `E104` | FORWARD_FAILED | 端口占用/forward 失败 | 换端口 1234–1244 |
+| `E104` | FORWARD_FAILED | 端口占用/forward 失败 | 手动改 `device.server_port` 后重连 |
 | `E105` | HANDSHAKE_FAILED | dummy 字节不符 | 版本不匹配提示 |
 | `E106` | SOCKET_BROKEN | 写失败/EOF | FAULT + 重连 |
 | `E200` | HOOK_FAILED | SetWindowsHookEx 失败 | 提示重启/权限 |
@@ -1601,11 +1602,11 @@ while running:
 | 设备掉线 | socket 连续 3 次写失败 / EOF | `FAULT` → 退避重连 5 次 | 托盘黄 + 气泡 |
 | 平板熄屏/锁屏 | server 退出 / EOF | 保持 PC 侧，提示点亮平板 | 气泡 |
 | server 崩溃 | 心跳无响应 | 重推 jar 重启（≤2 次） | 日志 |
-| 端口占用 | 启动 bind 失败 | 自动扫 1234–1244 | 日志 |
+| 端口占用 | 启动 bind 失败 | 会话固定用 `device.server_port`，需手动换端口 | 日志 |
 | 平板旋转 | supervisor 轮询 viewport | 重建 facts + `reset(center)` | 画布转向 |
 | 显示器热插拔 | `WM_DISPLAYCHANGE` | 重建 DesktopMap；段失效则重锚 | 重绘 + 气泡 |
 | DPI 变化 | 同上 | 重建渲染缩放；物理坐标不变 | 重绘 |
-| 钩子被卸载 | 看门狗 30s 无事件但系统有输入 | 重装 | 日志 |
+| 钩子被卸载 | 看门狗 30s 无事件但系统有输入 | 只记诊断日志，不自动重装 | 日志 |
 | `pointer_speed` 被改 | 10s 轮询 | 重新归零 | 日志 |
 | `ClipCursor` 不一致 | 看门狗 5s | 强制释放 | 日志 |
 | 幽灵 UHID 设备 | `stop()` 后校验失败 | `pkill -9 -f` + 复检 | 日志 |
@@ -2040,7 +2041,7 @@ adb shell dumpsys input | grep -B1 -A3 "Classes: CURSOR"
 adb shell pkill -9 -f scrcpy-server-manual.jar
 adb forward --remove tcp:1234
 adb shell settings put system pointer_speed -3     # 还原出厂值
-adb shell dumpsys input | grep -c "scrcpy"         # 期望 0
+adb shell dumpsys input | grep -c -e "PadLend Mouse" -e "PadLend Keyboard"   # 期望 0
 ```
 
 ### C.5 坐标叠加层（标定用）

@@ -161,6 +161,7 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
 
     let stdin = io::stdin();
     let reader = stdin.lock();
+    let mut shut_down = false;
     for line in reader.lines() {
         let line = match line {
             Ok(line) => line,
@@ -195,6 +196,7 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         // app.shutdown 需要在写响应之后立刻停掉轮询线程。
         if method == "app.shutdown" {
             engine.shutdown();
+            shut_down = true;
             write_value(&json!({ "id": id, "ok": true, "result": { "ok": true } }));
             break;
         }
@@ -206,7 +208,9 @@ pub fn serve(options: ServeOptions) -> Result<(), String> {
         spawn_request(method, params, id);
     }
 
-    engine.shutdown();
+    if !shut_down {
+        engine.shutdown();
+    }
     // 在飞请求可能还在写响应：等一小会儿再退出，别截断它们的响应。
     // 关窗不能卡太久，超时就照常退出（只记一行 stderr）。
     let before = in_flight().count();

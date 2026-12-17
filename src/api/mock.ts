@@ -133,7 +133,7 @@ const INITIAL_DEVICES: DeviceItem[] = [
     remembered: false,
     located: '',
     locatedDetail: '',
-    lastSeen: '2026-11-13T08:00:00+00:00',
+    lastSeen: '2026-11-13T08:00:00',
   },
   {
     serial: '192.168.1.23:5555',
@@ -145,7 +145,7 @@ const INITIAL_DEVICES: DeviceItem[] = [
     remembered: true,
     located: 'offline',
     locatedDetail: '上次连接，当前未接入',
-    lastSeen: '2026-11-12T09:30:00+00:00',
+    lastSeen: '2026-11-12T09:30:00',
   },
 ];
 

@@ -109,10 +109,14 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
             {
                 let app = tray.app_handle();
                 if let Some(window) = app.get_webview_window("main") {
-                    if window.is_visible().unwrap_or(false) {
+                    let visible = window.is_visible().unwrap_or(false);
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    if visible && !minimized {
                         let _ = window.hide();
                     } else {
                         let _ = window.show();
+                        // 最小化的窗口仍算 visible；不补 unminimize 的话点托盘回不到窗口。
+                        let _ = window.unminimize();
                         let _ = window.set_focus();
                     }
                 }

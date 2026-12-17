@@ -26,27 +26,42 @@ export function applyTheme(theme: Theme): void {
 let tabletClipboardSuppressUntil = 0;
 /** PC 剪贴板里最后一次同步过的内容：既是 PC→平板 的去重依据，也用来挡住「平板→PC→平板」的回写环。 */
 let lastPcClipboard = '';
+let clipboardTickInFlight = false;
 
 export async function noteTabletClipboard(text: string): Promise<void> {
   if (!text || !store().config.misc.clipboard_sync) return;
   tabletClipboardSuppressUntil = Date.now() + 1000;
   // 抑制窗只有 1s，过期后 tickClipboardSync 会从 PC 剪贴板读到同一段文本；
   // 不把它记成「已同步」就会再发回平板，形成回写环（B6-9）。
-  lastPcClipboard = text;
-  await backend.clipboardWrite(text).catch(() => undefined);
-  store().pushToast('平板剪贴板已同步到 PC');
+  const written = await backend.clipboardWrite(text).then(() => true).catch(() => false);
+  if (written) {
+    lastPcClipboard = text;
+    store().pushToast('平板剪贴板已同步到 PC');
+  }
 }
 
 /** 只在接管期间、且剪贴板内容真的变化时才发请求（500ms 轮询 + 去重）。 */
 export async function tickClipboardSync(): Promise<boolean> {
   const s = store();
-  if (!s.config.misc.clipboard_sync || s.state !== 'captured') return false;
+  if (clipboardTickInFlight || !s.config.misc.clipboard_sync || s.state !== 'captured') return false;
   if (Date.now() < tabletClipboardSuppressUntil) return false;
-  const text = await backend.clipboardRead().catch(() => '');
-  if (!text || text === lastPcClipboard) return false;
-  lastPcClipboard = text;
-  await backend.call(RPC.engineInjectClipboard, { text }).catch(() => undefined);
-  return true;
+  clipboardTickInFlight = true;
+  try {
+    const text = await backend.clipboardRead().catch(() => '');
+    if (!text || text === lastPcClipboard) return false;
+    // await 期间可能已经交还控制权/关闭同步：注入前重新核对当前状态。
+    const now = store();
+    if (!now.config.misc.clipboard_sync || now.state !== 'captured') return false;
+    const injected = await backend
+      .call(RPC.engineInjectClipboard, { text })
+      .then(() => true)
+      .catch(() => false);
+    if (!injected) return false;
+    lastPcClipboard = text;
+    return true;
+  } finally {
+    clipboardTickInFlight = false;
+  }
 }
 
 export async function bootstrap(): Promise<void> {
@@ -55,6 +70,8 @@ export async function bootstrap(): Promise<void> {
   if (store().hydrated) return;
   try {
     const data = await backend.call<Bootstrap>(RPC.bootstrap);
+    // ready 事件可能在 RPC 返回前先到并完成 hydrate：此时不能再覆盖期间到达的状态/日志。
+    if (store().hydrated) return;
     store().hydrate(data);
     applyTheme(data.theme);
     const paths = await backend.call<SystemPaths>(RPC.systemPaths).catch(() => store().paths);
@@ -141,11 +158,13 @@ export async function connectDevice(serial: string): Promise<void> {
     store().setDeviceError('请选择一个已授权的设备');
     return;
   }
+  if (store().busy.connect) return;
   store().setDeviceError('');
   store().setBusy('connect', true);
   store().appendLogs([makeLog('DEVICE', `连接请求：${serial}`)]);
   try {
-    const result = await backend.call<{ ok: boolean; message: string }>(RPC.devicesConnect, { serial });
+    const result = await backend.call<{ ok: boolean; message: string; cancelled?: boolean }>(RPC.devicesConnect, { serial });
+    if (result.cancelled) return;
     if (!result.ok) {
       store().setDeviceError(result.message);
       store().pushToast(result.message, 'err');

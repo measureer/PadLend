@@ -45,4 +45,16 @@ describe('滑条数值框', () => {
     expect(onChange).not.toHaveBeenCalled();
     expect((again as HTMLInputElement).value).toBe('0.84');
   });
+
+  it('Esc 放弃输入并还原，不触发 onChange', () => {
+    const onChange = vi.fn();
+    render(<Slider value={84} label="速度" onChange={onChange} {...GAIN} />);
+    const box = screen.getByLabelText('速度（数值）');
+    fireEvent.focus(box);
+    fireEvent.change(box, { target: { value: '2.00' } });
+    fireEvent.keyDown(box, { key: 'Escape' });
+    fireEvent.blur(box);
+    expect(onChange).not.toHaveBeenCalled();
+    expect((box as HTMLInputElement).value).toBe('0.84');
+  });
 });

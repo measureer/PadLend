@@ -223,7 +223,11 @@ fn config_save(engine: &Arc<Engine>, params: &Value) -> Result<Value, String> {
         engine.replace_config(backup);
         return Err(problems.join("；"));
     }
-    engine.save_config()?;
+    if let Err(err) = engine.save_config() {
+        // 写盘失败时内存配置也必须回滚，否则下一次无关保存会把未保存的配置落盘。
+        engine.replace_config(backup);
+        return Err(err.to_string());
+    }
     // 1.7.7：一处推给所有组件 —— Router 的配置、会话参数、全局快捷键。
     // 以前 Router 拿的是构造期快照，鼠标倍率/键盘开关改了要重连才生效。
     engine.apply_live_config();
@@ -277,7 +281,7 @@ fn devices_add(engine: &Arc<Engine>, params: &Value) -> Result<Value, String> {
     if !code.is_empty() {
         // 配对结果不能丢：配对失败时后面必然连不上，用户只会看到一句
         // 与本机无关的"连接超时"，而真正的原因（配对码过期/端口不对）被吞掉。
-        if let Err(err) = adb.pair(&address, &code, 30.0) {
+        if let Err(err) = adb.pair(&address, &code, C::ADB_PAIR_TIMEOUT) {
             // adb 的原文已经带地址和判断，这里只补"下一步怎么做"。
             let detail = err.detail.trim().to_string();
             engine.emit_log("DEVICE", detail.clone());
@@ -289,7 +293,7 @@ fn devices_add(engine: &Arc<Engine>, params: &Value) -> Result<Value, String> {
     // 只有网络地址才需要先 adb connect：USB 序列号交给 devices_connect 走 USB 路径
     // （对 USB 序列号跑 adb connect 必然报错，不能因此拦下 USB 添加）。
     if is_wireless_endpoint(&address) {
-        if let Err(err) = adb.connect(&address, 20.0) {
+        if let Err(err) = adb.connect(&address, C::ADB_CONNECT_TIMEOUT) {
             let detail = err.detail.trim().to_string();
             engine.emit_log("DEVICE", detail.clone());
             // 配对成功却连不上，最常见的原因是用户填了"配对端口"——它不能用来连调试。
@@ -331,6 +335,9 @@ fn devices_connect(engine: &Arc<Engine>, params: &Value) -> Result<Value, String
     // adb connect 可能占了整整 CONNECT_ADB_TIMEOUT_S，期间用户已经点了「取消连接」；
     // 这时再 connect_device 会把刚被 disconnect_device 挂起的会话重新拉起来。
     if engine.connect_cancelled(epoch) {
+        if previous_serial != serial && engine.requested_serial() == serial {
+            engine.set_requested_serial(&previous_serial);
+        }
         engine.emit_log("DEVICE", "连接已取消（用户主动）");
         return Ok(json!({ "ok": false, "cancelled": true, "message": "连接已取消" }));
     }
@@ -350,6 +357,9 @@ fn devices_connect(engine: &Arc<Engine>, params: &Value) -> Result<Value, String
             // 取消可能发生在 connect_device 之后，会话已经在后台跑起来了：
             // 再挂起一次，保证被取消的连接不会自己在后面连上。
             router.disconnect_device();
+            if previous_serial != serial && engine.requested_serial() == serial {
+                engine.set_requested_serial(&previous_serial);
+            }
             engine.emit_log("DEVICE", "连接已取消（用户主动）");
             return Ok(json!({ "ok": false, "cancelled": true, "message": "连接已取消" }));
         }
@@ -396,7 +406,7 @@ fn devices_connect(engine: &Arc<Engine>, params: &Value) -> Result<Value, String
                         let mac = adb.wifi_mac(Some(serial_bg.as_str()));
                         let mac = mac.trim();
                         if !mac.is_empty() {
-                            engine_bg.remember_device(&serial_bg, mac, None);
+                            engine_bg.remember_mac(&serial_bg, mac);
                         }
                     });
                 }
@@ -623,12 +633,28 @@ fn devices_remove(engine: &Arc<Engine>, params: &Value) -> Result<Value, String>
         engine.sync_facts_now();
         engine.emit_log("DEVICE", format!("已断开在线设备 {serial}"));
     }
-    let disconnected_wireless = record
-        .as_ref()
-        .map(|record| {
+    let disconnected_wireless = match &record {
+        Some(record) => {
             disconnect_removed_wireless(engine, record, &online, was_active || online_matched)
-        })
-        .unwrap_or(0);
+        }
+        None => {
+            // 不在注册表里的在线无线设备（其它工具连上 / 已删记录）：同样要断开 adb 链路。
+            if is_wireless_endpoint(&serial) && (was_active || online_matched) {
+                if let Some(adb) = engine.adb_api() {
+                    let text = adb.disconnect(Some(serial.as_str()), REMOVE_ADB_DISCONNECT_TIMEOUT_S);
+                    eprintln!(
+                        "[api] 从列表移除前断开无线调试连接 {serial}：{}",
+                        if text.trim().is_empty() { "（adb 无输出）" } else { text.trim() }
+                    );
+                    1
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        }
+    };
     if !was_active && disconnected_wireless > 0 {
         engine.emit_log("DEVICE", format!("已断开无线调试连接 {serial}"));
     }
@@ -722,6 +748,7 @@ fn layout_save(engine: &Arc<Engine>, params: &Value) -> Result<Value, String> {
     }
     let path = engine.config_path().to_path_buf();
     let problems = engine.with_config(|config| {
+        let backup = config.clone();
         let mut problems = Vec::new();
         if !identity.is_empty() && (bucket == "landscape" || bucket == "portrait") {
             let mut profile = crate::config::PlacementCfg::default();
@@ -744,6 +771,10 @@ fn layout_save(engine: &Arc<Engine>, params: &Value) -> Result<Value, String> {
             if let Err(err) = config.save(&path) {
                 problems.push(err.to_string());
             }
+        }
+        if !problems.is_empty() {
+            // 先改后校验/写盘：失败必须整体回滚，不能把未落盘的摆位留在内存配置里。
+            *config = backup;
         }
         problems
     });
@@ -798,15 +829,19 @@ fn layout_remove(engine: &Arc<Engine>, params: &Value) -> Result<Value, String> 
     let bucket_text = if bucket == "portrait" { "竖屏" } else { "横屏" };
 
     let path = engine.config_path().to_path_buf();
-    let removed = engine.with_config(|config| config.layouts.remove(&identity, &bucket));
-    let problems = engine.with_config(|config| {
+    let (removed, problems) = engine.with_config(|config| {
+        let backup = config.clone();
+        let removed = config.layouts.remove(&identity, &bucket);
         let mut problems = Vec::new();
         if removed {
             if let Err(err) = config.save(&path) {
                 problems.push(err.to_string());
             }
         }
-        problems
+        if !problems.is_empty() {
+            *config = backup;
+        }
+        (removed, problems)
     });
     if !problems.is_empty() {
         return Err(problems.join("；"));
@@ -1014,8 +1049,8 @@ fn wizard_check(engine: &Arc<Engine>, params: &Value) -> Value {
     if step == 1 {
         let (_, group, _) = engine.run_adb(&["shell", "id"]);
         let (_, opened, _) = engine.run_adb(&["shell", "exec 3<>/dev/uhid && echo OPEN_OK"]);
-        let has_group = group.contains("uhid");
-        let can_open = opened.contains("OPEN_OK");
+        let has_group = diagnostics::parse_uhid_group(&group);
+        let can_open = diagnostics::parse_uhid_open(&opened);
         let text = [
             format!("uhid 组：{}", if has_group { "有" } else { "无" }),
             format!("/dev/uhid 可打开：{}", if can_open { "是" } else { "否" }),
