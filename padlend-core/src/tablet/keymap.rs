@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use super::uhid::{
-    KEYBOARD_KRO, KEYBOARD_REPORT_SIZE, MOD_LEFT_ALT, MOD_LEFT_CTRL, MOD_LEFT_GUI, MOD_LEFT_SHIFT,
+    KEYBOARD_KRO, MOD_LEFT_ALT, MOD_LEFT_CTRL, MOD_LEFT_GUI, MOD_LEFT_SHIFT,
     MOD_RIGHT_ALT, MOD_RIGHT_CTRL, MOD_RIGHT_GUI, MOD_RIGHT_SHIFT,
 };
 
@@ -124,29 +124,6 @@ pub const EXTENDED_TABLE: &[(i32, u8)] = &[
     (0xBE, 0x37), // VK_OEM_PERIOD ".>"
     (0xE2, 0x64), // VK_OEM_102    非美式键盘的反斜杠/竖线键
 ];
-
-// ---------------------------------------------------------------------------
-// 错误（Python 抛 ValueError）
-// ---------------------------------------------------------------------------
-
-/// 6KRO 报告构造错误；对应 Python `key_report` 抛出的 `ValueError`。
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum KeymapError {
-    /// 一帧最多 6 个键（修饰键不占槽位）。
-    #[error("6KRO 最多 {max} 个键，收到 {got} 个")]
-    TooManyUsages {
-        /// 上限（[MAX_USAGES]）。
-        max: usize,
-        /// 实际收到的键数。
-        got: usize,
-    },
-    /// 修饰位图必须是 0..=255。
-    #[error("修饰位图越界: {0}")]
-    ModifierOutOfRange(i64),
-    /// 槽位里的 HID usage 必须是 0..=255（0 = 空槽）。
-    #[error("HID usage 越界: {0}")]
-    UsageOutOfRange(String),
-}
 
 // ---------------------------------------------------------------------------
 // 映射表
@@ -366,49 +343,6 @@ pub fn modifier_bit(vk: i32, scan: i32, is_extended: bool) -> Option<u8> {
         return Some(if extended { MOD_RIGHT_ALT } else { MOD_LEFT_ALT });
     }
     None
-}
-
-/// 构造 8 字节 6KRO 报告：`[mod, 0x00, k1..k6]`（6.7.2）。
-///
-/// **生产不发包**：真机报告由 `session.rs` 直接调 [`super::uhid::keyboard_report`]
-/// 组装（去重、跳 0、6KRO 先按优先）。这里保留严格校验版（对应 Python
-/// `keymap.key_report` 抛 `ValueError` 的语义）供单测与 Python 对照，
-/// `KeymapError` 的三个变体也由它覆盖；不要把它接回发送热路径，两套组装器
-/// 语义不同（这个会拒收第 7 个键、不跳 0、不去重）。
-///
-/// 与 Python 一样做**全量校验**：超过 6 个键、修饰位图超出 0..=255、任一 usage
-/// 超出 0..=255 都返回 `Err`（Python 抛 `ValueError`）。本函数**不去重、不跳 0**：
-/// 那是 [`super::uhid::keyboard_report`] 的职责。
-///
-/// 泛型参数只为了同时接受 `&[u8]`（状态机输出）与 `&[i32]`（外部调用），不改变语义。
-pub fn key_report<M, U>(modifier: M, usages: &[U]) -> Result<[u8; KEYBOARD_REPORT_SIZE], KeymapError>
-where
-    M: Into<i64>,
-    U: Copy + Into<i64>,
-{
-    if usages.len() > MAX_USAGES {
-        return Err(KeymapError::TooManyUsages {
-            max: MAX_USAGES,
-            got: usages.len(),
-        });
-    }
-    let modifier = modifier.into();
-    if !(0..=0xFF).contains(&modifier) {
-        return Err(KeymapError::ModifierOutOfRange(modifier));
-    }
-    let mut slots: Vec<i64> = usages.iter().map(|usage| (*usage).into()).collect();
-    slots.resize(MAX_USAGES, 0);
-    if slots.iter().any(|&usage| !(0..=0xFF).contains(&usage)) {
-        // 与 Python 的 f"HID usage 越界: {slots}" 对齐（Rust 的 {:?} 对 Vec 同样输出 [a, b, ...]）。
-        return Err(KeymapError::UsageOutOfRange(format!("{slots:?}")));
-    }
-
-    let mut report = [0u8; KEYBOARD_REPORT_SIZE];
-    report[0] = modifier as u8;
-    for (slot, &usage) in slots.iter().enumerate() {
-        report[2 + slot] = usage as u8;
-    }
-    Ok(report)
 }
 
 /// 记一条告警：写 stderr（生产观察）并保留一份给 [`Keymap::warnings`]（测试/排查）。
@@ -683,12 +617,12 @@ mod tests {
 
     /// 一个"按下"事件。
     fn ev(vk: i32) -> KeyEvent {
-        KeyEvent::key_down(vk)
+        KeyEvent::new(vk, 0, false, true)
     }
 
     /// 一个"抬起"事件。
     fn up(vk: i32) -> KeyEvent {
-        KeyEvent::key_up(vk)
+        KeyEvent::new(vk, 0, false, false)
     }
 
     /// 带扫描码/扩展位的事件。
@@ -1080,53 +1014,4 @@ mod tests {
         assert!(!km.is_passthrough(&ev(0x41)));
     }
 
-    // -- 8 字节报告 --------------------------------------------------------
-
-    #[test]
-    fn key_report_layout() {
-        let report = key_report(MOD_LEFT_CTRL, &[0x04, 0x05]).unwrap();
-        assert_eq!(report, [0x01, 0x00, 0x04, 0x05, 0x00, 0x00, 0x00, 0x00]);
-        assert_eq!(report.len(), KEYBOARD_REPORT_SIZE);
-        // 不满 6 个时补 0
-        let empty: [u8; 0] = [];
-        assert_eq!(key_report(0, &empty).unwrap(), [0u8; 8]);
-    }
-
-    #[test]
-    fn key_report_from_state_machine() {
-        let mut km = Keymap::new();
-        km.on_key(&ev(VK_LCONTROL));
-        km.on_key(&ev(0x41));
-        let (mods, usages) = km.on_key(&ev(0x42));
-        assert_eq!(
-            key_report(mods, &usages).unwrap(),
-            [0x01, 0x00, 0x04, 0x05, 0x00, 0x00, 0x00, 0x00]
-        );
-        // 状态机的 &[u8] 与外部 &[i32] 都能直接传
-        assert_eq!(key_report(0, &[0x04]).unwrap(), [0x00, 0x00, 0x04, 0, 0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn key_report_rejects_invalid_input() {
-        assert_eq!(
-            key_report(0, &[0x04u8; 7]).unwrap_err(),
-            KeymapError::TooManyUsages { max: 6, got: 7 }
-        );
-        let empty: [i32; 0] = [];
-        assert_eq!(
-            key_report(0x100, &empty).unwrap_err(),
-            KeymapError::ModifierOutOfRange(0x100)
-        );
-        assert_eq!(
-            key_report(-1, &empty).unwrap_err(),
-            KeymapError::ModifierOutOfRange(-1)
-        );
-        // 越界 usage 的错误文本带上补零后的 6 个槽位（与 Python 的 f-string 一致）
-        let error = key_report(0, &[0x04, 0x100]).unwrap_err();
-        assert_eq!(
-            error,
-            KeymapError::UsageOutOfRange("[4, 256, 0, 0, 0, 0]".to_string())
-        );
-        assert_eq!(error.to_string(), "HID usage 越界: [4, 256, 0, 0, 0, 0]");
-    }
 }

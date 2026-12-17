@@ -49,15 +49,6 @@ pub const LEGAL_TRANSITIONS: &[(State, &[State])] = &[
     (State::Fault, &[State::Idle]),
 ];
 
-/// 全部状态，顺序与 Python 字典/枚举定义一致（GUI 画状态图时也用这个顺序）。
-pub const ALL_STATES: [State; 5] = [
-    State::Idle,
-    State::Arming,
-    State::Captured,
-    State::Returning,
-    State::Fault,
-];
-
 /// 状态名非法时的错误（Python `State("x")` 抛 `ValueError`）。
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum StateError {
@@ -130,6 +121,15 @@ pub fn can_transition(src: State, dst: State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 测试用全部状态，顺序与 Python 字典/枚举定义一致。
+    const ALL_STATES: [State; 5] = [
+        State::Idle,
+        State::Arming,
+        State::Captured,
+        State::Returning,
+        State::Fault,
+    ];
 
     /// 逐条对应 `core/state.py` 的 `LEGAL_TRANSITIONS` 字面量（冻结契约）。
     #[test]

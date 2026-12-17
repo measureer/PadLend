@@ -367,14 +367,6 @@ pub trait SessionPort: Send + Sync + fmt::Debug {
         None
     }
 
-    /// 请求会话把 pointer_speed 归零；None = 不支持。
-    ///
-    /// 扩展面：生产 Router 当前不调用（2.0.4 起指针速度复查走会话后台缓存）；
-    /// 模拟会话与诊断/测试仍实现并调用它。
-    fn ensure_pointer_speed(&self) -> Option<Result<(), RouterError>> {
-        None
-    }
-
     /// 链路探针：adb 还通不通；None = 不支持（按健康处理）。
     ///
     /// 控制通道是 adb forward 出来的本地 socket，平板掉线时它不会报错，
@@ -445,41 +437,6 @@ pub trait SessionPort: Send + Sync + fmt::Debug {
         false
     }
 
-    /// 取一份足够新的设备事实，必要时同步补查一次（2.5.6：入口几何用）。
-    ///
-    /// 与 refresh_orientation 的区别：那个是异步预热（不阻塞输入路径），这个是
-    /// **有界阻塞** —— 只在进入 CAPTURED 之前调一次，拿不到新结果就按旧事实继续。
-    /// 默认返回 None：模拟会话与测试替身没有 adb，Router 沿用自己的 facts。
-    fn fresh_facts(&self, _max_age_s: f64, _timeout_s: f64) -> Option<DeviceFacts> {
-        None
-    }
-
-    /// 2.6.2：入口专用的事实刷新 —— facts 和指针真值**任一**过期都要同步补查。
-    ///
-    /// `fresh_facts` 只看 facts 的年龄：贴边预热刚查过时 facts 很新，直接返回缓存，
-    /// 连 dumpsys 都不跑；可入口 warp 要的是指针真值，而真值只要发过一条位移报文
-    /// 就被作废（session.rs 的 note_pointer_moved）。两条判据不一致，入口就会退化
-    /// 成 230 条归零扫屏。实现方必须在同一次 `dumpsys input` 里把两者都刷新掉。
-    /// 扩展面：生产 Router 当前不调用（入口改用 `fresh_facts`）；
-    /// 会话实现与测试保留，便于单独验证"facts 与真值一起刷新"的语义。
-    fn fresh_entry_facts(&self, max_age_s: f64, timeout_s: f64) -> Option<DeviceFacts> {
-        self.fresh_facts(max_age_s, timeout_s)
-    }
-
-    /// 2.6.2：交还前取一份真值。缓存被我们自己的位移报文作废就同步补查一次。
-    ///
-    /// 出口的 `along` 直接决定 PC 光标出现在屏幕边缘的哪一点。接管期间
-    /// `sync_pointer_truth` 不再更新模型（state == Captured 直接返回），正常
-    /// 移动和纠偏的计数都会让模型与真实指针分叉；交还这一下是最后一个能校正
-    /// 的机会。与 `fresh_entry_facts` 一样是**有界阻塞**，只在这一下调用；
-    /// 拿不到（没有 adb / 设备不提供真值通道 / 超时）就返回 None，Router 保持
-    /// 原模型，行为不比修复前更差。默认只看缓存：测试替身没有 adb 通道。
-    /// 扩展面：生产 Router 当前不调用（出口门控读 `pointer_truth` 缓存）；
-    /// 会话实现与测试保留。
-    fn fresh_exit_truth(&self, _timeout_s: f64) -> Option<(f64, f64)> {
-        self.pointer_truth(C::POINTER_FACT_MAX_AGE_S)
-    }
-
     /// 2.6.3：这台设备上次学到的入口 warp 比例（px/计数）。
     ///
     /// 学到的比例只存在 Router 内存里时，重启软件后的第一次入口又得用
@@ -493,17 +450,6 @@ pub trait SessionPort: Send + Sync + fmt::Debug {
 
     /// 2.6.3：记住这台设备实测的入口 warp 比例。默认不写。
     fn save_warp_ratio(&self, _serial: &str, _ratio: f64) {}
-
-    /// 2.6.3：发一条 1 计数位移，让 Android 给 UHID 鼠标建立光标 sprite。
-    ///
-    /// 第一次穿屏时我们还没发过任何带位移的报文，`dumpsys input` 里没有
-    /// hoveringPointers —— 入口只能靠 230 条归零扫屏（0.46s，指针先甩到
-    /// 左上角再回来）。先发 1 个计数，紧接着的补查就能读到真值，入口从
-    /// 真值直接 warp，不再扫屏。默认 false：测试替身没有"指针存在性"。
-    /// 扩展面：生产 Router 当前不调用；会话实现与测试保留。
-    fn prime_pointer(&self) -> bool {
-        false
-    }
 
     /// 请求会话立刻补查一次平板指针真值（2.6.0：入口落点闭环纠偏用）。
     ///
@@ -6381,7 +6327,6 @@ mod tests {
         stop_calls: AtomicI32,
         reconnect_calls: AtomicI32,
         health_calls: AtomicI32,
-        ensure_pointer_speed_calls: AtomicI32,
         cancel_calls: AtomicI32,
         facts_callback: Mutex<Option<Arc<dyn Fn(DeviceFacts) + Send + Sync>>>,
         clipboard_callback: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
@@ -6398,10 +6343,6 @@ mod tests {
         health_panics: AtomicI32,
         /// refresh_orientation 被调用次数（2.5.x 贴边预热）。
         refresh_orientation_calls: AtomicI32,
-        /// fresh_facts 被调用次数（2.5.6 入口前补查）。
-        fresh_facts_calls: AtomicI32,
-        /// fresh_facts 的返回值；None 表示“没有更新的事实”（默认，等价于旧行为）。
-        fresh_facts_result: Mutex<Option<DeviceFacts>>,
         /// 2.6.0：指针真值（None = 会话不知道，入口走重同步）。
         pointer_truth: Mutex<Option<(f64, f64)>>,
         /// 2.6.1：设备是否提供真值通道（false = HarmonyOS，入口走沿边轴重同步）。
@@ -6410,9 +6351,6 @@ mod tests {
         saved_warp_ratios: Mutex<Vec<(String, f64)>>,
         /// 2.6.3：模拟落盘后重启：入口能读回的比例。
         stored_warp_ratio: Mutex<Option<(String, f64)>>,
-        /// 2.6.3：prime_pointer 是否生效，以及建指针时报告的坐标。
-        prime_enabled: AtomicBool,
-        prime_truth: Mutex<(f64, f64)>,
         /// 2.6.6：真值样本的时间栅栏，模拟 session.rs 的 note_pointer_moved 语义：
         /// 采样之后只要再发过带位移的报文，这份样本就不再等于真实指针。
         move_fence: Mutex<u64>,
@@ -6483,12 +6421,6 @@ mod tests {
         /// 模拟上次运行落盘的比例（重启后入口应读到）。
         fn set_stored_warp_ratio(&self, serial: &str, ratio: f64) {
             *lock_mutex(&self.stored_warp_ratio) = Some((serial.to_string(), ratio));
-        }
-
-        /// 让 prime_pointer 成功，并把指针放在给定位置。
-        fn set_prime(&self, truth: (f64, f64)) {
-            *lock_mutex(&self.prime_truth) = truth;
-            self.prime_enabled.store(true, Ordering::SeqCst);
         }
 
         /// 已写盘的 warp 比例。
@@ -6641,16 +6573,6 @@ mod tests {
             lock_mutex(&self.saved_warp_ratios).push((serial.to_string(), ratio));
         }
 
-        /// 2.6.3：模拟 nudge 之后 Android 建立了指针（直接给真值）。
-        fn prime_pointer(&self) -> bool {
-            if !self.prime_enabled.load(Ordering::SeqCst) {
-                return false;
-            }
-            let truth = *lock_mutex(&self.prime_truth);
-            *lock_mutex(&self.pointer_truth) = Some(truth);
-            true
-        }
-
         fn health(&self) -> Result<Option<HealthReport>, RouterError> {
             self.health_calls.fetch_add(1, Ordering::SeqCst);
             let panics = self.health_panics.load(Ordering::SeqCst);
@@ -6705,11 +6627,6 @@ mod tests {
             Some(Ok(self.facts()))
         }
 
-        fn ensure_pointer_speed(&self) -> Option<Result<(), RouterError>> {
-            self.ensure_pointer_speed_calls.fetch_add(1, Ordering::SeqCst);
-            Some(Ok(()))
-        }
-
         fn link_probe(&self) -> Option<Result<(), RouterError>> {
             if *lock_mutex(&self.link_ok) {
                 Some(Ok(()))
@@ -6729,11 +6646,6 @@ mod tests {
         fn refresh_orientation(&self) -> bool {
             self.refresh_orientation_calls.fetch_add(1, Ordering::SeqCst);
             true
-        }
-
-        fn fresh_facts(&self, _max_age_s: f64, _timeout_s: f64) -> Option<DeviceFacts> {
-            self.fresh_facts_calls.fetch_add(1, Ordering::SeqCst);
-            lock_mutex(&self.fresh_facts_result).clone()
         }
 
         fn cancel_start(&self) -> bool {
@@ -8334,7 +8246,6 @@ mod tests {
     #[test]
     fn entry_never_sends_the_home_pin_sweep() {
         let rig = make_rig(test_config());
-        rig.session.set_prime((500.0, 1450.0));
         rig.desktop.set_cursor(Some((1919, 500)));
         rig.raw(5, 0);
         assert_eq!(rig.router.state(), State::Arming, "应先进入 ARMING");
@@ -8862,16 +8773,8 @@ mod tests {
     #[test]
     fn entering_capture_uses_cached_facts_without_adb() {
         let rig = make_rig(test_config());
-        *lock_mutex(&rig.session.fresh_facts_result) = Some(DeviceFacts::new(
-            "FAKE0001", "FAKE", 2560, 1600, 1, 1.312, 0,
-        ));
         rig.capture_manually();
         rig.settle();
-        assert_eq!(
-            rig.session.fresh_facts_calls.load(Ordering::SeqCst),
-            0,
-            "入口不能再同步跑 dumpsys"
-        );
         let estimator = rig.router.estimator().expect("应当有估计器");
         assert_eq!(
             (estimator.width(), estimator.height()),

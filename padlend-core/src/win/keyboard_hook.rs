@@ -1079,7 +1079,7 @@ mod tests {
             on_event: Arc::new(|_event| panic!("回调炸了")),
         };
         assert!(
-            !deliver(&panicking, &KeyEvent::key_down(0x41)),
+            !deliver(&panicking, &KeyEvent::new(0x41, 0, false, true)),
             "回调 panic 的返回值必须是「不吞键」"
         );
         assert_eq!(panicking.health.callback_errors(), 1);
@@ -1088,7 +1088,7 @@ mod tests {
             health: Arc::new(HookHealth::new()),
             on_event: Arc::new(|_event| true),
         };
-        assert!(deliver(&swallowing, &KeyEvent::key_down(0x41)));
+        assert!(deliver(&swallowing, &KeyEvent::new(0x41, 0, false, true)));
         assert_eq!(swallowing.health.callback_errors(), 0);
     }
 

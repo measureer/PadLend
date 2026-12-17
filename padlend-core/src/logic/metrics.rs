@@ -108,10 +108,6 @@ impl Snapshot {
         Ok(serde_json::to_value(self)?)
     }
 
-    /// 转成一行 JSON（破坏性写入前做 diff 时用）。
-    pub fn to_json(&self) -> Result<String, MetricsError> {
-        Ok(serde_json::to_string(self)?)
-    }
 }
 
 /// 滑窗内部状态；所有字段都在 [`Metrics`] 的锁里。
@@ -667,7 +663,7 @@ mod tests {
             metrics.record_latency(value);
         }
         assert_eq!(
-            metrics.snapshot().to_json().unwrap(),
+            serde_json::to_string(&metrics.snapshot()).unwrap(),
             concat!(
                 "{\"raw_hz\":1000.0,\"send_hz\":500.0,\"backlog\":3,",
                 "\"drop_pct\":0.5,\"cpu_pct\":0.0,\"mem_mb\":0.0,",

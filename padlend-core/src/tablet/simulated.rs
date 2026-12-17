@@ -62,7 +62,6 @@ pub struct SimulatedSession {
     texts: Mutex<Vec<String>>,
     clipboards: Mutex<Vec<String>>,
     cursor: Mutex<(i32, i32)>,
-    pointer_speed_calls: Mutex<usize>,
     clipboard_callback: Mutex<Option<Arc<dyn Fn(String) + Send + Sync>>>,
     facts_callback: Mutex<Option<Arc<dyn Fn(DeviceFacts) + Send + Sync>>>,
     acked: Mutex<HashMap<u64, usize>>,
@@ -104,7 +103,6 @@ impl SimulatedSession {
             texts: Mutex::new(Vec::new()),
             clipboards: Mutex::new(Vec::new()),
             cursor: Mutex::new((0, 0)),
-            pointer_speed_calls: Mutex::new(0),
             clipboard_callback: Mutex::new(None),
             facts_callback: Mutex::new(None),
             acked: Mutex::new(HashMap::new()),
@@ -165,14 +163,6 @@ impl SimulatedSession {
     /// 当前光标位置（累加 dx/dy）。
     pub fn cursor(&self) -> (i32, i32) {
         self.cursor.lock().map(|guard| *guard).unwrap_or((0, 0))
-    }
-
-    /// ensure_pointer_speed 被调用次数。
-    pub fn pointer_speed_calls(&self) -> usize {
-        self.pointer_speed_calls
-            .lock()
-            .map(|guard| *guard)
-            .unwrap_or(0)
     }
 
     /// 按下沿次数（previous == 0 且 bit0 置位）。
@@ -368,13 +358,6 @@ impl SessionPort for SimulatedSession {
 
     fn reconnect(&self) -> Option<Result<Option<DeviceFacts>, RouterError>> {
         Some(self.start().map(Some))
-    }
-
-    fn ensure_pointer_speed(&self) -> Option<Result<(), RouterError>> {
-        if let Ok(mut guard) = self.pointer_speed_calls.lock() {
-            *guard += 1;
-        }
-        Some(Ok(()))
     }
 
     fn set_cursor_pos(&self, x: i32, y: i32) -> bool {
@@ -636,10 +619,6 @@ mod tests {
         assert_eq!(health.sent, 1);
         assert_eq!(health.consecutive_failures, 0);
         assert!(health.is_healthy());
-        assert!(SessionPort::ensure_pointer_speed(&session)
-            .expect("应当支持")
-            .is_ok());
-        assert_eq!(session.pointer_speed_calls(), 1);
         session.clear();
         assert!(session.reports().is_empty());
         assert_eq!(session.cursor(), (0, 0));
@@ -684,4 +663,3 @@ mod tests {
         assert!(size.contains("Physical size"));
     }
 }
-

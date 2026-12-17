@@ -77,7 +77,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WNDCLASSEXW, WS_POPUP,
 };
 
-use crate::logic::geometry::{Edge, EdgeSegment, Rect};
+use crate::logic::geometry::Rect;
 
 // ---------------------------------------------------------------------------
 // 常量（与 Python 模块级常量逐字对齐）
@@ -852,80 +852,6 @@ pub fn cleanup_orphan_mask_with(api: &dyn OrphanApi) -> Option<u32> {
     }
     api.unclip();
     Some(pid)
-}
-
-// ---------------------------------------------------------------------------
-// 几何：边缘 1px 条
-// ---------------------------------------------------------------------------
-
-/// 把外轮廓边段换算成 `ClipCursor` 用的边缘条（6.6：边缘 1px 条）。
-///
-/// 条带沿边方向被 `span_start`/`span_end` 限制在显示器范围内；如果边段完全落在显示器
-/// 之外（摆位过期），退回整条边 —— 宁可锁住整条边，也不要产生非法矩形。
-pub fn clip_rect_for_segment(
-    monitor_rect: Rect,
-    segment: &EdgeSegment,
-    thickness: Option<i32>,
-) -> Rect {
-    let band = thickness.unwrap_or(crate::constants::EDGE_BAND_PX).max(1);
-    match segment.edge {
-        Edge::Left => {
-            let mut top = monitor_rect.top.max(segment.span_start);
-            let mut bottom = monitor_rect.bottom.min(segment.span_end);
-            if bottom <= top {
-                top = monitor_rect.top;
-                bottom = monitor_rect.bottom;
-            }
-            Rect::new(
-                monitor_rect.left,
-                top,
-                (monitor_rect.left + band).min(monitor_rect.right),
-                bottom,
-            )
-        }
-        Edge::Right => {
-            let mut top = monitor_rect.top.max(segment.span_start);
-            let mut bottom = monitor_rect.bottom.min(segment.span_end);
-            if bottom <= top {
-                top = monitor_rect.top;
-                bottom = monitor_rect.bottom;
-            }
-            Rect::new(
-                (monitor_rect.right - band).max(monitor_rect.left),
-                top,
-                monitor_rect.right,
-                bottom,
-            )
-        }
-        Edge::Top => {
-            let mut left = monitor_rect.left.max(segment.span_start);
-            let mut right = monitor_rect.right.min(segment.span_end);
-            if right <= left {
-                left = monitor_rect.left;
-                right = monitor_rect.right;
-            }
-            Rect::new(
-                left,
-                monitor_rect.top,
-                right,
-                (monitor_rect.top + band).min(monitor_rect.bottom),
-            )
-        }
-        Edge::Bottom => {
-            let mut left = monitor_rect.left.max(segment.span_start);
-            let mut right = monitor_rect.right.min(segment.span_end);
-            if right <= left {
-                left = monitor_rect.left;
-                right = monitor_rect.right;
-            }
-            Rect::new(
-                left,
-                (monitor_rect.bottom - band).max(monitor_rect.top),
-                right,
-                monitor_rect.bottom,
-            )
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2398,79 +2324,6 @@ mod tests {
             mask.diagnose()
         );
         mask.hide();
-    }
-
-    // -----------------------------------------------------------------------
-    // 边缘 1px 条几何（show 的 clip_rect 由 Router 用同名纯函数算出）
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn clip_rect_for_full_edge() {
-        let cases = [
-            (Edge::Left, 1080, Rect::new(0, 0, 1, 1080)),
-            (Edge::Right, 1080, Rect::new(1919, 0, 1920, 1080)),
-            (Edge::Top, 1920, Rect::new(0, 0, 1920, 1)),
-            (Edge::Bottom, 1920, Rect::new(0, 1079, 1920, 1080)),
-        ];
-        for (edge, span_end, expected) in cases {
-            let segment = EdgeSegment::new(1, edge, 0, span_end).unwrap();
-            assert_eq!(
-                clip_rect_for_segment(MON_A, &segment, None),
-                expected,
-                "{edge}"
-            );
-        }
-    }
-
-    #[test]
-    fn clip_rect_respects_span() {
-        let segment = EdgeSegment::new(1, Edge::Left, 100, 300).unwrap();
-        assert_eq!(
-            clip_rect_for_segment(MON_A, &segment, None),
-            Rect::new(0, 100, 1, 300)
-        );
-    }
-
-    #[test]
-    fn clip_rect_clips_span_to_monitor() {
-        let segment = EdgeSegment::new(1, Edge::Right, -50, 200).unwrap();
-        assert_eq!(
-            clip_rect_for_segment(MON_B, &segment, None),
-            Rect::new(3839, 0, 3840, 200)
-        );
-    }
-
-    #[test]
-    fn clip_rect_falls_back_for_stale_span() {
-        let segment = EdgeSegment::new(1, Edge::Left, 5000, 6000).unwrap();
-        assert_eq!(
-            clip_rect_for_segment(MON_A, &segment, None),
-            Rect::new(0, 0, 1, 1080)
-        );
-    }
-
-    #[test]
-    fn clip_rect_uses_thickness_override() {
-        let segment = EdgeSegment::new(1, Edge::Left, 0, 1080).unwrap();
-        assert_eq!(
-            clip_rect_for_segment(MON_A, &segment, Some(3)),
-            Rect::new(0, 0, 3, 1080)
-        );
-    }
-
-    #[test]
-    fn clip_rect_handles_negative_origin_monitor() {
-        let monitor = Rect::new(-1920, 0, 0, 1080);
-        let left = EdgeSegment::new(1, Edge::Left, 0, 1080).unwrap();
-        let right = EdgeSegment::new(1, Edge::Right, 0, 1080).unwrap();
-        assert_eq!(
-            clip_rect_for_segment(monitor, &left, None),
-            Rect::new(-1920, 0, -1919, 1080)
-        );
-        assert_eq!(
-            clip_rect_for_segment(monitor, &right, None),
-            Rect::new(-1, 0, 0, 1080)
-        );
     }
 
     // -----------------------------------------------------------------------

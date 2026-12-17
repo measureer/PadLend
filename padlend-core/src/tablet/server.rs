@@ -43,8 +43,8 @@ pub fn verify_cmd() -> String {
         C::HID_KEYBOARD_DEVICE_NAME
     )
 }
-/// 清理阶段的超时（秒）。
-const CLEANUP_TIMEOUT: f64 = 2.0;
+/// `pgrep` 进程探测超时（秒）。
+const PROCESS_PROBE_TIMEOUT: f64 = 2.0;
 /// 校验轮询间隔：UHID 摘除是内核异步做的，destroy 之后立刻 dumpsys 仍可能
 /// 数到旧设备，所以在窗口内反复采样，只有持续非 0 才判脏。
 const VERIFY_POLL_MS: u64 = 100;
@@ -321,7 +321,7 @@ impl ScrcpyServer {
         }
         KILL_PATTERNS
             .iter()
-            .any(|pattern| self.adb.shell_ok(&["pgrep", "-f", pattern], CLEANUP_TIMEOUT))
+            .any(|pattern| self.adb.shell_ok(&["pgrep", "-f", pattern], PROCESS_PROBE_TIMEOUT))
     }
 
     /// 分配并建立端口转发（对应 forward）。
@@ -373,17 +373,6 @@ impl ScrcpyServer {
         if let Some(port) = self.port() {
             self.adb.forward_remove(port);
         }
-    }
-
-    /// 推送 → 清理 → 启动 → 转发，返回端口（对应 start）。
-    ///
-    /// **仅测试调用**：生产启动序列在 session.rs（多路通道、超时与清理窗口都不同），
-    /// 改这里不会改变真机行为。
-    pub fn start(&self) -> Result<u16, AdbError> {
-        self.push_if_needed()?;
-        let _ = self.kill(5.0);
-        self.spawn()?;
-        self.forward()
     }
 
     /// 杀掉远端残留与本进程启动的服务端（对应 kill）。
@@ -476,29 +465,6 @@ impl ScrcpyServer {
         }
     }
 
-    /// 退出序列（对应 stop）：kill → forward --remove → 校验，失败重试一次。
-    /// 返回最终是否干净。
-    ///
-    /// **仅测试调用**：生产退出序列在 session.rs 的 stop/teardown（清理窗口与补刀
-    /// 时机不同），改这里不会改变真机行为。
-    pub fn stop(&self) -> bool {
-        if let Err(error) = self.kill(5.0) {
-            eprintln!("[tablet.server] kill 失败: {}", error.detail);
-        }
-        self.forward_remove();
-        if self.verify_clean(CLEANUP_TIMEOUT) {
-            return true;
-        }
-        eprintln!(
-            "[tablet.server] 清理校验失败：{}；重试一次 pkill",
-            self.verify_detail()
-        );
-        std::thread::sleep(Duration::from_millis(200));
-        for pattern in KILL_PATTERNS {
-            self.adb.shell_ok(&["pkill", "-9", "-f", pattern], CLEANUP_TIMEOUT);
-        }
-        self.verify_clean(CLEANUP_TIMEOUT)
-    }
 }
 
 impl fmt::Display for ScrcpyServer {
@@ -786,8 +752,6 @@ mod tests {
         /// shell_results 用完后重复最后一条（模拟"持续脏"的远端）。
         repeat_last: bool,
         last_result: Option<(i32, String)>,
-        /// 模型：kill() 的 3 次 pkill 之后仍有幽灵设备，重试 pkill 之后才干净。
-        ghost_until_retry_pkill: bool,
         spawned: Vec<String>,
         stats: Option<Arc<Mutex<ChildStats>>>,
     }
@@ -844,13 +808,6 @@ mod tests {
             fake
         }
 
-        fn with_ghost_until_retry_pkill(self) -> Self {
-            if let Ok(mut guard) = self.state.lock() {
-                guard.ghost_until_retry_pkill = true;
-            }
-            self
-        }
-
         fn snapshot(&self) -> std::sync::MutexGuard<'_, FakeState> {
             self.state.lock().expect("fake adb 状态锁")
         }
@@ -863,15 +820,6 @@ mod tests {
 
         fn shell_result(&self, _args: &[&str], _timeout: f64) -> (i32, String) {
             let mut guard = self.snapshot();
-            if guard.ghost_until_retry_pkill {
-                // stop() 先跑 kill()（3 次 pkill），重试只在那之后发生。
-                let cleaned = guard.shell_ok_calls.len() > 3;
-                return if cleaned {
-                    (0, "0".to_string())
-                } else {
-                    (0, "2".to_string())
-                };
-            }
             if let Some(result) = guard.shell_results.pop_front() {
                 guard.last_result = Some(result.clone());
                 return result;
@@ -1256,18 +1204,6 @@ mod tests {
     }
 
     #[test]
-    fn stop_retries_pkill_when_the_device_stays_dirty() {
-        // 幽灵设备只在重试 pkill 之后消失：第一次 verify 会轮询满窗口 → 判脏。
-        let adb = FakeAdb::new().with_ghost_until_retry_pkill();
-        let server = server_with(&adb, Some(2000));
-        assert!(server.stop());
-        let guard = adb.snapshot();
-        // 第一次 kill 3 次 pkill，重试再 3 次。
-        assert_eq!(guard.shell_ok_calls.len(), 6);
-        assert_eq!(guard.forward_removes, vec![2000]);
-    }
-
-    #[test]
     fn running_falls_back_to_pgrep() {
         let adb = FakeAdb::new().with_shell_ok(vec![false, true]);
         let server = server_with(&adb, Some(2000));
@@ -1276,27 +1212,4 @@ mod tests {
         assert_eq!(guard.shell_ok_calls.len(), 2);
     }
 
-    #[test]
-    fn start_sequence_pushes_then_kills_then_spawns_then_forwards() {
-        let dir = TempDir::new("start");
-        let (jar, sums) = write_jar(&dir, b"fresh", None);
-        let adb = FakeAdb::new().with_md5(None).with_forwards(vec![true]);
-        let server = ScrcpyServer::with_parts(
-            Arc::new(adb.clone()),
-            Some(2000),
-            Some(jar),
-            None,
-            None,
-            false,
-        )
-        .with_sums(Some(sums));
-        assert_eq!(server.start().expect("应当启动"), 2000);
-        let guard = adb.snapshot();
-        assert_eq!(guard.pushes.len(), 1);
-        assert_eq!(guard.spawned.len(), 1);
-        // 启动前必须先清理（kill 的 3 个 pkill），forward_remove 先摘后建。
-        assert_eq!(guard.shell_ok_calls.len(), 3);
-        assert_eq!(guard.forward_removes, vec![2000]);
-        assert_eq!(server.port(), Some(2000));
-    }
 }

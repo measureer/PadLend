@@ -48,10 +48,6 @@ impl RawDelta {
         }
     }
 
-    /// 有位移或滚轮（只有按键变化时 Router 仍要处理，所以按键不计入）。
-    pub fn has_motion(&self) -> bool {
-        self.dx != 0 || self.dy != 0 || self.wheel != 0
-    }
 }
 
 /// 一次键盘事件（`WH_KEYBOARD_LL`）。
@@ -78,18 +74,6 @@ impl KeyEvent {
         }
     }
 
-    pub fn key_down(vk: i32) -> Self {
-        Self::new(vk, 0, false, true)
-    }
-
-    pub fn key_up(vk: i32) -> Self {
-        Self::new(vk, 0, false, false)
-    }
-
-    pub fn with_timestamp(mut self, ts: f64) -> Self {
-        self.ts = ts;
-        self
-    }
 }
 
 #[cfg(test)]
@@ -107,19 +91,11 @@ mod tests {
     }
 
     #[test]
-    fn raw_delta_detects_motion() {
-        assert!(!RawDelta::default().has_motion());
-        // 只有按键变化不算位移：Router 仍会处理这条事件。
-        assert!(!RawDelta::new(0, 0, 1, 0, false, 0.0).has_motion());
-        assert!(RawDelta::new(3, 0, 0, 0, false, 0.0).has_motion());
-        assert!(RawDelta::new(0, 0, 0, 120, false, 0.0).has_motion());
-    }
-
-    #[test]
     fn key_event_constructors_keep_down_semantics() {
-        assert!(KeyEvent::key_down(0x41).down);
-        assert!(!KeyEvent::key_up(0x41).down);
-        assert_eq!(KeyEvent::new(0x41, 0x1E, false, true).scan, 0x1E);
-        assert_eq!(KeyEvent::key_down(0x41).with_timestamp(1.5).ts, 1.5);
+        let down = KeyEvent::new(0x41, 0x1E, false, true);
+        assert!(down.down);
+        assert_eq!(down.scan, 0x1E);
+        assert_eq!(down.ts, 0.0);
+        assert!(!KeyEvent::new(0x41, 0, false, false).down);
     }
 }

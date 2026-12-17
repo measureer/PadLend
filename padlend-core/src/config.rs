@@ -325,11 +325,6 @@ impl LayoutsCfg {
         }
     }
 
-    /// 丢弃某设备的全部摆位（Python 的 `drop`，改名避开 `Drop::drop`）。
-    pub fn remove_device(&mut self, serial: &str) {
-        self.devices.remove(&normalize_layout_key(serial));
-    }
-
     /// 删除某设备某方向的摆位；返回是否真的删掉了一条。
     ///
     /// 与 `set` 用同一套归一化（设备身份走 `normalize_layout_key`、方向去空白转小写），
@@ -1001,17 +996,6 @@ impl Config {
     }
 }
 
-/// 快捷入口：默认路径为 `%APPDATA%\PadLend\config.yaml`（对应 Python `load_config(path=None)`）。
-///
-/// 传入路径时等价于 `Config::load(path)`（Python 里测试就是这么用的）；
-/// 只有"默认路径解析失败"（`constants::config_dir` 找不到可写目录）才会返回 `Err`，
-/// 文件本身的损坏一律退化为"默认配置 + issue"。
-pub fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {
-    match path {
-        Some(path) => Ok(Config::load(path)),
-        None => Ok(Config::load(C::config_path()?)),
-    }
-}
 // ---------------------------------------------------------------------------
 // 填充与解析（对应 Python 的 _fill / _section / _parse_layouts）
 // ---------------------------------------------------------------------------

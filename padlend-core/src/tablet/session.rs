@@ -948,7 +948,6 @@ impl SessionBuilder {
             flusher_epoch: AtomicU64::new(0),
             socket_write: Mutex::new(()),
             link_ok: AtomicBool::new(true),
-            pointer_ok: AtomicBool::new(true),
             link: Mutex::new(None),
             link_stop: Mutex::new(None),
             pointer_original: Mutex::new(None),
@@ -1200,29 +1199,8 @@ impl SessionPort for TabletSession {
         Some(self.core.reconnect(None).map_err(|error| error.to_router()))
     }
 
-    /// pointer_speed 复查（2.0.4：只读后台线程的最近结果）。
-    ///
-    /// 真正的 adb 读写挪到了 `link_loop` 后台线程。路由线程每 10s 调一次这里，
-    /// 如果在这一层直接跑 `adb shell settings get`，平板 system_server 一忙就会
-    /// 卡满 5s 超时 —— 那段时间路由线程不 drain 队列，平板上的指针直接冻住。
-    /// 2.0.3 真机实测：注入 600 次移动，平板 /dev/input 侧收到 0 个事件。
-    fn ensure_pointer_speed(&self) -> Option<Result<(), RouterError>> {
-        if self.core.dev_adb_clone().is_none() {
-            return None;
-        }
-        if self.core.pointer_ok.load(Ordering::SeqCst) {
-            Some(Ok(()))
-        } else {
-            Some(Err(RouterError::device_offline(
-                "pointer_speed 复查未通过（后台线程重试中）",
-            )))
-        }
-    }
-
     /// 链路探针（2.0.3）：同样只读缓存值，真正的 adb 探测在 `link_loop` 里。
     ///
-    /// 不能用 ensure_pointer_speed 代劳——那个把「值不是 0」和「adb 超时」
-    /// 都折成 Ok(false)，拿它当心跳会把用户手动改过的 pointer_speed 误判成断线。
     fn link_probe(&self) -> Option<Result<(), RouterError>> {
         if self.core.dev_adb_clone().is_none() {
             // 还没 start：没链路可探，按健康处理，别把启动期算成掉线。
@@ -1294,28 +1272,12 @@ impl SessionPort for TabletSession {
         self.core.request_pointer_refresh()
     }
 
-    fn fresh_facts(&self, max_age_s: f64, timeout_s: f64) -> Option<DeviceFacts> {
-        self.core.fresh_facts(max_age_s, timeout_s)
-    }
-
-    fn fresh_entry_facts(&self, max_age_s: f64, timeout_s: f64) -> Option<DeviceFacts> {
-        self.core.fresh_entry_facts(max_age_s, timeout_s)
-    }
-
-    fn fresh_exit_truth(&self, timeout_s: f64) -> Option<(f64, f64)> {
-        self.core.fresh_exit_truth(timeout_s)
-    }
-
     fn load_warp_ratio(&self, serial: &str) -> Option<f64> {
         self.core.load_warp_ratio(serial)
     }
 
     fn save_warp_ratio(&self, serial: &str, ratio: f64) {
         self.core.save_warp_ratio(serial, ratio);
-    }
-
-    fn prime_pointer(&self) -> bool {
-        self.core.prime_pointer()
     }
 
     fn pointer_truth(&self, max_age_s: f64) -> Option<(f64, f64)> {
@@ -1425,8 +1387,6 @@ struct SessionCore {
     socket_write: Mutex<()>,
     /// 2.0.4：最近一次 adb 心跳是否通（true=通）。路由线程只读这个值。
     link_ok: AtomicBool,
-    /// 2.0.4：最近一次 pointer_speed 复查是否通过。
-    pointer_ok: AtomicBool,
     link: Mutex<Option<JoinHandle<()>>>,
     link_stop: Mutex<Option<Arc<AtomicBool>>>,
     // 待还原的原值
@@ -1550,11 +1510,8 @@ impl SessionCore {
     ///
     /// `facts_at` 原来只在事实**变化**时由 `set_facts` 更新，而
     /// `apply_orientation_value_with` 在朝向不变时直接 return —— 朝向稳定时时间戳
-    /// 永久停在连接那一刻，`facts_age_s()` 一直"过期"。入口的 `fresh_entry_facts`
-    /// 因此几乎每次都判定缓存不能用、同步跑一次 `dumpsys input`；快速穿屏时这
-    /// 几十到几百毫秒直接卡在 Raw Input 线程上（Windows 把手的位移排队，恢复后
-    /// 一次性补发 —— 用户看到的卡顿/瞬移）。朝向轮询/补查成功后戳一下，缓存就
-    /// 能如实反映"刚查过、内容没变"。
+    /// 永久停在连接那一刻。朝向轮询成功后戳一下，缓存时间就能如实反映
+    /// "刚查过、内容没变"。
     fn touch_facts(&self) {
         if self.facts.lock().map(|guard| guard.is_none()).unwrap_or(true) {
             return;
@@ -1734,11 +1691,6 @@ impl SessionCore {
         true
     }
 
-    /// 设备事实距今多少秒（没有事实时 None）。
-    fn facts_age_s(&self) -> Option<f64> {
-        let guard = self.facts_at.lock().ok()?;
-        (*guard).map(|at| at.elapsed().as_secs_f64())
-    }
 
     /// 记一次指针真值（朝向轮询/入口补查里顺带采集，不额外跑 adb）。
     fn apply_pointer_truth(&self, text: &str) {
@@ -1811,73 +1763,6 @@ impl SessionCore {
         }
     }
 
-    /// 同步补查一次朝向，最多等 timeout_s 秒（2.5.6：压线进 CAPTURED 之前用）。
-    ///
-    /// 和 request_orientation_refresh 的分工：那个只是抬旗标、由朝向线程去查，
-    /// 结果要等下一帧才生效；入口几何必须在算之前就是对的，所以这里直接查。
-    /// 只在入口那一下调一次，不是常态轮询（PITFALLS 26 的教训）。
-    ///
-    /// 拿不到新结果（没有 adb、超时、输出里没有 Viewport 行）就返回现有事实：
-    /// 调用方按旧事实继续，行为不比修复前更差。
-    fn refresh_orientation_blocking(&self, timeout_s: f64) -> Option<DeviceFacts> {
-        let device = self.dev_adb_clone()?;
-        // 先记账再查：朝向线程在这期间醒来也不会再排一条 dumpsys。
-        if let Ok(mut guard) = self.orientation_queried_at.lock() {
-            *guard = Some(Instant::now());
-        }
-        if let Ok(text) = device.shell(&["dumpsys", "input"], timeout_s) {
-            if text.contains("orientation=") {
-                self.apply_orientation_quiet(&text);
-            }
-            // 2.6.6：这次 dump 成功 = 事实就是刚查到的，刷新时间戳。
-            self.touch_facts();
-            // 2.6.0：同一次 dump 顺带刷新指针真值（入口对齐估计器用）。
-            self.apply_pointer_truth(&text);
-        }
-        self.facts_clone()
-    }
-
-    /// 取一份足够新的设备事实：比 max_age_s 旧就同步补查一次。
-    fn fresh_facts(&self, max_age_s: f64, timeout_s: f64) -> Option<DeviceFacts> {
-        let facts = self.facts_clone()?;
-        if self.facts_age_s().is_some_and(|age| age <= max_age_s) {
-            return Some(facts);
-        }
-        self.refresh_orientation_blocking(timeout_s)
-    }
-
-    /// 2.6.2：入口专用刷新。facts 够新不代表指针真值够新：发过位移报文之后
-    /// fresh_pointer_truth 一定判 None，可 facts 可能才刚查过 0.5s。入口 warp
-    /// 要真值，所以两条判据都满足才用缓存，否则同步跑一次 dumpsys（同一次
-    /// dump 会把 facts、朝向、真值一起更新）。
-    fn fresh_entry_facts(&self, max_age_s: f64, timeout_s: f64) -> Option<DeviceFacts> {
-        let facts = self.facts_clone()?;
-        let facts_fresh = self.facts_age_s().is_some_and(|age| age <= max_age_s);
-        let truth_fresh = !self.pointer_truth_capable()
-            || self.fresh_pointer_truth(C::POINTER_FACT_MAX_AGE_S).is_some();
-        if facts_fresh && truth_fresh {
-            return Some(facts);
-        }
-        self.refresh_orientation_blocking(timeout_s)
-    }
-
-    /// 2.6.2：交还前取一份真值 —— 缓存没用就同步补一次 `dumpsys input`。
-    ///
-    /// 出口的 along 用估计器算，而接管期间估计器读不到真值：用户推出边的最后
-    /// 一帧位移报文刚把缓存真值作废（`note_pointer_moved`），`fresh_pointer_truth`
-    /// 一定判 None。只读缓存等于没修，所以这里再跑一次补查，拿到样本后用
-    /// `sync_to` 把模型钉正。设备不提供真值通道（HarmonyOS）直接返回 None，
-    /// 不白跑 adb。接受方传的是有界超时（`EXIT_TRUTH_SYNC_S`）。
-    fn fresh_exit_truth(&self, timeout_s: f64) -> Option<(f64, f64)> {
-        if let Some(truth) = self.fresh_pointer_truth(C::POINTER_FACT_MAX_AGE_S) {
-            return Some(truth);
-        }
-        if !self.pointer_truth_capable() {
-            return None;
-        }
-        self.refresh_orientation_blocking(timeout_s);
-        self.fresh_pointer_truth(C::POINTER_FACT_MAX_AGE_S)
-    }
 
     /// 可中断睡眠一个朝向轮询周期；返回 true 表示要退出。
     ///
@@ -1932,13 +1817,6 @@ impl SessionCore {
         let _ = self.store.save(WARP_RATIO_STATE, payload);
     }
 
-    /// 2.6.3：Nudge 一个计数，让 Android 给 UHID 鼠标建立光标 sprite。
-    ///
-    /// 只在入口拿不到真值且设备有真值通道时调用；1 计数 ≈ 几个像素，用户
-    /// 看不见。写失败（socket 还没起来）就返回 false，入口照旧扫角。
-    fn prime_pointer(&self) -> bool {
-        self.send_mouse(0, 0, 1, 0).is_ok()
-    }
 
     fn save_pointer_state(&self, serial: &str, value: i64) {
         let payload = serde_json::json!({"serial": serial, "value": value});
@@ -2059,7 +1937,6 @@ impl SessionCore {
                 self.sock_broken.store(false, Ordering::SeqCst);
                 self.failures.store(0, Ordering::SeqCst);
                 self.link_ok.store(true, Ordering::SeqCst);
-                self.pointer_ok.store(true, Ordering::SeqCst);
                 self.set_last_error("");
                 self.start_flusher();
                 self.start_orientation_watch();
@@ -2332,7 +2209,6 @@ impl SessionCore {
             self.start_watchdog(&device);
         }
         self.link_ok.store(true, Ordering::SeqCst);
-        self.pointer_ok.store(true, Ordering::SeqCst);
         self.set_last_error("");
         Ok(())
     }
@@ -3479,7 +3355,7 @@ impl SessionCore {
     /// 路由线程原先每 10s 直接跑一次 `adb shell settings get system pointer_speed`。
     /// 平板的 system_server 一忙（实测 5s 超时、`settings get` 偶尔要 17s），路由线程
     /// 就被卡住，那段时间不 drain 发送队列 —— 平板上的指针冻住再跳一段。把 adb IO
-    /// 全部挪到这里，路由线程只读 `link_ok` / `pointer_ok`。
+    /// 全部挪到这里，路由线程只读 `link_ok`。
     fn start_link_watch(&self) {
         if self.link.lock().map(|guard| guard.is_some()).unwrap_or(false) {
             return;
@@ -3542,8 +3418,7 @@ impl SessionCore {
                 continue;
             }
             last_pointer = Some(Instant::now());
-            let restored = self.ensure_pointer_speed().unwrap_or(false);
-            self.pointer_ok.store(restored, Ordering::SeqCst);
+            let _ = self.ensure_pointer_speed();
         }
     }
 
@@ -3608,22 +3483,8 @@ impl SessionCore {
         self.apply_orientation_value(parse_orientation(text));
     }
 
-    /// 应用一段 dumpsys input 输出里的朝向，但不回调 Router（2.5.6：入口补查用）。
-    ///
-    /// 补查发生在 `enter_captured` 里，此时 Router 正持有 Inner 锁；事实回调最终会
-    /// 走 `on_session_facts` 再锁一次 Inner —— 同一个线程重入 std::sync::Mutex 会
-    /// 直接死锁。那条路径由 Router 自己用返回的事实更新估计器并广播事件。
-    fn apply_orientation_quiet(&self, text: &str) {
-        self.apply_orientation_value_with(parse_orientation(text), false);
-    }
-
     /// 应用一个朝向值（0..3）：宽高按朝向重算后广播。
     fn apply_orientation_value(&self, orientation: i32) {
-        self.apply_orientation_value_with(orientation, true);
-    }
-
-    /// 应用一个朝向值；`notify` 为 false 时只更新本地事实、不回调。
-    fn apply_orientation_value_with(&self, orientation: i32, notify: bool) {
         let Some(old) = self.facts_clone() else {
             return;
         };
@@ -3655,9 +3516,6 @@ impl SessionCore {
             "[tablet.session] 设备朝向变化: {}x{} orientation={}",
             new_facts.width, new_facts.height, new_facts.orientation
         );
-        if !notify {
-            return;
-        }
         let callback = self
             .facts_callback
             .lock()
@@ -3765,7 +3623,6 @@ impl SessionCore {
         }
         self.set_last_error("");
         self.link_ok.store(true, Ordering::SeqCst);
-        self.pointer_ok.store(true, Ordering::SeqCst);
         if let Ok(mut guard) = self.send_buffer.lock() {
             guard.clear();
         }
@@ -4634,131 +4491,30 @@ mod tests {
         assert!(core.orientation_wake.load(Ordering::SeqCst));
     }
 
-    /// 2.5.6：进入 CAPTURED 前的同步补查 —— 事实够新用缓存，旧了才跑 adb。
-    #[test]
-    fn fresh_facts_resyncs_orientation_when_the_cache_is_old() {
-        let harness = harness();
-        let core = harness.session.core.as_ref();
-        core.started.store(true, Ordering::SeqCst);
-        core.set_dev_adb(Some(Arc::new(harness.adb.clone())));
-        let old = DeviceFacts::new("S1", "Pad 7", 1600, 2560, 0, 2.0, 0);
-        core.set_facts(Some(old.clone()));
-
-        // 事实够新：直接返回缓存，不跑 adb（FakeAdb 的 dumpsys 回的是 orientation=1）。
-        let cached = core.fresh_facts(60.0, 1.0).expect("有事实");
-        assert_eq!(cached, old, "够新时不该改宽高");
-        assert_eq!(cached.orientation, 0);
-
-        // 事实过期：同步补查一次，新朝向立刻生效。
-        let refreshed = core.fresh_facts(0.0, 1.0).expect("补查后仍应有事实");
-        assert_eq!(refreshed.orientation, 1, "应当读到 dumpsys 里的朝向");
-        assert_eq!((refreshed.width, refreshed.height), (2560, 1600));
-    }
-
-    /// 2.6.2：出口真值 —— 缓存被我们自己的位移报文作废后要同步补查一次；
-    /// 设备没有真值通道时不白跑 adb。
-    #[test]
-    fn fresh_exit_truth_refreshes_after_our_own_reports() {
-        let harness = harness();
-        let core = harness.session.core.as_ref();
-        core.started.store(true, Ordering::SeqCst);
-        core.set_dev_adb(Some(Arc::new(harness.adb.clone())));
-        core.set_facts(Some(DeviceFacts::new("S1", "Pad 7", 1600, 2560, 0, 2.0, 0)));
-        harness.adb.set_shell(
-            "dumpsys input",
-            "  Viewport INTERNAL: displayId=0, orientation=0\n  Device 695: PadLend Mouse\n  CursorStatesByDisplay:\n    DeviceId(695):[touchingPointers=[], hoveringPointers=[Pointer(id=0, MOUSE) at (1200.0, 2000.0)]]\n",
-        );
-        let dumps = || {
-            harness
-                .adb
-                .calls()
-                .iter()
-                .filter(|call| call.as_str() == "shell dumpsys input")
-                .count()
-        };
-
-        // 首次没有缓存：补查一次并记下样本，顺便学到"有真值通道"。
-        assert_eq!(core.fresh_exit_truth(1.0), Some((1200.0, 2000.0)));
-        assert_eq!(dumps(), 1);
-
-        // 缓存还新鲜且没被作废：直接返回，不再跑 adb。
-        assert_eq!(core.fresh_exit_truth(1.0), Some((1200.0, 2000.0)));
-        assert_eq!(dumps(), 1, "缓存可用时不该再查");
-
-        // 交还前刚发过位移报文，缓存被作废 —— 出口必须补查，不能拿旧样本。
-        core.note_pointer_moved();
-        assert_eq!(
-            core.fresh_exit_truth(1.0),
-            Some((1200.0, 2000.0)),
-            "作废后要补查新样本"
-        );
-        assert_eq!(dumps(), 2);
-
-        // 设备不提供真值通道（HarmonyOS）：直接 None，不跑 adb。
-        core.note_pointer_moved();
-        core.pointer_truth_capable.store(false, Ordering::SeqCst);
-        assert_eq!(core.fresh_exit_truth(1.0), None);
-        assert_eq!(dumps(), 2, "无真值通道时不该跑 adb");
-    }
 
     /// 2.6.6：朝向没变也要把"最近一次成功查询"的时刻往后推。
     ///
     /// `facts_at` 原来只在事实**变化**时由 `set_facts` 更新，而
-    /// `apply_orientation_value_with` 在朝向不变时直接 return —— 朝向稳定时时间戳
-    /// 停在连接那一刻，入口的 `fresh_entry_facts` 每次都判缓存过期、同步跑一遍
-    /// dumpsys。朝向轮询/补查成功后戳一下，缓存就能如实反映"刚查过、内容没变"。
+    /// 朝向不变时直接 return —— 时间戳会停在连接那一刻。朝向轮询成功后戳一下，
+    /// 时间戳就能如实反映"刚查过、内容没变"。
     #[test]
     fn touch_facts_keeps_the_cached_facts_usable() {
         let harness = harness();
         let core = harness.session.core.as_ref();
         core.set_facts(Some(DeviceFacts::new("S1", "Pad 7", 1600, 2560, 0, 2.0, 0)));
+        let before = core.facts_at.lock().expect("锁").expect("应有时间戳");
         std::thread::sleep(Duration::from_millis(60));
-        assert!(
-            core.facts_age_s().expect("应有时间戳") >= 0.05,
-            "构造前提：时间戳已经变旧"
-        );
+        assert!(before.elapsed().as_secs_f64() >= 0.05, "构造前提：时间戳已经变旧");
         core.touch_facts();
-        assert!(
-            core.facts_age_s().expect("应有时间戳") < 0.05,
-            "查询成功后时间戳必须刷新"
-        );
+        let after = core.facts_at.lock().expect("锁").expect("应有时间戳");
+        assert!(after > before, "查询成功后时间戳必须刷新");
+        assert!(after.elapsed().as_secs_f64() < 0.05);
         // 没有事实时不该凭空造时间戳。
         core.set_facts(None);
         core.touch_facts();
-        assert!(core.facts_age_s().is_none(), "没有事实就没有时间戳");
+        assert!(core.facts_at.lock().expect("锁").is_none(), "没有事实就没有时间戳");
     }
 
-    /// 2.5.6：入口前的同步补查不能回调 —— 它跑在 Router 持有 Inner 锁的路径上，
-    /// 回调会走 on_session_facts 再锁一次 Inner，同一线程重入 std::sync::Mutex 直接死锁。
-    #[test]
-    fn fresh_facts_does_not_invoke_the_facts_callback() {
-        let harness = harness();
-        let core = harness.session.core.as_ref();
-        core.started.store(true, Ordering::SeqCst);
-        core.set_dev_adb(Some(Arc::new(harness.adb.clone())));
-        core.set_facts(Some(DeviceFacts::new("S1", "Pad 7", 1600, 2560, 0, 2.0, 0)));
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = calls.clone();
-        *core.facts_callback.lock().expect("锁") = Some(Arc::new(move |_facts| {
-            counter.fetch_add(1, Ordering::SeqCst);
-        }));
-
-        let refreshed = core.fresh_facts(0.0, 1.0).expect("补查后仍应有事实");
-        assert_eq!(refreshed.orientation, 1, "补查应当读到新朝向");
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            0,
-            "补查路径不能回调（会重入 Inner 锁死锁）"
-        );
-
-        // 朝向线程那条路照旧要广播，否则 UI 永远看不到转屏。
-        core.apply_orientation("  Viewport INTERNAL: displayId=0, orientation=2\n");
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "朝向真的变了要回调一次"
-        );
-    }
 
     #[test]
     fn parse_orientation_falls_back_to_size() {
@@ -5657,7 +5413,6 @@ mod tests {
         assert!(port.facts().is_some());
         let health = port.health().expect("应当有健康").expect("应当有");
         assert!(health.socket_ok);
-        assert!(port.ensure_pointer_speed().is_some());
         assert!(!port.set_cursor_pos(1, 1));
     }
 }

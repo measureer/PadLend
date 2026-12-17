@@ -49,11 +49,6 @@ pub fn app_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 源码/资源根目录；单文件 sidecar 下与 `app_dir()` 相同。
-pub fn project_root() -> PathBuf {
-    app_dir()
-}
-
 /// 只读资源根目录（`vendor/` 的父目录）；与 `app_dir()` 相同。
 pub fn bundle_dir() -> PathBuf {
     app_dir()
@@ -836,7 +831,6 @@ mod tests {
     #[test]
     fn app_dirs_are_children_of_app_dir() {
         let root = app_dir();
-        assert_eq!(project_root(), root);
         assert_eq!(bundle_dir(), root);
         assert_eq!(vendor_dir(), root.join("vendor"));
         let jar = scrcpy_server_jar();
