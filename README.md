@@ -275,6 +275,12 @@ pwsh -File tools\release.ps1
 
 ---
 
+## 💬 用户反馈
+
+PadLend 用户反馈 QQ 群：**1139244085**
+
+---
+
 ## 📄 许可与致谢
 
 PadLend 以 [Apache License 2.0](LICENSE) 发布。
